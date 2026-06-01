@@ -207,7 +207,7 @@ fn spawn_title(commands: &mut Commands) {
         ))
         .with_children(|p| {
             p.spawn((
-                Text::new("HBT-EP — Banana Coil Clearance Viewer"),
+                Text::new("HBT-EP - Banana Coil Clearance Viewer"),
                 TextFont {
                     font_size: 15.0,
                     ..default()
@@ -456,7 +456,7 @@ fn spawn_loading_overlay(commands: &mut Commands) {
         Pickable::IGNORE,
         LoadingOverlay,
         children![(
-            Text::new("Building viewer…"),
+            Text::new("Building viewer..."),
             TextFont {
                 font_size: 16.0,
                 ..default()
@@ -1041,9 +1041,9 @@ fn update_warning_banner(
         return;
     }
     let message = if let Some(tf) = params.0.tf_ka.filter(|tf| tf.abs() > 80.0) {
-        Some(format!("⚠ TF={tf} kA exceeds 80 kA hardware limit"))
+        Some(format!("! TF={tf} kA exceeds 80 kA hardware limit"))
     } else if params.0.run_id.to_lowercase().contains("stale") {
-        Some("⚠ Showing stale coils — drag-drop a corrected set to update".to_string())
+        Some("! Showing stale coils - drag-drop a corrected set to update".to_string())
     } else {
         None
     };
@@ -1062,10 +1062,10 @@ fn update_warning_banner(
 
 /// The HUD body before the first report is available.
 fn hud_placeholder() -> String {
-    "Coil–coil (centerline)   — mm\n\
-       as-built (worst)      — mm\n\
-     Coil–wall                — mm\n\
-     Coil–shell ≈             — mm"
+    "Coil-coil (centerline)   - mm\n\
+       as-built (worst)      - mm\n\
+     Coil-wall                - mm\n\
+     Coil-shell ~             - mm"
         .to_string()
 }
 
@@ -1095,10 +1095,10 @@ fn update_hud(
     };
 
     let mut body = format!(
-        "Coil–coil (centerline)   {} mm\n\
+        "Coil-coil (centerline)   {} mm\n\
            as-built (worst)      {} mm\n\
-         Coil–wall                {} mm{}\n\
-         Coil–shell ≈             {} mm",
+         Coil-wall                {} mm{}\n\
+         Coil-shell ~             {} mm",
         mm(c.cc_min),
         mm(c.cc_asbuilt),
         mm(c.wall_min),
@@ -1109,7 +1109,7 @@ fn update_hud(
     if let Some(itf) = &interference.0 {
         body.push_str(&format!(
             "\n\nTRUE interference (swept solid)\n\
-             coil–coil   {} mm\n\
+             coil-coil   {} mm\n\
              vessel      {} mm\n\
              shell       {} mm",
             mm(itf.cc_min_mm as f64),
