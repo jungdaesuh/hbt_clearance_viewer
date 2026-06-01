@@ -7,7 +7,9 @@
 //! per-group in code (the asset carries no materials). Colours are sRGB hex.
 
 use bevy::prelude::*;
-use hbt_clearance_core::{compute, parse_coil_csv, ClearanceReport, CoilSet, Params};
+use hbt_clearance_core::{
+    compute, geom, parse_coil_csv, ClearanceReport, CoilSet, InterferenceReport, Params,
+};
 
 /// Installs the shared resources at startup: default `Params` (overlaid by the
 /// bundled CSV's metadata), the parsed `Coils`, and the analytic `Clearance`.
@@ -20,6 +22,8 @@ impl Plugin for StatePlugin {
             .init_resource::<ViewMode>()
             .init_resource::<ColorMode>()
             .init_resource::<CutawayState>()
+            .init_resource::<MachineMeshes>()
+            .init_resource::<Interference>()
             .insert_resource(params)
             .insert_resource(coils)
             .insert_resource(clearance);
@@ -97,10 +101,33 @@ pub struct AppParams(pub Params);
 #[derive(Resource, Debug, Clone)]
 pub struct Coils(pub CoilSet);
 
-/// The analytic clearance report for the current coils + params (the f64 SSOT;
-/// the swept-solid interference report is wired in Wave 3 / Phase 5).
+/// The analytic clearance report for the current coils + params (the f64 SSOT).
 #[derive(Resource, Debug, Clone)]
 pub struct Clearance(pub ClearanceReport);
+
+/// The vessel + shell machine surfaces extracted from the GLB, in the same display
+/// frame as the spawned meshes and the coils (so swept-solid interference registers
+/// against them). Populated by `scene` once the GLB loads, hence the `Option`s.
+#[derive(Resource, Debug, Clone, Default)]
+pub struct MachineMeshes {
+    /// `vessel_large_ports` + `vessel_small_ports`, combined into one mesh.
+    pub vessel: Option<geom::Mesh>,
+    /// `shells`, combined into one mesh.
+    pub shell: Option<geom::Mesh>,
+}
+
+impl MachineMeshes {
+    /// Both structures present — interference can run.
+    pub fn ready(&self) -> bool {
+        self.vessel.is_some() && self.shell.is_some()
+    }
+}
+
+/// The swept-solid (parry3d) surface-to-surface interference report for the current
+/// coils vs the machine structures. `None` until `MachineMeshes` is populated and
+/// the first recompute runs.
+#[derive(Resource, Debug, Clone, Default)]
+pub struct Interference(pub Option<InterferenceReport>);
 
 /// Filament (centerline tube) vs As-built (U-channel frame) display mode.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
