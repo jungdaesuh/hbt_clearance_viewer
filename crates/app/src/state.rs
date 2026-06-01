@@ -310,8 +310,8 @@ fn opaque(color: Color, alpha: f32) -> StandardMaterial {
 /// back to a title-cased version of the raw name for anything unmapped.
 pub fn nice_label(name: &str) -> String {
     let mapped = match name {
-        "vessel_large_ports" => "Vessel — large ports",
-        "vessel_small_ports" => "Vessel — small ports",
+        "vessel_large_ports" => "Vessel - large ports",
+        "vessel_small_ports" => "Vessel - small ports",
         "shells" => "Conducting shells",
         "sensors_PA" => "PA sensor shields",
         "sensors_TA" => "TA frames & sensors",
@@ -323,16 +323,16 @@ pub fn nice_label(name: &str) -> String {
         "sample_HFS_angled" => "HFS angled (sample)",
         "sample_HFS_flat" => "HFS flat (sample)",
         "sample_LFS_angled" => "LFS angled (sample)",
-        "frame_piece_bend" => "Frame piece — bend",
-        "frame_piece_body1" => "Frame piece — body 1",
-        "frame_piece_body2" => "Frame piece — body 2",
-        "frame_piece_body3" => "Frame piece — body 3",
-        "frame_piece_body4" => "Frame piece — body 4",
-        "frame_piece_body5" => "Frame piece — body 5",
-        "frame_piece_body6" => "Frame piece — body 6",
-        "frame_piece_end" => "Frame piece — end",
-        "banana_frame_channel" => "Banana — frame channel",
-        "banana_collars" => "Banana — collars",
+        "frame_piece_bend" => "Frame piece - bend",
+        "frame_piece_body1" => "Frame piece - body 1",
+        "frame_piece_body2" => "Frame piece - body 2",
+        "frame_piece_body3" => "Frame piece - body 3",
+        "frame_piece_body4" => "Frame piece - body 4",
+        "frame_piece_body5" => "Frame piece - body 5",
+        "frame_piece_body6" => "Frame piece - body 6",
+        "frame_piece_end" => "Frame piece - end",
+        "banana_frame_channel" => "Banana - frame channel",
+        "banana_collars" => "Banana - collars",
         _ => return title_case(name),
     };
     mapped.to_string()
@@ -419,7 +419,7 @@ mod tests {
     #[test]
     fn nice_label_falls_back_to_title_case() {
         assert_eq!(nice_label("remc_mid_chamber"), "REMC mid-chamber");
-        assert_eq!(nice_label("frame_piece_body1"), "Frame piece — body 1");
+        assert_eq!(nice_label("frame_piece_body1"), "Frame piece - body 1");
         assert_eq!(nice_label("some_new_part"), "Some New Part");
     }
 
