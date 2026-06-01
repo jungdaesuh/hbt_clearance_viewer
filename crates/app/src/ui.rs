@@ -870,7 +870,12 @@ fn set_slider(
     let Some(pos) = rel.normalized else {
         return;
     };
-    let value = pos.x.clamp(0.0, 1.0);
+    // `RelativeCursorPosition::normalized` is centre-relative in Bevy 0.18: the
+    // node's left edge is x = -0.5, centre 0.0, right edge +0.5 (see bevy_ui
+    // `ComputedNode::normalize_point`). Shift by +0.5 to get the `[0,1]` track
+    // fraction before clamping — without this the left half of every slider is
+    // dead (clamps to 0) and the right half tops out at 0.5.
+    let value = (pos.x + 0.5).clamp(0.0, 1.0);
     match kind {
         SliderKind::VesselAlpha => alpha.0 = value,
         SliderKind::CutawayPosition => cutaway.position = value,
