@@ -1,0 +1,373 @@
+//! Surface-to-surface interference engine tests.
+//!
+//! Two layers:
+//! 1. **Asset-free unit fixtures** — axis-aligned cube `geom::Mesh`es a *known*
+//!    gap apart prove the parry3d wiring, the metres→mm unit conversion, and the
+//!    witness-point correctness with no external file.
+//! 2. **GLB integration sanity** — loads `../../../hbt_assembly.glb` (via the
+//!    `gltf` dev-dependency), extracts the vessel + shell structures and the
+//!    golden coil set, runs `interference`, and asserts physically plausible
+//!    clearances: coils clear of each other and the shell, but their as-built
+//!    brackets binding the tight vessel inner wall (the headline finding — see
+//!    the coil↔vessel block). There is no JS golden for interference (it is the
+//!    new capability), so these bands are generous but meaningful; the actual
+//!    values are printed with `eprintln!` (visible under `--nocapture`).
+
+use hbt_clearance_core::{interference, CoilSet, Mesh, Params};
+
+// ---------------------------------------------------------------------------
+// Asset-free unit fixtures.
+// ---------------------------------------------------------------------------
+
+/// An axis-aligned cube `geom::Mesh` of side `size` (m), min-corner at `origin`,
+/// wound outward, as 12 triangles over 8 vertices.
+fn cube(origin: [f32; 3], size: f32) -> Mesh {
+    let [ox, oy, oz] = origin;
+    let s = size;
+    let positions = vec![
+        [ox, oy, oz],             // 0
+        [ox + s, oy, oz],         // 1
+        [ox + s, oy + s, oz],     // 2
+        [ox, oy + s, oz],         // 3
+        [ox, oy, oz + s],         // 4
+        [ox + s, oy, oz + s],     // 5
+        [ox + s, oy + s, oz + s], // 6
+        [ox, oy + s, oz + s],     // 7
+    ];
+    // Outward-wound (CCW seen from outside) faces: -z, +z, -y, +y, -x, +x.
+    let indices = vec![
+        0, 3, 2, 0, 2, 1, // -z (bottom)
+        4, 5, 6, 4, 6, 7, // +z (top)
+        0, 1, 5, 0, 5, 4, // -y (front)
+        3, 7, 6, 3, 6, 2, // +y (back)
+        0, 4, 7, 0, 7, 3, // -x (left)
+        1, 2, 6, 1, 6, 5, // +x (right)
+    ];
+    Mesh { positions, indices }
+}
+
+/// Asset-free proof of the gap/overlap/witness contract: the engine's coil
+/// inputs are centerlines, so we exercise the same `geom::Mesh → TriMesh → parry
+/// query` path the engine's private `contact_between` uses, via the public
+/// [`hbt_clearance_core::trimesh_from_mesh`] helper plus parry's own queries.
+/// This pins the parry wiring, the metres→mm conversion, and witness correctness
+/// with no external asset.
+mod parry_probe {
+    use hbt_clearance_core::trimesh_from_mesh;
+    use parry3d::math::Pose;
+    use parry3d::query::{self, ClosestPoints};
+
+    use super::cube;
+
+    /// Two cubes a known 2 m gap apart: distance ≈ 2000 mm, not overlapping, and
+    /// the witness points straddle the gap on facing faces.
+    #[test]
+    fn known_gap_cubes_report_exact_distance_mm_and_witness() {
+        let a = trimesh_from_mesh(&cube([0.0, 0.0, 0.0], 1.0)).expect("cube a");
+        // Cube b min-corner at x=3 → faces at x=1 (a) and x=3 (b) ⇒ 2 m gap.
+        let b = trimesh_from_mesh(&cube([3.0, 0.0, 0.0], 1.0)).expect("cube b");
+        let id = Pose::IDENTITY;
+
+        let overlapping = query::intersection_test(&id, &a, &id, &b).expect("intersection_test");
+        assert!(!overlapping, "2 m-apart cubes must not overlap");
+
+        let gap_m = query::distance(&id, &a, &id, &b).expect("distance");
+        let gap_mm = gap_m * 1000.0;
+        assert!(
+            (gap_mm - 2000.0).abs() < 1e-2,
+            "expected ~2000 mm gap, got {gap_mm} mm"
+        );
+
+        match query::closest_points(&id, &a, &id, &b, 10.0).expect("closest_points") {
+            ClosestPoints::WithinMargin(on_a, on_b) => {
+                // Closest faces: a's +x face at x=1, b's -x face at x=3.
+                assert!((on_a.x - 1.0).abs() < 1e-4, "witness on_a.x = {}", on_a.x);
+                assert!((on_b.x - 3.0).abs() < 1e-4, "witness on_b.x = {}", on_b.x);
+                let d = (on_b - on_a).length() * 1000.0;
+                assert!(
+                    (d - 2000.0).abs() < 1e-1,
+                    "witness separation {d} mm != gap"
+                );
+            }
+            other => panic!("expected WithinMargin, got {other:?}"),
+        }
+    }
+
+    /// Overlapping cubes report `overlapping = true` and a touching/penetrating
+    /// distance of 0 (no single closest pair).
+    #[test]
+    fn overlapping_cubes_report_overlap_and_zero_gap() {
+        let a = trimesh_from_mesh(&cube([0.0, 0.0, 0.0], 1.0)).expect("cube a");
+        // Min-corner at (0.5, 0.5, 0.5): interpenetrates the unit cube at origin.
+        let b = trimesh_from_mesh(&cube([0.5, 0.5, 0.5], 1.0)).expect("cube b");
+        let id = Pose::IDENTITY;
+
+        let overlapping = query::intersection_test(&id, &a, &id, &b).expect("intersection_test");
+        assert!(overlapping, "interpenetrating cubes must overlap");
+
+        let gap_m = query::distance(&id, &a, &id, &b).expect("distance");
+        assert!(
+            gap_m.abs() < 1e-6,
+            "overlap distance must be 0, got {gap_m} m"
+        );
+
+        let cp = query::closest_points(&id, &a, &id, &b, 10.0).expect("closest_points");
+        assert!(
+            matches!(cp, ClosestPoints::Intersecting),
+            "overlap closest_points must be Intersecting, got {cp:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GLB integration sanity (uses the `gltf` dev-dependency).
+// ---------------------------------------------------------------------------
+
+const GLB_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hbt_assembly.glb");
+const COILS_JSON: &str = include_str!("golden/coils.json");
+
+/// Combine a `gltf` node's world transform with the primitive vertex/index data
+/// into a [`Mesh`], appending into `out`. World transform is the product of the
+/// node's local matrix along the scene graph; this asset uses identity nodes, but
+/// we apply it for correctness against any future re-export.
+fn append_node_meshes(
+    node: &gltf::Node,
+    parent: glam::Mat4,
+    buffers: &[gltf::buffer::Data],
+    out: &mut Mesh,
+) {
+    let local = glam::Mat4::from_cols_array_2d(&node.transform().matrix());
+    let world = parent * local;
+    if let Some(mesh) = node.mesh() {
+        for prim in mesh.primitives() {
+            let reader = prim.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
+            let positions: Vec<[f32; 3]> = reader
+                .read_positions()
+                .expect("primitive has POSITION")
+                .map(|p| {
+                    let w = world.transform_point3(glam::Vec3::from(p));
+                    w.to_array()
+                })
+                .collect();
+            let base = out.positions.len() as u32;
+            let indices: Vec<u32> = reader
+                .read_indices()
+                .expect("primitive has indices")
+                .into_u32()
+                .map(|i| i + base)
+                .collect();
+            out.positions.extend(positions);
+            out.indices.extend(indices);
+        }
+    }
+    for child in node.children() {
+        append_node_meshes(&child, world, buffers, out);
+    }
+}
+
+/// Extract and merge the named meshes into a single [`Mesh`] (world frame).
+fn extract_meshes(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    names: &[&str],
+) -> Mesh {
+    let mut out = Mesh {
+        positions: Vec::new(),
+        indices: Vec::new(),
+    };
+    let scene = document.default_scene().expect("default scene");
+    for node in scene.nodes() {
+        collect_named(&node, glam::Mat4::IDENTITY, buffers, names, &mut out);
+    }
+    assert!(
+        !out.positions.is_empty(),
+        "no vertices extracted for {names:?}"
+    );
+    out
+}
+
+/// Walk the graph, appending only meshes whose owning node name is in `names`.
+fn collect_named(
+    node: &gltf::Node,
+    parent: glam::Mat4,
+    buffers: &[gltf::buffer::Data],
+    names: &[&str],
+    out: &mut Mesh,
+) {
+    let local = glam::Mat4::from_cols_array_2d(&node.transform().matrix());
+    let world = parent * local;
+    let wanted = node.name().is_some_and(|n| names.contains(&n));
+    if wanted {
+        // Append this node's own mesh + descendants under the matched node.
+        append_node_meshes(node, parent, buffers, out);
+        return;
+    }
+    for child in node.children() {
+        collect_named(&child, world, buffers, names, out);
+    }
+}
+
+/// Cylindrical-radius extent (about the Z axis, the machine's toroidal axis) of a
+/// mesh's vertices, in metres — used to sanity-check the vessel is a real torus.
+fn cyl_radius_extent(m: &Mesh) -> (f32, f32) {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for &[x, y, _z] in &m.positions {
+        let r = (x * x + y * y).sqrt();
+        lo = lo.min(r);
+        hi = hi.max(r);
+    }
+    (lo, hi)
+}
+
+#[test]
+fn interference_on_designed_set_is_clear_and_physical() {
+    let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
+
+    // Vessel = the two vessel-port shells combined; shell = the conducting shell.
+    let vessel = extract_meshes(
+        &document,
+        &buffers,
+        &["vessel_large_ports", "vessel_small_ports"],
+    );
+    let shell = extract_meshes(&document, &buffers, &["shells"]);
+
+    // Sanity-check the vessel is a physical torus about R0≈0.976, a≈0.222:
+    // cylindrical radius about Z must lie in a generous physical band.
+    let (v_lo, v_hi) = cyl_radius_extent(&vessel);
+    eprintln!("vessel cyl-radius extent: [{v_lo:.3}, {v_hi:.3}] m");
+    assert!(
+        v_lo > 0.5 && v_lo < 0.9,
+        "vessel inner cyl-radius {v_lo:.3} m not physical (expect ~0.65–0.85)"
+    );
+    assert!(
+        v_hi > 1.0 && v_hi < 1.4,
+        "vessel outer cyl-radius {v_hi:.3} m not physical (expect ~1.1–1.3)"
+    );
+
+    let coils: CoilSet = serde_json::from_str(COILS_JSON).expect("golden coils.json");
+    assert_eq!(coils.len(), 10, "golden set has 10 coils");
+    let params = Params::default();
+
+    let report = interference(&coils, &params, &vessel, &shell);
+
+    eprintln!(
+        "interference: cc_min_mm={:.2} (pair {:?}), vessel_min_mm={:.2}, shell_min_mm={:.2}",
+        report.cc_min_mm, report.cc_min_pair, report.vessel_min_mm, report.shell_min_mm
+    );
+
+    // coil↔coil: the designed coils are spaced apart, so no pair interpenetrates.
+    let cc_overlaps: Vec<_> = report
+        .coil_coil
+        .iter()
+        .filter(|p| p.contact.overlapping)
+        .map(|p| (p.a.as_str(), p.b.as_str()))
+        .collect();
+    assert!(
+        cc_overlaps.is_empty(),
+        "coil↔coil overlaps: {cc_overlaps:?}"
+    );
+
+    // Every coil↔coil pair is disjoint, so each gap is finite-positive with a
+    // witness (the headline capability: real surface points, not centerlines).
+    for p in &report.coil_coil {
+        assert!(
+            p.contact.gap_mm.is_finite() && p.contact.gap_mm > 0.0,
+            "coil↔coil {}↔{} gap {} mm not finite-positive",
+            p.a,
+            p.b,
+            p.contact.gap_mm
+        );
+        assert!(
+            p.contact.witness.is_some(),
+            "coil↔coil {}↔{} disjoint pair must have a witness",
+            p.a,
+            p.b
+        );
+    }
+
+    // coil↔coil: the as-built surface min must be positive, physically plausible,
+    // and tighter than the centerline 49 mm worst case (the bracket eats into it).
+    assert!(
+        report.cc_min_mm > 0.0 && report.cc_min_mm < 49.0,
+        "cc_min_mm {} mm should be in (0, 49) — surfaces tighter than centerline",
+        report.cc_min_mm
+    );
+    assert!(
+        (5.0..=35.0).contains(&report.cc_min_mm),
+        "cc_min_mm {} mm outside the expected ~5–35 mm band",
+        report.cc_min_mm
+    );
+    assert_ne!(
+        report.cc_min_pair,
+        [String::new(), String::new()],
+        "cc_min_pair must name two coils"
+    );
+
+    // coil↔shell: the conducting shell sits inboard of the coils, so there is a
+    // real positive, finite gap (this run reports ~9.6 mm) — and a witness for it.
+    assert!(
+        report.shell_min_mm.is_finite() && report.shell_min_mm > 0.0,
+        "shell_min_mm {} mm must be finite-positive",
+        report.shell_min_mm
+    );
+    for c in &report.coil_shell {
+        assert!(!c.contact.overlapping, "coil {} overlaps the shell", c.coil);
+        assert!(
+            c.contact.gap_mm.is_finite() && c.contact.gap_mm > 0.0 && c.contact.witness.is_some(),
+            "coil {} ↔ shell gap not finite-positive-with-witness ({} mm)",
+            c.coil,
+            c.contact.gap_mm
+        );
+    }
+
+    // coil↔vessel: this is the engine's whole reason to exist. The coil winding
+    // surface (minor radius a≈0.215) sits only ~7 mm inside the vacuum-vessel
+    // inner wall (a≈0.222), and the U-channel bracket is 20 mm deep (±10 mm
+    // radial). The analytic engine already reports `outboard_fits = false`
+    // (20 mm frame won't fit the 7 mm wall room); the swept-solid engine confirms
+    // it by surface: the as-built frames bind / cross the vessel inner wall, so
+    // `vessel_min_mm == 0` and at least one coil is flagged `overlapping`. This is
+    // a true as-built interference, NOT an engine fault — the headline capability
+    // detecting what the centerline heuristic could only warn about.
+    let vessel_binders = report
+        .coil_vessel
+        .iter()
+        .filter(|c| c.contact.overlapping)
+        .count();
+    eprintln!(
+        "coil↔vessel: {vessel_binders}/{} coils bind the vessel inner wall (expected by design)",
+        report.coil_vessel.len()
+    );
+    assert!(
+        vessel_binders > 0,
+        "the as-built brackets are expected to bind the tight vessel inner wall"
+    );
+    assert_eq!(
+        report.vessel_min_mm, 0.0,
+        "a binding coil↔vessel pair makes the min gap exactly 0 (touching/penetrating)"
+    );
+    // Every coil↔vessel contact is well-formed: a binder reports gap 0 + no
+    // witness; a clearing coil (if any) reports finite-positive gap + witness.
+    for c in &report.coil_vessel {
+        assert!(
+            c.contact.gap_mm.is_finite(),
+            "vessel gap NaN for {}",
+            c.coil
+        );
+        if c.contact.overlapping {
+            assert_eq!(c.contact.gap_mm, 0.0, "binder {} gap must be 0", c.coil);
+            assert!(
+                c.contact.witness.is_none(),
+                "binder {} has no witness",
+                c.coil
+            );
+        } else {
+            assert!(
+                c.contact.gap_mm > 0.0 && c.contact.witness.is_some(),
+                "clearing coil {} must have a positive gap + witness",
+                c.coil
+            );
+        }
+    }
+}

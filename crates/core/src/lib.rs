@@ -13,10 +13,15 @@ pub mod clearance;
 pub mod coils;
 pub mod csv;
 pub mod geom;
+pub mod interference;
 pub mod params;
 
 pub use clearance::{compute, ClearanceReport, PerCoil, Status};
 pub use coils::{Coil, CoilSet, Point};
 pub use csv::{parse_coil_csv, CsvParseError, ParsedCsv};
 pub use geom::{frames, tube, u_channel, u_channel_from_params, Frame, Mesh};
+pub use interference::{
+    interference, trimesh_from_mesh, Contact, InterferenceReport, PairContact, StructureContact,
+    Witness,
+};
 pub use params::Params;
