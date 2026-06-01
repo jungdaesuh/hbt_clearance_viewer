@@ -48,6 +48,75 @@ fn sample_metadata_overlays_params() {
 }
 
 #[test]
+fn apply_meta_overlays_all_keys_with_non_default_values() {
+    // Every key set to a value distinct from `Params::default()`, so a mis-mapped
+    // or typo'd key (e.g. writing to the wrong field, or not writing at all) is
+    // caught by the corresponding assert. Numeric values are in the metadata's
+    // documented units: `*_a_m`/`*_r0_m` in metres, bracket sizes in mm, TF in kA.
+    let meta: Vec<(&str, &str)> = vec![
+        ("winding_surface_a_m", "0.300"),
+        ("winding_surface_r0_m", "1.100"),
+        ("vessel_a_m", "0.250"),
+        ("vessel_r0_m", "1.050"),
+        ("shell_a_m", "0.180"),
+        ("shell_r0_m", "0.950"),
+        ("bracket_width_mm", "31.0"),
+        ("bracket_depth_mm", "22.0"),
+        ("tf_current_kA", "75.5"),
+        ("run_id", "abc123_run"),
+    ];
+    let mut params = Params::default();
+    let before = Params::default();
+    params.apply_meta(meta);
+
+    assert_eq!(params.winding_a, 0.300, "winding_surface_a_m -> winding_a");
+    assert_eq!(
+        params.winding_r0, 1.100,
+        "winding_surface_r0_m -> winding_r0"
+    );
+    assert_eq!(params.vessel_a, 0.250, "vessel_a_m -> vessel_a");
+    assert_eq!(params.vessel_r0, 1.050, "vessel_r0_m -> vessel_r0");
+    assert_eq!(params.shell_a, 0.180, "shell_a_m -> shell_a");
+    assert_eq!(params.shell_r0, 0.950, "shell_r0_m -> shell_r0");
+    assert_eq!(
+        params.bracket_w_mm, 31.0,
+        "bracket_width_mm -> bracket_w_mm"
+    );
+    assert_eq!(
+        params.bracket_d_mm, 22.0,
+        "bracket_depth_mm -> bracket_d_mm"
+    );
+    assert_eq!(params.tf_ka, Some(75.5), "tf_current_kA -> tf_ka");
+    assert_eq!(params.run_id, "abc123_run", "run_id passthrough");
+
+    // Sanity: every assert above used a value that differs from the default, so
+    // a no-op key map could not have passed by coincidence.
+    assert_ne!(params.winding_a, before.winding_a);
+    assert_ne!(params.winding_r0, before.winding_r0);
+    assert_ne!(params.vessel_a, before.vessel_a);
+    assert_ne!(params.vessel_r0, before.vessel_r0);
+    assert_ne!(params.shell_a, before.shell_a);
+    assert_ne!(params.shell_r0, before.shell_r0);
+    assert_ne!(params.bracket_w_mm, before.bracket_w_mm);
+    assert_ne!(params.bracket_d_mm, before.bracket_d_mm);
+    assert_ne!(params.tf_ka, before.tf_ka);
+    assert_ne!(params.run_id, before.run_id);
+}
+
+#[test]
+fn apply_meta_ignores_non_numeric_for_numeric_field() {
+    // Documented contract: a non-numeric value for a numeric field leaves the
+    // field at its prior value (rather than corrupting it with the raw string).
+    let mut params = Params::default();
+    let prior = params.vessel_a;
+    params.apply_meta(vec![("vessel_a_m", "abc")]);
+    assert_eq!(
+        params.vessel_a, prior,
+        "non-numeric value leaves vessel_a unchanged"
+    );
+}
+
+#[test]
 fn sample_clearances_are_physical() {
     // The sample is the same 5dg8x587 geometry as the golden set (ids "1".."10"
     // vs "01".."10"), so the headline numbers should land in the same place:

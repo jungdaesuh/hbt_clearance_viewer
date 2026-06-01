@@ -31,9 +31,12 @@ pub struct Mesh {
     pub indices: Vec<u32>,
 }
 
-/// Length-safe normalize: `|v| < 1e-12` falls back to the JS `1e-12` divisor
-/// (the reference's `Math.hypot(...)||1e-12`), so a degenerate segment yields a
-/// near-zero vector rather than NaN — matching the port byte-for-byte.
+/// Length-safe normalize: divides by `1e-12` whenever `|v| <= 1e-12`, so a
+/// degenerate segment yields a near-zero vector rather than NaN. This is not the
+/// JS reference exactly: `Math.hypot(...)||1e-12` substitutes `1e-12` only when
+/// the length is *exactly* 0, whereas this substitutes it for any `len <= 1e-12`.
+/// The divergence is unreachable at real ~mm coil spacing (no segment is that
+/// short), so the two agree on every real input.
 fn nrm(v: DVec3) -> DVec3 {
     let len = v.length();
     v / if len > 1e-12 { len } else { 1e-12 }
@@ -81,8 +84,11 @@ fn profile(w: f64, h: f64, t: f64) -> [(f64, f64); 8] {
 }
 
 /// Closed-mesh signed volume (×6) from the divergence theorem over its triangles;
-/// positive iff the triangle winding is globally outward. Used to orient
-/// [`u_channel`] without hand-tracking the profile/sweep handedness.
+/// positive iff the triangle winding is globally outward. Used to give
+/// [`u_channel`] a consistently outward orientation (correct vertex normals for
+/// rendering + geometry hygiene) without hand-tracking the profile/sweep
+/// handedness. Note: the parry3d interference queries do not read winding, so
+/// this orientation is not required for correct clearance/penetration results.
 fn signed_volume_x6(m: &Mesh) -> f64 {
     m.indices
         .chunks_exact(3)
@@ -106,9 +112,12 @@ fn flip_winding(indices: &mut [u32]) {
 /// `buildUChannel`: the closed 8-vertex profile (m vertices, `j2=(i+1)%m`) swept
 /// along the closed centerline (`i2=(i+1)%n`) gives a boundary-free torus-topology
 /// surface of `2·n·m` triangles. Winding is normalised to globally outward so the
-/// downstream parry3d penetration sign is correct. Lengths in metres: `r0` is the
-/// winding major radius, `half_w`/`half_d` the profile half-extents, `wall` the
-/// channel wall thickness.
+/// mesh is a consistently-oriented closed manifold (correct vertex normals for
+/// rendering + geometry hygiene); the parry3d interference queries are
+/// surface-crossing distance tests and do not read winding, so this is not
+/// required for correct clearances. Lengths in metres: `r0` is the winding major
+/// radius, `half_w`/`half_d` the profile half-extents, `wall` the channel wall
+/// thickness.
 pub fn u_channel(coil: &[Point], r0: f64, half_w: f64, half_d: f64, wall: f64) -> Mesh {
     let fr = frames(coil, r0);
     let prof = profile(half_w, half_d, wall);
@@ -126,7 +135,7 @@ pub fn u_channel(coil: &[Point], r0: f64, half_w: f64, half_d: f64, wall: f64) -
         })
         .collect();
 
-    let mut indices: Vec<u32> = (0..n)
+    let indices: Vec<u32> = (0..n)
         .flat_map(|i| {
             let i2 = (i + 1) % n;
             (0..m).flat_map(move |j| {
@@ -140,15 +149,10 @@ pub fn u_channel(coil: &[Point], r0: f64, half_w: f64, half_d: f64, wall: f64) -
         })
         .collect();
 
-    let mut mesh = Mesh {
-        positions,
-        indices: Vec::new(),
-    };
-    mesh.indices = indices.clone();
+    let mut mesh = Mesh { positions, indices };
     if signed_volume_x6(&mesh) < 0.0 {
-        flip_winding(&mut indices);
+        flip_winding(&mut mesh.indices);
     }
-    mesh.indices = indices;
     mesh
 }
 

@@ -40,6 +40,15 @@ impl std::error::Error for CsvParseError {}
 /// `#key: value` lines are collected as metadata. Rows whose coordinates do not
 /// all parse as finite numbers are skipped (a malformed cell drops its row
 /// rather than silently reading as zero).
+///
+/// Two intentional divergences from the JS reference on malformed input, both
+/// chosen because Rust's drop/empty behaviour is the safer documented outcome:
+/// - If the `coil_id` column index exceeds a short data row's width, the missing
+///   cell reads as `""`, so those points group under the empty-string id. JS
+///   would index past the array and stringify `undefined` to `"undefined"`.
+/// - A non-decimal numeric cell such as the hex literal `"0x10"` fails `f64`
+///   parsing, becomes `NaN`, and so drops its row by the same "malformed cell
+///   drops its row" rule above. JS `Number("0x10")` would coerce it to 16.
 pub fn parse_coil_csv(text: &str) -> Result<ParsedCsv, CsvParseError> {
     let mut meta: Vec<(String, String)> = Vec::new();
     let mut header: Option<HashMap<String, usize>> = None;

@@ -72,9 +72,11 @@ fn fragment(
 
     var in = vertex_output;
 
-    // Cutaway: discard everything on the positive side of the enabled clip plane.
-    // `in.world_position` is the display-frame position (post MachineRoot rotation).
-    if clip.params.x > 0.5 && (dot(in.world_position.xyz, clip.plane.xyz) + clip.plane.w) > 0.0 {
+    // Cutaway: discard fragments on the NEGATIVE side of the enabled clip plane,
+    // matching three.js `clippingPlanes` (which clip where signed distance < 0 and
+    // keep >= 0). `in.world_position` is the display-frame position (post
+    // MachineRoot rotation), the same frame the plane normal/constant live in.
+    if clip.params.x > 0.5 && (dot(in.world_position.xyz, clip.plane.xyz) + clip.plane.w) < 0.0 {
         discard;
     }
 

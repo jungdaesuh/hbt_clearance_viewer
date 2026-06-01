@@ -26,11 +26,22 @@ impl Plugin for CutawayPlugin {
 /// i.e. the slider sweeps the horizontal cut over ±0.4 m about the machine centre.
 const EQUATORIAL_SPAN_M: f32 = 0.8;
 
-/// On `CutawayState` change, recompute the clip plane and stamp it into every
-/// `ClipMaterial` asset. Idempotent and cheap (a handful of assets); gated on
-/// `CutawayState` having changed so it is a no-op on steady-state frames.
-fn sync_clip_planes(state: Res<CutawayState>, mut mats: ResMut<Assets<ClipMaterial>>) {
-    if !state.is_changed() {
+/// Stamp the current clip plane into every `ClipMaterial` asset. Runs when the
+/// `CutawayState` changes OR when new `ClipMaterial`s are created — machine
+/// materials are added only after the GLB finishes loading, and coil materials
+/// are recreated on every CSV reload, so a change-only gate would leave those
+/// late/rebuilt meshes uncut while a cutaway is active. Idempotent and cheap (a
+/// few dozen assets). Only `Added` is watched: the `iter_mut` re-stamp emits
+/// `Modified` events, so reacting to those too would self-trigger every frame.
+fn sync_clip_planes(
+    state: Res<CutawayState>,
+    mut new_materials: MessageReader<AssetEvent<ClipMaterial>>,
+    mut mats: ResMut<Assets<ClipMaterial>>,
+) {
+    let material_added = new_materials
+        .read()
+        .any(|e| matches!(e, AssetEvent::Added { .. }));
+    if !state.is_changed() && !material_added {
         return;
     }
     let (plane, enabled) = clip_plane(&state);
@@ -42,7 +53,8 @@ fn sync_clip_planes(state: Res<CutawayState>, mut mats: ResMut<Assets<ClipMateri
 
 /// The HTML `updateClip` plane math, returning `(plane, enabled)` where `plane`
 /// packs `xyz` = world-space normal and `w` = plane constant (plane is
-/// `dot(p, normal) + w = 0`); a fragment is culled on the positive side.
+/// `dot(p, normal) + w = 0`); a fragment is culled on the negative side, matching
+/// three.js `clippingPlanes` (clip where signed distance < 0).
 ///
 /// - `Off`: disabled (`enabled = 0`); the plane value is unused.
 /// - `Equatorial` (top-down horizontal cut): normal `(0, -1, 0)`, constant
