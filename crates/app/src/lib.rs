@@ -10,6 +10,7 @@ pub mod camera;
 pub mod coils;
 pub mod csv_load;
 pub mod cutaway;
+pub mod materials;
 pub mod picking;
 pub mod scene;
 pub mod state;
@@ -17,6 +18,8 @@ pub mod ui;
 
 use bevy::light::GlobalAmbientLight;
 use bevy::prelude::*;
+
+use materials::ClipMaterial;
 
 use camera::CameraPlugin;
 use coils::CoilsPlugin;
@@ -39,15 +42,22 @@ const CLEAR_COLOR: Color = Color::srgb(
 /// `HBT_SMOKE` env adds a headless boot check that exits after a few frames.
 pub fn build_app() -> App {
     let mut app = App::new();
+    let smoke = std::env::var("HBT_SMOKE").is_ok();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title: "HBT-EP — Banana Coil Clearance Viewer".to_string(),
             resolution: (1280u32, 800u32).into(),
+            // A smoke run needs a real GPU surface (to compile shaders / exercise
+            // the render path) but not a visible window — keep it hidden so
+            // headless verification doesn't flash a window on screen.
+            visible: !smoke,
             ..default()
         }),
         ..default()
     }))
     .insert_resource(ClearColor(CLEAR_COLOR))
+    // The clip-capable machine/coil material (StandardMaterial + cutaway plane).
+    .add_plugins(MaterialPlugin::<ClipMaterial>::default())
     .add_systems(Startup, setup_lighting)
     .add_plugins((
         StatePlugin,
@@ -60,7 +70,7 @@ pub fn build_app() -> App {
         CsvPlugin,
     ));
 
-    if std::env::var("HBT_SMOKE").is_ok() {
+    if smoke {
         app.add_systems(Update, smoke_exit);
     }
     app
@@ -99,11 +109,31 @@ fn setup_lighting(mut commands: Commands, mut ambient: ResMut<GlobalAmbientLight
     ));
 }
 
-/// Exit after a few frames (HBT_SMOKE headless boot check). `AppExit` is a Bevy
-/// 0.18 `Message`, so it is written through a `MessageWriter`.
-fn smoke_exit(mut frames: Local<u32>, mut exit: MessageWriter<AppExit>) {
+/// Default HBT_SMOKE frame budget before the headless boot check exits.
+const SMOKE_FRAMES_DEFAULT: u32 = 8;
+
+/// Frames to run under `HBT_SMOKE` before exiting: `HBT_SMOKE_FRAMES` if set to a
+/// valid count, else [`SMOKE_FRAMES_DEFAULT`]. A longer budget lets the GLB finish
+/// loading so the `ClipMaterial` render pipeline specializes (and any shader error
+/// surfaces) before exit, without changing the default fast boot check.
+fn smoke_frame_budget() -> u32 {
+    std::env::var("HBT_SMOKE_FRAMES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(SMOKE_FRAMES_DEFAULT)
+}
+
+/// Exit after the smoke frame budget (HBT_SMOKE headless boot check). `AppExit` is
+/// a Bevy 0.18 `Message`, so it is written through a `MessageWriter`.
+fn smoke_exit(
+    mut frames: Local<u32>,
+    mut budget: Local<Option<u32>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let budget = budget.get_or_insert_with(smoke_frame_budget);
     *frames += 1;
-    if *frames >= 8 {
+    if *frames >= *budget {
         exit.write(AppExit::Success);
     }
 }
