@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>HBT-EP — Banana Coil Clearance Viewer</title>
+
+    <!--
+      Build this crate's binary (`hbt-clearance-viewer`) to wasm and inject the
+      loader. Trunk picks the bin via `data-bin`; `data-wasm-opt` runs wasm-opt on
+      `--release`. The dev (`trunk serve`) build skips wasm-opt for fast reloads.
+    -->
+    <link
+      data-trunk
+      rel="rust"
+      href="Cargo.toml"
+      data-bin="hbt-clearance-viewer"
+      data-wasm-opt="z"
+    />
+
+    <!--
+      Serve the runtime assets (the 9 MB GLB + the cutaway shader) at /assets/ so
+      Bevy's AssetServer (default `file_path = "assets"`) resolves them on web,
+      exactly as it does relative to the crate dir on native. `sample_coils.csv`
+      is compiled into the binary via include_str!, so it is NOT served here.
+    -->
+    <link data-trunk rel="copy-dir" href="assets" />
+
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        /* Match the app's clear colour (0x0b0e14) so there is no flash of white
+           before the first frame, and no seam around the canvas. */
+        background: #0b0e14;
+      }
+      /* Bevy attaches to this canvas (Window.canvas = Some("#bevy") on wasm). Fill
+         the viewport; Bevy/winit drives the backing-store resolution. */
+      #bevy {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        outline: none;
+      }
+      #loading {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #cfe0ff;
+        font: 14px/1.4 system-ui, -apple-system, Segoe UI, sans-serif;
+        letter-spacing: 0.02em;
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Shown until the wasm boots and Bevy starts painting over the canvas. -->
+    <div id="loading">Loading viewer… (first load fetches ~9 MB of geometry)</div>
+    <canvas id="bevy"></canvas>
+  </body>
+</html>

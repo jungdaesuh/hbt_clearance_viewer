@@ -1,0 +1,23 @@
+# Trunk web-build config for the HBT-EP clearance viewer (Phase 8).
+#
+# Run from this directory (crates/app):
+#   trunk serve              # dev server + watch + autoreload, http://localhost:8080
+#   trunk build --release    # optimized dist/ (runs wasm-opt -Oz via data-wasm-opt)
+#
+# `index.html` (alongside this file) is the entry point: it compiles the
+# `hbt-clearance-viewer` bin to wasm (data-bin) and copies `assets/` (the GLB +
+# shaders) into `dist/assets/` so Bevy's AssetServer resolves them on web.
+# The native build is unaffected — Trunk only drives the wasm32 target.
+
+[build]
+target = "index.html"
+dist = "dist"
+# Serve assets/code from the dist root; the app fetches /assets/hbt_assembly.glb.
+public_url = "/"
+
+[serve]
+# Match Trunk's default; documented here so the URL is unambiguous.
+address = "127.0.0.1"
+port = 8080
+# Auto-reload the page when the build changes.
+no_autoreload = false

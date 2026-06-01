@@ -41,6 +41,13 @@ const CLEAR_COLOR: Color = Color::srgb(
 /// the lighting rig, and every feature plugin (live + Wave-3 stubs). The
 /// `HBT_SMOKE` env adds a headless boot check that exits after a few frames.
 pub fn build_app() -> App {
+    // On wasm, route Rust panics to the browser console with a readable backtrace
+    // instead of the opaque default "unreachable executed" trap. First thing in
+    // the builder so a panic during plugin setup is still legible. No-op / absent
+    // on native.
+    #[cfg(target_arch = "wasm32")]
+    console_error_panic_hook::set_once();
+
     let mut app = App::new();
     let smoke = std::env::var("HBT_SMOKE").is_ok();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -51,6 +58,12 @@ pub fn build_app() -> App {
             // the render path) but not a visible window — keep it hidden so
             // headless verification doesn't flash a window on screen.
             visible: !smoke,
+            // On web, attach to the `#bevy` canvas in the Trunk `index.html` so the
+            // page controls placement/sizing; native ignores this (winit creates
+            // its own OS window). `None` (the native default) lets winit create &
+            // append its own canvas — we want the styled one in the harness.
+            #[cfg(target_arch = "wasm32")]
+            canvas: Some("#bevy".to_string()),
             ..default()
         }),
         ..default()
