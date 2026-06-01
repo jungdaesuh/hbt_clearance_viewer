@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core"]
+members = ["crates/core", "crates/app"]
 
 [workspace.package]
 edition = "2021"
@@ -11,6 +11,9 @@ repository = "columbia/CAD/banana_coils/hbt_clearance_viewer"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 glam = "0.30"
+# Bevy app crate (Phase 2+). Default features keep the WebGL2 backend on for the
+# eventual wasm build; we do NOT enable webgpu. Version pinned via Cargo.lock.
+bevy = "0.18"
 # Swept-solid interference engine (Phase 5). f32, BVH-accelerated, wasm-capable.
 parry3d = "0.28"
 # GLB ingest for the interference integration test ONLY (core stays IO-free).

@@ -1,0 +1,405 @@
+//! Shared ECS types + resources for the clearance viewer.
+//!
+//! This module is the single source of truth for the components, resources, and
+//! events the feature plugins (scene, camera, coils, cutaway, ui, picking, csv)
+//! all build on. It owns the `Group` material table (ported from the HTML
+//! `GROUPS`/`NICE` maps) and the node-name → group map so the GLB can be skinned
+//! per-group in code (the asset carries no materials). Colours are sRGB hex.
+
+use bevy::prelude::*;
+use hbt_clearance_core::{compute, parse_coil_csv, ClearanceReport, CoilSet, Params};
+
+/// Installs the shared resources at startup: default `Params` (overlaid by the
+/// bundled CSV's metadata), the parsed `Coils`, and the analytic `Clearance`.
+pub struct StatePlugin;
+
+impl Plugin for StatePlugin {
+    fn build(&self, app: &mut App) {
+        let (params, coils, clearance) = default_dataset().into_resources();
+        app.add_message::<CoilsChanged>()
+            .init_resource::<ViewMode>()
+            .init_resource::<ColorMode>()
+            .init_resource::<CutawayState>()
+            .insert_resource(params)
+            .insert_resource(coils)
+            .insert_resource(clearance);
+    }
+}
+
+/// Bundled `sample_coils.csv`, parsed + its metadata overlaid onto `Params`, with
+/// the analytic clearance precomputed. Inlined at compile time so the default
+/// dataset is always available without a runtime asset round-trip.
+const SAMPLE_CSV: &str = include_str!("../../../assets/sample_coils.csv");
+
+/// Parse the bundled CSV, overlay its metadata, and compute the analytic report.
+/// A malformed bundle is a build-time invariant (the file ships with the crate),
+/// so a parse failure here is a programmer error and `expect` is the honest signal.
+fn default_dataset() -> DatasetBundle {
+    let parsed = parse_coil_csv(SAMPLE_CSV).expect("bundled sample_coils.csv must parse");
+    let mut params = Params::default();
+    params.apply_meta(parsed.meta.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let report = compute(&parsed.coils, &params);
+    DatasetBundle {
+        params,
+        coils: parsed.coils,
+        report,
+    }
+}
+
+/// The three pieces of state that travel together so a CSV reload can swap them
+/// as a unit. `StatePlugin` unpacks this into the individual resources at startup.
+struct DatasetBundle {
+    params: Params,
+    coils: CoilSet,
+    report: ClearanceReport,
+}
+
+// --- Components -------------------------------------------------------------
+
+/// Marks a spawned mesh entity as belonging to a machine `Group` (drives its
+/// material + per-group visibility toggles).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupTag(pub Group);
+
+/// Whether a coil entity is the display tube or the as-built U-channel frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoilKind {
+    /// Display-only conductor tube.
+    Tube,
+    /// As-built U-channel frame (visible only in `ViewMode::AsBuilt`).
+    Frame,
+}
+
+/// Marks a spawned coil mesh entity with its coil id + which geometry it is.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct CoilTag {
+    pub id: String,
+    pub kind: CoilKind,
+}
+
+/// Human-readable label for hover tooltips (the HTML `NICE` map, or a title-case
+/// fallback).
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct PartLabel(pub String);
+
+/// The Z-up→Y-up root the machine + coils are parented under (`rotation.x = -π/2`),
+/// so the Y-up orbit camera frames the Z-up physical geometry correctly.
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct MachineRoot;
+
+// --- Resources --------------------------------------------------------------
+
+/// Active physical parameters (the canonical contract, overlaid by CSV metadata).
+#[derive(Resource, Debug, Clone)]
+pub struct AppParams(pub Params);
+
+/// The currently loaded coil set, in first-seen order.
+#[derive(Resource, Debug, Clone)]
+pub struct Coils(pub CoilSet);
+
+/// The analytic clearance report for the current coils + params (the f64 SSOT;
+/// the swept-solid interference report is wired in Wave 3 / Phase 5).
+#[derive(Resource, Debug, Clone)]
+pub struct Clearance(pub ClearanceReport);
+
+/// Filament (centerline tube) vs As-built (U-channel frame) display mode.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    /// Show conductor tubes only.
+    #[default]
+    Filament,
+    /// Also show the as-built U-channel frames.
+    AsBuilt,
+}
+
+/// Colour coils by ±pair grouping or by clearance status.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorMode {
+    /// Colour by ±pair (circular-mean-φ grouping).
+    #[default]
+    Pair,
+    /// Colour by red/amber/green clearance status.
+    Clearance,
+}
+
+/// Cutaway clip mode (mirrors the HTML `cut-mode` dropdown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CutawayMode {
+    /// No clipping.
+    #[default]
+    Off,
+    /// Rotating poloidal clip plane (normal sweeps the toroidal angle).
+    Toroidal,
+    /// Horizontal clip plane at a given height.
+    Equatorial,
+}
+
+/// Cutaway state: the mode plus a normalised slider position in `[0, 1]` (toroidal
+/// angle fraction, or equatorial-height fraction).
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
+pub struct CutawayState {
+    pub mode: CutawayMode,
+    /// Normalised slider position `[0, 1]`; meaning depends on `mode`.
+    pub position: f32,
+}
+
+// --- Message (buffered event) -----------------------------------------------
+
+/// Written when the coils or params change (e.g. a CSV reload), so dependent
+/// systems recolour, rebuild geometry, redraw the callout, and refit the camera.
+/// In Bevy 0.18 buffered events are `Message`s (read via `MessageReader`); the
+/// `Event` trait is reserved for observer-triggered events.
+#[derive(Message, Debug, Clone, Copy)]
+pub struct CoilsChanged;
+
+// --- Group material table (ported from the HTML `GROUPS`) -------------------
+
+/// A machine part group. Each maps to a `StandardMaterial` and a default
+/// visibility, ported verbatim from the HTML `GROUPS` table plus the two new
+/// `banana_*` nodes the HTML never rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Group {
+    Vessel,
+    Shells,
+    Sensors,
+    Solenoid,
+    Remc,
+    FramePieces,
+    Sample,
+    Banana,
+}
+
+impl Group {
+    /// All groups, for building per-group UI toggles.
+    pub const ALL: [Group; 8] = [
+        Group::Vessel,
+        Group::Shells,
+        Group::Sensors,
+        Group::Solenoid,
+        Group::Remc,
+        Group::FramePieces,
+        Group::Sample,
+        Group::Banana,
+    ];
+
+    /// Legend label for this group (the HTML `GROUPS[g].label`).
+    pub fn label(&self) -> &'static str {
+        match self {
+            Group::Vessel => "Vacuum vessel",
+            Group::Shells => "Conducting shells",
+            Group::Sensors => "Sensor arrays",
+            Group::Solenoid => "Solenoid mounts",
+            Group::Remc => "REMC mounts",
+            Group::FramePieces => "Frame pieces (tray)",
+            Group::Sample => "Sample parts",
+            Group::Banana => "Banana coil frame",
+        }
+    }
+
+    /// Whether the group is shown by default (HTML `on` flag; `false` for
+    /// `frame_pieces`, `sample`, and the new `banana_*` reference nodes).
+    pub fn default_visible(&self) -> bool {
+        !matches!(self, Group::FramePieces | Group::Sample | Group::Banana)
+    }
+
+    /// Convenience: the default `Visibility` for this group.
+    pub fn default_visibility(&self) -> Visibility {
+        if self.default_visible() {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        }
+    }
+
+    /// Per-group `StandardMaterial`, ported from the HTML `GROUPS` table. Defaults
+    /// are metallic 0.25 / roughness 0.55 / opaque / single-sided unless a group
+    /// overrides them. Transparent groups use `AlphaMode::Blend`; the vessel is
+    /// additionally double-sided with depth-write off (matches `side:2, dw:false`).
+    pub fn material(&self) -> StandardMaterial {
+        match self {
+            Group::Vessel => StandardMaterial {
+                base_color: Color::srgb_u8(0x9f, 0xb6, 0xc9).with_alpha(0.16),
+                metallic: 0.25,
+                perceptual_roughness: 0.55,
+                alpha_mode: AlphaMode::Blend,
+                cull_mode: None,
+                double_sided: true,
+                ..default()
+            },
+            Group::Shells => StandardMaterial {
+                base_color: Color::srgb_u8(0xc7, 0xcc, 0xd3).with_alpha(0.50),
+                metallic: 0.4,
+                perceptual_roughness: 0.45,
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            },
+            Group::Sensors => opaque(Color::srgb_u8(0x33, 0xd1, 0x7a), 0.95),
+            Group::Solenoid => opaque(Color::srgb_u8(0xb0, 0x72, 0xe0), 0.95),
+            Group::Remc => opaque(Color::srgb_u8(0xe0, 0x82, 0x3c), 0.95),
+            Group::FramePieces => StandardMaterial {
+                base_color: Color::srgb_u8(0x7f, 0x88, 0x96),
+                metallic: 0.5,
+                perceptual_roughness: 0.4,
+                ..default()
+            },
+            Group::Sample => opaque(Color::srgb_u8(0xd9, 0xc0, 0x8a), 1.0),
+            Group::Banana => opaque(Color::srgb_u8(0x8a, 0xa0, 0xc0), 1.0),
+        }
+    }
+
+    /// Map a GLB node/mesh name to its group (the HTML `MANIFEST[].group`), plus
+    /// the two new `banana_*` nodes. Returns `None` for an unrecognised name so
+    /// the caller can decide how to handle it (skip + warn).
+    pub fn from_node_name(name: &str) -> Option<Group> {
+        match name {
+            "vessel_large_ports" | "vessel_small_ports" => Some(Group::Vessel),
+            "shells" => Some(Group::Shells),
+            "sensors_PA" | "sensors_TA" => Some(Group::Sensors),
+            "mounts_HFS_sol" | "mounts_LFS_sol" => Some(Group::Solenoid),
+            "remc_end_flange" | "remc_mid_chamber" | "remc_shaft_collars" => Some(Group::Remc),
+            "frame_piece_bend" | "frame_piece_body1" | "frame_piece_body2"
+            | "frame_piece_body3" | "frame_piece_body4" | "frame_piece_body5"
+            | "frame_piece_body6" | "frame_piece_end" => Some(Group::FramePieces),
+            "sample_HFS_angled" | "sample_HFS_flat" | "sample_LFS_angled" => Some(Group::Sample),
+            "banana_frame_channel" | "banana_collars" => Some(Group::Banana),
+            _ => None,
+        }
+    }
+}
+
+/// Default opaque material with the group's standard metallic/roughness; `alpha`
+/// stays in `base_color` so semi-opaque groups (sensors/solenoid/remc at 0.95)
+/// match the HTML without flipping to blended rendering.
+fn opaque(color: Color, alpha: f32) -> StandardMaterial {
+    StandardMaterial {
+        base_color: color.with_alpha(alpha),
+        metallic: 0.25,
+        perceptual_roughness: 0.55,
+        ..default()
+    }
+}
+
+/// Human-readable part label for a GLB node name (the HTML `NICE` map), falling
+/// back to a title-cased version of the raw name for anything unmapped.
+pub fn nice_label(name: &str) -> String {
+    let mapped = match name {
+        "vessel_large_ports" => "Vessel — large ports",
+        "vessel_small_ports" => "Vessel — small ports",
+        "shells" => "Conducting shells",
+        "sensors_PA" => "PA sensor shields",
+        "sensors_TA" => "TA frames & sensors",
+        "mounts_HFS_sol" => "HFS solenoid mounts",
+        "mounts_LFS_sol" => "LFS solenoid",
+        "remc_end_flange" => "REMC end-flange",
+        "remc_mid_chamber" => "REMC mid-chamber",
+        "remc_shaft_collars" => "REMC shaft collars",
+        "sample_HFS_angled" => "HFS angled (sample)",
+        "sample_HFS_flat" => "HFS flat (sample)",
+        "sample_LFS_angled" => "LFS angled (sample)",
+        "frame_piece_bend" => "Frame piece — bend",
+        "frame_piece_body1" => "Frame piece — body 1",
+        "frame_piece_body2" => "Frame piece — body 2",
+        "frame_piece_body3" => "Frame piece — body 3",
+        "frame_piece_body4" => "Frame piece — body 4",
+        "frame_piece_body5" => "Frame piece — body 5",
+        "frame_piece_body6" => "Frame piece — body 6",
+        "frame_piece_end" => "Frame piece — end",
+        "banana_frame_channel" => "Banana — frame channel",
+        "banana_collars" => "Banana — collars",
+        _ => return title_case(name),
+    };
+    mapped.to_string()
+}
+
+/// Title-case fallback: split on `_`, capitalise each word, join with spaces.
+fn title_case(name: &str) -> String {
+    name.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Helper used by `StatePlugin` to unpack the bundled dataset into the three
+/// individual resources at startup. Kept here so the field plumbing stays beside
+/// the resource definitions (SSOT).
+impl DatasetBundle {
+    fn into_resources(self) -> (AppParams, Coils, Clearance) {
+        (
+            AppParams(self.params),
+            Coils(self.coils),
+            Clearance(self.report),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_map_covers_every_known_node() {
+        // The 23 GLB nodes (HTML MANIFEST names) plus the two new banana nodes all map.
+        for name in [
+            "vessel_large_ports",
+            "vessel_small_ports",
+            "shells",
+            "sensors_PA",
+            "sensors_TA",
+            "mounts_HFS_sol",
+            "mounts_LFS_sol",
+            "remc_end_flange",
+            "remc_mid_chamber",
+            "remc_shaft_collars",
+            "sample_HFS_angled",
+            "sample_HFS_flat",
+            "sample_LFS_angled",
+            "frame_piece_bend",
+            "frame_piece_body1",
+            "frame_piece_body2",
+            "frame_piece_body3",
+            "frame_piece_body4",
+            "frame_piece_body5",
+            "frame_piece_body6",
+            "frame_piece_end",
+            "banana_frame_channel",
+            "banana_collars",
+        ] {
+            assert!(
+                Group::from_node_name(name).is_some(),
+                "unmapped GLB node: {name}"
+            );
+        }
+        assert!(Group::from_node_name("nonexistent_node").is_none());
+    }
+
+    #[test]
+    fn default_visibility_matches_html_on_flags() {
+        // HTML: frame_pieces/sample default off; everything else on. Banana off (new).
+        assert!(Group::Vessel.default_visible());
+        assert!(Group::Shells.default_visible());
+        assert!(!Group::FramePieces.default_visible());
+        assert!(!Group::Sample.default_visible());
+        assert!(!Group::Banana.default_visible());
+    }
+
+    #[test]
+    fn nice_label_falls_back_to_title_case() {
+        assert_eq!(nice_label("remc_mid_chamber"), "REMC mid-chamber");
+        assert_eq!(nice_label("frame_piece_body1"), "Frame piece — body 1");
+        assert_eq!(nice_label("some_new_part"), "Some New Part");
+    }
+
+    #[test]
+    fn bundled_dataset_parses_and_computes() {
+        let bundle = default_dataset();
+        assert!(!bundle.coils.is_empty(), "sample CSV must yield coils");
+        assert!(bundle.report.cc_min.is_finite());
+    }
+}

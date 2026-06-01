@@ -1,0 +1,20 @@
+[package]
+name = "hbt-clearance-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Bevy desktop/web viewer for HBT-EP banana-coil clearances (renders the core engine)."
+
+[lib]
+name = "hbt_clearance_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hbt-clearance-viewer"
+path = "src/main.rs"
+
+[dependencies]
+# Default features include the WebGL2 backend (kept for the eventual wasm build);
+# webgpu is intentionally NOT enabled.
+bevy = { workspace = true }
+hbt-clearance-core = { path = "../core" }
