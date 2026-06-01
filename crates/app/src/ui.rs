@@ -862,6 +862,11 @@ fn set_slider(
     mut cutaway: ResMut<CutawayState>,
     mut alpha: ResMut<VesselAlpha>,
 ) {
+    // `normalized` is `Some` whenever the cursor position is known (even off the
+    // track, where `.clamp` below pins it to the nearest end like a native range
+    // slider). It is `None` only when the cursor leaves the window entirely.
+    // note: in that off-window case the value freezes at its last point (minor UX);
+    // clamping there would need the raw window cursor, not worth the plumbing.
     let Some(pos) = rel.normalized else {
         return;
     };
@@ -1072,6 +1077,7 @@ fn mm(value: f64) -> i64 {
 fn update_hud(
     clearance: Res<Clearance>,
     interference: Res<Interference>,
+    params: Res<AppParams>,
     mut hud: Query<&mut Text, With<HudText>>,
     mut dots: Query<(&StatusDot, &mut BackgroundColor)>,
 ) {
@@ -1111,11 +1117,14 @@ fn update_hud(
         text.0 = body;
     }
 
-    // Dot bands, ported verbatim from the HTML thresholds.
+    // Dot bands, ported verbatim from the HTML thresholds. The contract limits are
+    // read from the live `AppParams` (SSOT) — the HTML reads `PARAMS.cc_limit_mm` /
+    // `PARAMS.coil_plasma_limit_mm`, so this tracks the active run rather than a
+    // freshly-constructed default.
     for (dot, mut bg) in dots.iter_mut() {
         bg.0 = match dot {
             StatusDot::CoilCoil => {
-                if c.cc_min < c.cc_limit_or_default() {
+                if c.cc_min < params.0.cc_limit_mm {
                     WARN
                 } else {
                     OK
@@ -1129,30 +1138,12 @@ fn update_hud(
                 }
             }
             StatusDot::Shell => {
-                if c.shell_min < c.coil_plasma_limit_or_default() {
+                if c.shell_min < params.0.coil_plasma_limit_mm {
                     BAD
                 } else {
                     WARN
                 }
             }
         };
-    }
-}
-
-/// The clearance report carries no contract limits, so the HUD reads them from the
-/// canonical defaults (the HTML reads `PARAMS.cc_limit_mm` / `coil_plasma_limit_mm`;
-/// these are fixed at 50 mm / 15 mm in the HBT-EP contract and never overlaid by CSV
-/// metadata, so anchoring to the defaults reproduces the reference exactly).
-trait ContractLimits {
-    fn cc_limit_or_default(&self) -> f64;
-    fn coil_plasma_limit_or_default(&self) -> f64;
-}
-
-impl ContractLimits for hbt_clearance_core::ClearanceReport {
-    fn cc_limit_or_default(&self) -> f64 {
-        hbt_clearance_core::Params::default().cc_limit_mm
-    }
-    fn coil_plasma_limit_or_default(&self) -> f64 {
-        hbt_clearance_core::Params::default().coil_plasma_limit_mm
     }
 }

@@ -95,7 +95,14 @@ fn dist(a: Point, b: Point) -> f64 {
 /// - "as-built" figures subtract the full bracket width/depth — a worst case
 ///   (real metal-to-metal gap needs swept-solid geometry, added later).
 ///
-/// A coil with no other coil to compare against keeps an infinite `cc`.
+/// No-neighbour sentinel: for fewer than 2 coils there is no pair to measure, so
+/// `cc`/`cc_min` stay `f64::INFINITY` and `cc_pair`/`cc_loc` stay `["",""]`/`None`.
+/// This intentionally DIVERGES from the JS reference, which uses a finite `1e9`
+/// sentinel — `INFINITY`/`None` is the cleaner, unambiguous representation of "no
+/// neighbour". The two agree for every N≥2 case (every sentinel is overwritten by
+/// a real measured pair before it is read), so parity holds for all real inputs;
+/// they differ only in the degenerate 0-or-1-coil report. `wall`/`shell` are
+/// per-coil analytic figures and are finite regardless of coil count.
 pub fn compute(coils: &CoilSet, params: &Params) -> ClearanceReport {
     let cs: Vec<&crate::coils::Coil> = coils.iter().collect();
     let n = cs.len();
@@ -177,5 +184,40 @@ pub fn compute(coils: &CoilSet, params: &Params) -> ClearanceReport {
         outboard_fits: params.bracket_d_mm < wall_min,
         shell_min,
         shell_asbuilt: shell_min - params.bracket_d_mm,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coils::Coil;
+
+    /// A single coil has no other coil to pair with, so the coil↔coil sentinel
+    /// stays at its "no neighbour" value (INFINITY / empty / None) while the
+    /// per-coil analytic wall/shell figures are still measured (finite).
+    #[test]
+    fn single_coil_has_no_neighbour() {
+        // One coil near the winding surface (R0 = 0.976 m), two points so the
+        // centerline is non-degenerate.
+        let coils = CoilSet::from_coils(vec![Coil {
+            id: "solo".to_string(),
+            points: vec![[0.976, 0.0, 0.0], [0.0, 0.976, 0.0]],
+        }]);
+        let report = compute(&coils, &Params::default());
+
+        assert!(
+            report.cc_min.is_infinite(),
+            "no pair -> cc_min stays INFINITY"
+        );
+        assert_eq!(report.cc_pair, ["".to_string(), "".to_string()]);
+        assert!(report.cc_loc.is_none());
+
+        let (_, pc) = &report.per[0];
+        assert!(
+            pc.cc.is_infinite(),
+            "the lone coil has no neighbour distance"
+        );
+        assert!(pc.wall.is_finite(), "wall is a per-coil analytic figure");
+        assert!(pc.shell.is_finite(), "shell is a per-coil analytic figure");
     }
 }
