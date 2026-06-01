@@ -21,7 +21,8 @@ use crate::camera::Orbit;
 use crate::csv_load::OpenCsvDialogRequest;
 use crate::materials::ClipMaterial;
 use crate::state::{
-    Clearance, ColorMode, CutawayMode, CutawayState, Group, GroupTag, Interference, ViewMode,
+    AppParams, Clearance, ColorMode, CutawayMode, CutawayState, Group, GroupTag, Interference,
+    MachineMeshes, ViewMode,
 };
 
 /// Installs the UI: one startup spawn of the whole tree, plus the per-frame
@@ -42,6 +43,8 @@ impl Plugin for UiPlugin {
                     sync_cutaway_slider_visibility,
                     sync_slider_fills,
                     update_hud,
+                    hide_loading_overlay,
+                    update_warning_banner,
                 ),
             );
     }
@@ -161,6 +164,15 @@ enum StatusDot {
     Shell,
 }
 
+/// The full-window "Building viewer…" overlay (HTML `#load`); hidden once the
+/// machine meshes finish loading.
+#[derive(Component, Debug, Clone, Copy)]
+struct LoadingOverlay;
+
+/// The top-centre warning banner `Text` (HTML `#banner`); shown by `update_warning_banner`.
+#[derive(Component, Debug, Clone, Copy)]
+struct WarningBanner;
+
 // --- Spawn -------------------------------------------------------------------
 
 /// Build the whole UI tree once at startup. Each panel is an absolutely-positioned
@@ -172,6 +184,8 @@ fn spawn_ui(mut commands: Commands) {
     spawn_cutaway_panel(&mut commands);
     spawn_hud(&mut commands);
     spawn_tools(&mut commands);
+    spawn_warning_banner(&mut commands);
+    spawn_loading_overlay(&mut commands);
 }
 
 /// Top-centre title block (two text lines), non-interactive.
@@ -405,6 +419,80 @@ fn spawn_tools(commands: &mut Commands) {
     add_tool_button(commands, bar, "Load coils (CSV)", Action::LoadCsv);
     add_tool_button(commands, bar, "Spin", Action::ToggleSpin);
     add_tool_button(commands, bar, "Reset", Action::ResetCamera);
+}
+
+/// The clear/background colour (`--bg` = `#0b0e14`), used to make the loading
+/// overlay fully occlude the 3D view until the machine has loaded.
+const CLEAR_BG: Color = Color::srgb(
+    0x0b as f32 / 255.0,
+    0x0e as f32 / 255.0,
+    0x14 as f32 / 255.0,
+);
+/// Warning-banner panel fill + border (HTML `rgba(40,30,10,.6)` / `#5a4a1a`).
+const BANNER_BG: Color = Color::srgba(40.0 / 255.0, 30.0 / 255.0, 10.0 / 255.0, 0.6);
+const BANNER_BORDER: Color = Color::srgb(
+    0x5a as f32 / 255.0,
+    0x4a as f32 / 255.0,
+    0x1a as f32 / 255.0,
+);
+
+/// Full-window loading overlay (HTML `#load`): a centred "Building viewer…" label
+/// over the clear colour, on top of everything (high z), ignoring picks. Visible at
+/// startup; `hide_loading_overlay` collapses it once the machine meshes are ready.
+fn spawn_loading_overlay(commands: &mut Commands) {
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(0.0),
+            left: px(0.0),
+            right: px(0.0),
+            bottom: px(0.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        BackgroundColor(CLEAR_BG),
+        GlobalZIndex(40),
+        Pickable::IGNORE,
+        LoadingOverlay,
+        children![(
+            Text::new("Building viewer…"),
+            TextFont {
+                font_size: 16.0,
+                ..default()
+            },
+            TextColor(TXT),
+        )],
+    ));
+}
+
+/// Top-centre warning banner (HTML `#banner`): hidden by default, shown by
+/// `update_warning_banner`. Amber text on a dark-amber panel; non-interactive.
+fn spawn_warning_banner(commands: &mut Commands) {
+    commands.spawn((
+        Text::new(""),
+        TextFont {
+            font_size: SMALL_FONT,
+            ..default()
+        },
+        TextColor(WARN),
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(46.0),
+            left: percent(50.0),
+            margin: UiRect::left(px(-150.0)),
+            max_width: px(300.0),
+            padding: UiRect::axes(px(9.0), px(3.0)),
+            border: UiRect::all(px(1.0)),
+            border_radius: BorderRadius::all(px(6.0)),
+            display: Display::None,
+            ..default()
+        },
+        BackgroundColor(BANNER_BG),
+        BorderColor::all(BANNER_BORDER),
+        Pickable::IGNORE,
+        WarningBanner,
+    ));
 }
 
 // --- Reusable widget helpers (DRY) ------------------------------------------
@@ -914,6 +1002,49 @@ fn sync_slider_fills(
             SliderKind::CutawayPosition => cutaway.position,
         };
         node.width = percent(value.clamp(0.0, 1.0) * 100.0);
+    }
+}
+
+/// Collapse the loading overlay once the GLB vessel/shell meshes are loaded (the
+/// HTML fades `#load` out after the first build). Cheap: only writes when the
+/// overlay is still shown, and `MachineMeshes::ready()` is a two-`Option` check.
+fn hide_loading_overlay(
+    machine: Res<MachineMeshes>,
+    mut overlay: Query<&mut Node, With<LoadingOverlay>>,
+) {
+    if !machine.ready() {
+        return;
+    }
+    for mut node in overlay.iter_mut() {
+        node.display = Display::None;
+    }
+}
+
+/// Drive the warning banner from `AppParams` (HTML's two `#banner` conditions): TF
+/// over the 80 kA hardware limit, else a stale-run notice, else hidden. Runs only
+/// when `AppParams` changes (a CSV reload), so the banner tracks the active run.
+fn update_warning_banner(
+    params: Res<AppParams>,
+    mut banner: Query<(&mut Text, &mut Node), With<WarningBanner>>,
+) {
+    if !params.is_changed() {
+        return;
+    }
+    let message = if let Some(tf) = params.0.tf_ka.filter(|tf| tf.abs() > 80.0) {
+        Some(format!("⚠ TF={tf} kA exceeds 80 kA hardware limit"))
+    } else if params.0.run_id.to_lowercase().contains("stale") {
+        Some("⚠ Showing stale coils — drag-drop a corrected set to update".to_string())
+    } else {
+        None
+    };
+    if let Ok((mut text, mut node)) = banner.single_mut() {
+        match message {
+            Some(msg) => {
+                text.0 = msg;
+                node.display = Display::Flex;
+            }
+            None => node.display = Display::None,
+        }
     }
 }
 
