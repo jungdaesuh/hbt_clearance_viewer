@@ -18,3 +18,4 @@ path = "src/main.rs"
 # webgpu is intentionally NOT enabled.
 bevy = { workspace = true }
 hbt-clearance-core = { path = "../core" }
+rfd = "0.17.2"
