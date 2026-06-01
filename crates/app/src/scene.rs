@@ -77,12 +77,20 @@ struct GltfAssets<'w> {
 fn spawn_machine_when_loaded(
     mut commands: Commands,
     mut machine: ResMut<MachineAsset>,
+    asset_server: Res<AssetServer>,
     assets: GltfAssets,
     mut materials: ResMut<Assets<ClipMaterial>>,
     mut machine_meshes: ResMut<MachineMeshes>,
     roots: Query<Entity, With<MachineRoot>>,
 ) {
     if machine.spawned {
+        return;
+    }
+    // Wait for the GLB *and its sub-assets* (meshes) to finish loading before the
+    // one-shot spawn: the vessel/shell harvest below reads the mesh CPU data out of
+    // `Assets<Mesh>` directly, and the `spawned` latch means a too-early read never
+    // retries — which would leave `MachineMeshes` empty (no interference).
+    if !asset_server.is_loaded_with_dependencies(&machine.gltf) {
         return;
     }
     let Some(gltf) = assets.gltfs.get(&machine.gltf) else {
@@ -151,7 +159,11 @@ fn spawn_machine_when_loaded(
     machine_meshes.shell = shell.into_mesh();
 
     machine.spawned = true;
-    info!("machine spawned: {} named nodes", gltf.named_nodes.len());
+    info!(
+        "machine spawned: {} named nodes; interference meshes ready={}",
+        gltf.named_nodes.len(),
+        machine_meshes.ready()
+    );
 }
 
 /// Recompute the clearance + interference reports. Runs the analytic clearance
@@ -193,18 +205,16 @@ struct MeshAccum {
 }
 
 impl MeshAccum {
-    /// Append a Bevy `Mesh`'s positions (transformed by `transform`) + indices.
-    /// Meshes lacking `Float32x3` positions or an index buffer are skipped (the
-    /// interference engine needs indexed triangle data; an attribute-less mesh
-    /// carries no triangles to add).
+    /// Append a Bevy `Mesh`'s positions (transformed by `transform`) + triangle
+    /// indices. Meshes lacking `Float32x3` positions are skipped. Bevy's glTF
+    /// loader emits these GLB surfaces as NON-indexed `TriangleList`s (positions
+    /// only, no index buffer), so when `indices()` is absent we synthesize the
+    /// implicit run `0,1,2,…` (every 3 consecutive vertices = one triangle).
     fn add(&mut self, mesh: &Mesh, transform: &Transform) {
         let Some(positions) = mesh
             .attribute(Mesh::ATTRIBUTE_POSITION)
             .and_then(|attr| attr.as_float3())
         else {
-            return;
-        };
-        let Some(indices) = mesh.indices() else {
             return;
         };
 
@@ -215,7 +225,12 @@ impl MeshAccum {
                 .iter()
                 .map(|&p| affine.transform_point3(Vec3::from_array(p)).to_array()),
         );
-        self.indices.extend(indices.iter().map(|i| base + i as u32));
+        match mesh.indices() {
+            Some(indices) => self.indices.extend(indices.iter().map(|i| base + i as u32)),
+            None => self
+                .indices
+                .extend((0..positions.len() as u32).map(|i| base + i)),
+        }
     }
 
     /// Finalise into a `geom::Mesh`, or `None` if no triangles were accumulated.
