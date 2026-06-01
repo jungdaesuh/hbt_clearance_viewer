@@ -7,6 +7,7 @@ description = "Pure clearance/geometry engine for the HBT-EP banana-coil viewer 
 
 [dependencies]
 serde = { workspace = true }
+glam = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

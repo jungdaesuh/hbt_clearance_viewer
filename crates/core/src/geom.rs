@@ -1,0 +1,263 @@
+//! Coil display + as-built geometry, ported from the viewer's `coil_math.js`.
+//!
+//! All lengths are in metres. [`frames`] and [`u_channel`] are exact ports of the
+//! reference `frames()` / `buildUChannel()` (f64 math, pinned by `tests/geom.rs`).
+//! [`u_channel`] emits the closed, consistently-wound (outward) as-built metal
+//! envelope that Phase 5 feeds to parry3d for signed penetration; [`tube`] is a
+//! display-only conductor sweep (never used by clearances or interference).
+
+use crate::coils::Point;
+use crate::params::Params;
+use glam::DVec3;
+
+/// Per-point centerline frame, an orthonormal right-handed basis `(tangent,
+/// radial, tangential)` with `tangential = tangent × radial`. Field naming
+/// mirrors the JS (`T` = tangent, `rad` = radial, `tang` = tangential).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    /// Centerline tangent (forward along the closed polyline), unit length.
+    pub tangent: [f64; 3],
+    /// Outward radial direction from the winding axis at this point, unit length.
+    pub radial: [f64; 3],
+    /// In-frame transverse direction `tangent × radial`, unit length.
+    pub tangential: [f64; 3],
+}
+
+/// A plain triangle mesh in metres: `f32` vertices (GPU + parry3d are both f32)
+/// and a flat `[i0, i1, i2, …]` index list (3 indices per triangle).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mesh {
+    pub positions: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+}
+
+/// Length-safe normalize: `|v| < 1e-12` falls back to the JS `1e-12` divisor
+/// (the reference's `Math.hypot(...)||1e-12`), so a degenerate segment yields a
+/// near-zero vector rather than NaN — matching the port byte-for-byte.
+fn nrm(v: DVec3) -> DVec3 {
+    let len = v.length();
+    v / if len > 1e-12 { len } else { 1e-12 }
+}
+
+/// Per-point frames for a closed centerline, exact port of JS `frames(P, R0)`.
+/// `r0` is the winding-surface major radius (m). The tangent is the central
+/// difference of the neighbours; the radial points from the on-axis ring point
+/// `R0·(cosφ, sinφ, 0)` to the centerline, re-orthogonalised against the tangent.
+pub fn frames(points: &[Point], r0: f64) -> Vec<Frame> {
+    let n = points.len();
+    (0..n)
+        .map(|i| {
+            let p = DVec3::from(points[i]);
+            let prev = DVec3::from(points[(i + n - 1) % n]);
+            let next = DVec3::from(points[(i + 1) % n]);
+            let tangent = nrm(next - prev);
+            let phi = p.y.atan2(p.x);
+            let axis = DVec3::new(r0 * phi.cos(), r0 * phi.sin(), 0.0);
+            let radial0 = nrm(p - axis);
+            let tangential = nrm(tangent.cross(radial0));
+            let radial = nrm(tangential.cross(tangent));
+            Frame {
+                tangent: tangent.to_array(),
+                radial: radial.to_array(),
+                tangential: tangential.to_array(),
+            }
+        })
+        .collect()
+}
+
+/// The 8-vertex U-channel cross-section ring `(u, v)` in (tangential, radial)
+/// metres, from JS `prof` with half-width `w`, half-depth `h`, wall `t`.
+fn profile(w: f64, h: f64, t: f64) -> [(f64, f64); 8] {
+    [
+        (-w, -h),
+        (w, -h),
+        (w, h),
+        (w - t, h),
+        (w - t, -h + t),
+        (-w + t, -h + t),
+        (-w + t, h),
+        (-w, h),
+    ]
+}
+
+/// Closed-mesh signed volume (×6) from the divergence theorem over its triangles;
+/// positive iff the triangle winding is globally outward. Used to orient
+/// [`u_channel`] without hand-tracking the profile/sweep handedness.
+fn signed_volume_x6(m: &Mesh) -> f64 {
+    m.indices
+        .chunks_exact(3)
+        .map(|f| {
+            let a = DVec3::from(m.positions[f[0] as usize].map(f64::from));
+            let b = DVec3::from(m.positions[f[1] as usize].map(f64::from));
+            let c = DVec3::from(m.positions[f[2] as usize].map(f64::from));
+            a.dot(b.cross(c))
+        })
+        .sum()
+}
+
+/// Swap the 2nd/3rd index of every triangle, reversing global winding.
+fn flip_winding(indices: &mut [u32]) {
+    for f in indices.chunks_exact_mut(3) {
+        f.swap(1, 2);
+    }
+}
+
+/// As-built U-channel envelope for one closed coil, exact port of JS
+/// `buildUChannel`: the closed 8-vertex profile (m vertices, `j2=(i+1)%m`) swept
+/// along the closed centerline (`i2=(i+1)%n`) gives a boundary-free torus-topology
+/// surface of `2·n·m` triangles. Winding is normalised to globally outward so the
+/// downstream parry3d penetration sign is correct. Lengths in metres: `r0` is the
+/// winding major radius, `half_w`/`half_d` the profile half-extents, `wall` the
+/// channel wall thickness.
+pub fn u_channel(coil: &[Point], r0: f64, half_w: f64, half_d: f64, wall: f64) -> Mesh {
+    let fr = frames(coil, r0);
+    let prof = profile(half_w, half_d, wall);
+    let n = coil.len();
+    let m = prof.len();
+
+    let positions: Vec<[f32; 3]> = (0..n)
+        .flat_map(|i| {
+            let p = DVec3::from(coil[i]);
+            let f = fr[i];
+            let tang = DVec3::from(f.tangential);
+            let rad = DVec3::from(f.radial);
+            prof.iter()
+                .map(move |&(u, v)| (p + u * tang + v * rad).as_vec3().to_array())
+        })
+        .collect();
+
+    let mut indices: Vec<u32> = (0..n)
+        .flat_map(|i| {
+            let i2 = (i + 1) % n;
+            (0..m).flat_map(move |j| {
+                let j2 = (j + 1) % m;
+                let a = (i * m + j) as u32;
+                let b = (i * m + j2) as u32;
+                let c = (i2 * m + j2) as u32;
+                let d = (i2 * m + j) as u32;
+                [a, b, c, a, c, d]
+            })
+        })
+        .collect();
+
+    let mut mesh = Mesh {
+        positions,
+        indices: Vec::new(),
+    };
+    mesh.indices = indices.clone();
+    if signed_volume_x6(&mesh) < 0.0 {
+        flip_winding(&mut indices);
+    }
+    mesh.indices = indices;
+    mesh
+}
+
+/// [`u_channel`] with the viewer's parameters: `half_w = bracket_w_mm/2000`,
+/// `half_d = bracket_d_mm/2000`, `wall = 0.003 m`, `r0 = winding_r0` (so the
+/// frame is the canonical 29×20 mm channel with a 3 mm wall).
+pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
+    u_channel(
+        coil,
+        params.winding_r0,
+        params.bracket_w_mm / 2000.0,
+        params.bracket_d_mm / 2000.0,
+        0.003,
+    )
+}
+
+/// Uniform Catmull-Rom point on segment `i→i+1` of a closed loop at local
+/// parameter `s∈[0,1]` (tension 0), matching THREE.CatmullRomCurve3's
+/// `'catmullrom'` mode used by the viewer's tube.
+fn catmull_rom(pts: &[DVec3], i: usize, s: f64) -> DVec3 {
+    let n = pts.len();
+    let p0 = pts[(i + n - 1) % n];
+    let p1 = pts[i % n];
+    let p2 = pts[(i + 1) % n];
+    let p3 = pts[(i + 2) % n];
+    let (s2, s3) = (s * s, s * s * s);
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * s
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * s2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * s3)
+}
+
+/// Display-only closed conductor tube: a uniform Catmull-Rom (tension 0) through
+/// `coil`, swept with a `radial_segments`-gon of `radius` (m). Path-sample count
+/// is `max(160, round(n·1.5))` like the viewer. Frames are parallel-transported
+/// (Frenet-free) to avoid twist; this is for rendering only — clearances and the
+/// interference engine never read it.
+pub fn tube(coil: &[Point], radius: f64, radial_segments: usize) -> Mesh {
+    let pts: Vec<DVec3> = coil.iter().map(|&p| DVec3::from(p)).collect();
+    let n = pts.len();
+    let segments = ((n as f64 * 1.5).round() as usize).max(160);
+
+    // Path samples + their tangents, one per segment of the closed sweep.
+    let path: Vec<(DVec3, DVec3)> = (0..segments)
+        .map(|k| {
+            let u = k as f64 / segments as f64 * n as f64;
+            let i = u.floor() as usize % n;
+            let s = u - u.floor();
+            let center = catmull_rom(&pts, i, s);
+            let ahead = catmull_rom(&pts, i, (s + 1e-4).min(1.0));
+            let behind = catmull_rom(&pts, i, (s - 1e-4).max(0.0));
+            (center, nrm(ahead - behind))
+        })
+        .collect();
+
+    // Parallel-transport an initial normal frame around the loop.
+    let seed = if path[0].1.x.abs() < 0.9 {
+        DVec3::X
+    } else {
+        DVec3::Y
+    };
+    let mut normal = nrm(seed - path[0].1 * seed.dot(path[0].1));
+    let mut normals = Vec::with_capacity(segments);
+    for k in 0..segments {
+        let t = path[k].1;
+        normal = nrm(normal - t * normal.dot(t));
+        normals.push(normal);
+        let t_next = path[(k + 1) % segments].1;
+        let axis = t.cross(t_next);
+        let axis_len = axis.length();
+        if axis_len > 1e-9 {
+            let angle = t.dot(t_next).clamp(-1.0, 1.0).acos();
+            normal = rotate_about(normal, axis / axis_len, angle);
+        }
+    }
+
+    let positions: Vec<[f32; 3]> = (0..segments)
+        .flat_map(|k| {
+            let (center, t) = path[k];
+            let nrm_k = normals[k];
+            let binormal = nrm(t.cross(nrm_k));
+            (0..radial_segments).map(move |g| {
+                let a = g as f64 / radial_segments as f64 * std::f64::consts::TAU;
+                let offset = nrm_k * (a.cos() * radius) + binormal * (a.sin() * radius);
+                (center + offset).as_vec3().to_array()
+            })
+        })
+        .collect();
+
+    let rs = radial_segments;
+    let indices: Vec<u32> = (0..segments)
+        .flat_map(|k| {
+            let k2 = (k + 1) % segments;
+            (0..rs).flat_map(move |g| {
+                let g2 = (g + 1) % rs;
+                let a = (k * rs + g) as u32;
+                let b = (k * rs + g2) as u32;
+                let c = (k2 * rs + g2) as u32;
+                let d = (k2 * rs + g) as u32;
+                [a, b, c, a, c, d]
+            })
+        })
+        .collect();
+
+    Mesh { positions, indices }
+}
+
+/// Rodrigues rotation of `v` about unit axis `k` by `angle` radians.
+fn rotate_about(v: DVec3, k: DVec3, angle: f64) -> DVec3 {
+    let (s, c) = angle.sin_cos();
+    v * c + k.cross(v) * s + k * (k.dot(v) * (1.0 - c))
+}

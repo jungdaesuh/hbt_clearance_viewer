@@ -6,6 +6,7 @@
 //   - coils.json              the 10 coil centerlines (the analysis input)
 //   - params.json             the physical parameters
 //   - clearances_golden.json  clearances(COILS, PARAMS) — the oracle output
+//   - frames_coil10.json      frames(COILS["10"], PARAMS.winding_R0) — geom oracle
 //
 // Re-run after any change to the HTML's clearance math:
 //   node tools/gen_golden.mjs ../hbt_coil_clearance_viewer.html crates/core/tests/golden
@@ -43,9 +44,14 @@ const driver = `
 ${fnBlock}
 const COILS = ${coilsLiteral};
 const PARAMS = ${paramsLiteral};
-return { coils: COILS, params: PARAMS, report: clearances(COILS, PARAMS) };
+return {
+  coils: COILS,
+  params: PARAMS,
+  report: clearances(COILS, PARAMS),
+  framesCoil10: frames(COILS["10"], PARAMS.winding_R0),
+};
 `;
-const { coils, params, report } = new Function(driver)();
+const { coils, params, report, framesCoil10 } = new Function(driver)();
 
 const write = (file, obj) =>
   writeFileSync(join(outDir, file), JSON.stringify(obj, null, 2) + "\n");
@@ -53,6 +59,7 @@ const write = (file, obj) =>
 write("coils.json", coils);
 write("params.json", params);
 write("clearances_golden.json", report);
+write("frames_coil10.json", framesCoil10);
 
 const nCoils = Object.keys(coils).length;
 console.log(
