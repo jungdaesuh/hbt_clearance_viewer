@@ -19,3 +19,12 @@ path = "src/main.rs"
 bevy = { workspace = true }
 hbt-clearance-core = { path = "../core" }
 rfd = "0.17.2"
+
+# Web (wasm32) build only — never compiled into the native binary.
+#   console_error_panic_hook: readable panic messages in the browser console.
+#   wasm-bindgen-futures: drives the async rfd file picker (spawn_local).
+# rfd's own wasm support (AsyncFileDialog) needs no extra feature here; it brings
+# its own js-sys/web-sys/wasm-bindgen under its wasm target table.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+wasm-bindgen-futures = "0.4"

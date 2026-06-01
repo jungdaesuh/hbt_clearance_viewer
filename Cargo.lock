@@ -2869,8 +2869,10 @@ name = "hbt-clearance-app"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "console_error_panic_hook",
  "hbt-clearance-core",
  "rfd",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
