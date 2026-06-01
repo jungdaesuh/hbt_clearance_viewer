@@ -12,9 +12,11 @@
 pub mod clearance;
 pub mod coils;
 pub mod csv;
+pub mod geom;
 pub mod params;
 
 pub use clearance::{compute, ClearanceReport, PerCoil, Status};
 pub use coils::{Coil, CoilSet, Point};
 pub use csv::{parse_coil_csv, CsvParseError, ParsedCsv};
+pub use geom::{frames, tube, u_channel, u_channel_from_params, Frame, Mesh};
 pub use params::Params;
