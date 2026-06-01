@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/core"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "columbia/CAD/banana_coils/hbt_clearance_viewer"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Release builds of the (eventual) wasm/desktop app want small + fast; the core
+# crate is pure logic so this mostly matters once the Bevy app crate lands.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

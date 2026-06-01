@@ -1,0 +1,15 @@
+{
+  "units": "m",
+  "run_id": "5dg8x587 (STALE: TF=100kA CCW)",
+  "vessel_R0": 0.976,
+  "vessel_a": 0.222,
+  "shell_R0": 0.92,
+  "shell_a": 0.15,
+  "winding_R0": 0.976,
+  "winding_a": 0.215,
+  "bracket_w_mm": 29,
+  "bracket_d_mm": 20,
+  "cable_d_mm": 10,
+  "cc_limit_mm": 50,
+  "coil_plasma_limit_mm": 15
+}
