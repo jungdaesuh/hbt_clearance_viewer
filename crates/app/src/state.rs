@@ -8,8 +8,10 @@
 
 use bevy::prelude::*;
 use hbt_clearance_core::{
-    compute, geom, parse_coil_csv, ClearanceReport, CoilSet, InterferenceReport, Params,
+    compute, geom, parse_coil_csv, CadDeviationError, CadDeviationReport, ClearanceReport, CoilSet,
+    InterferenceReport, Params,
 };
+use serde::Deserialize;
 
 /// Installs the shared resources at startup: default `Params` (overlaid by the
 /// bundled CSV's metadata), the parsed `Coils`, and the analytic `Clearance`.
@@ -24,6 +26,8 @@ impl Plugin for StatePlugin {
             .init_resource::<CutawayState>()
             .init_resource::<MachineMeshes>()
             .init_resource::<Interference>()
+            .init_resource::<CadDeviation>()
+            .insert_resource(CadOverlayInfo::from_contract())
             .insert_resource(params)
             .insert_resource(coils)
             .insert_resource(clearance);
@@ -34,6 +38,7 @@ impl Plugin for StatePlugin {
 /// the analytic clearance precomputed. Inlined at compile time so the default
 /// dataset is always available without a runtime asset round-trip.
 const SAMPLE_CSV: &str = include_str!("../../../assets/sample_coils.csv");
+const FRAME_CONTRACT: &str = include_str!("../assets/frame_contract.json");
 
 /// Parse the bundled CSV, overlay its metadata, and compute the analytic report.
 /// A malformed bundle is a build-time invariant (the file ships with the crate),
@@ -114,6 +119,8 @@ pub struct MachineMeshes {
     pub vessel: Option<geom::Mesh>,
     /// `shells`, combined into one mesh.
     pub shell: Option<geom::Mesh>,
+    /// `banana_coil_1..10`, as separate named CAD STEP surfaces.
+    pub cad_coils: Vec<(String, geom::Mesh)>,
 }
 
 impl MachineMeshes {
@@ -128,6 +135,56 @@ impl MachineMeshes {
 /// the first recompute runs.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct Interference(pub Option<InterferenceReport>);
+
+/// Centerline-to-CAD STEP surface deviation for the current coils. `None` until
+/// the CAD banana GLB is loaded and harvested for the current coil set.
+#[derive(Resource, Debug, Clone, Default)]
+pub struct CadDeviation(pub Option<Result<CadDeviationReport, CadDeviationError>>);
+
+/// Provenance summary parsed from the bundled `frame_contract.json`.
+#[derive(Resource, Debug, Clone, PartialEq)]
+pub struct CadOverlayInfo {
+    pub step_exported_at_utc: String,
+    pub mesh_nodes_total: usize,
+    pub mesh_triangles_total: usize,
+    pub max_reference_bbox_delta_mm: f64,
+}
+
+#[derive(Deserialize)]
+struct FrameContract {
+    source_step: ContractSourceStep,
+    frame_transform: ContractFrameTransform,
+    generated_glb: ContractGeneratedGlb,
+}
+
+#[derive(Deserialize)]
+struct ContractSourceStep {
+    file_name_timestamp_utc: String,
+}
+
+#[derive(Deserialize)]
+struct ContractFrameTransform {
+    max_reference_bbox_delta_mm: f64,
+}
+
+#[derive(Deserialize)]
+struct ContractGeneratedGlb {
+    mesh_nodes_total: usize,
+    mesh_triangles_total: usize,
+}
+
+impl CadOverlayInfo {
+    fn from_contract() -> Self {
+        let contract: FrameContract =
+            serde_json::from_str(FRAME_CONTRACT).expect("bundled frame_contract.json must parse");
+        Self {
+            step_exported_at_utc: contract.source_step.file_name_timestamp_utc,
+            mesh_nodes_total: contract.generated_glb.mesh_nodes_total,
+            mesh_triangles_total: contract.generated_glb.mesh_triangles_total,
+            max_reference_bbox_delta_mm: contract.frame_transform.max_reference_bbox_delta_mm,
+        }
+    }
+}
 
 /// Filament (centerline tube) vs As-built (U-channel frame) display mode.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -194,11 +251,12 @@ pub enum Group {
     FramePieces,
     Sample,
     Banana,
+    CadCoil,
 }
 
 impl Group {
     /// All groups, for building per-group UI toggles.
-    pub const ALL: [Group; 8] = [
+    pub const ALL: [Group; 9] = [
         Group::Vessel,
         Group::Shells,
         Group::Sensors,
@@ -207,6 +265,7 @@ impl Group {
         Group::FramePieces,
         Group::Sample,
         Group::Banana,
+        Group::CadCoil,
     ];
 
     /// Legend label for this group (the HTML `GROUPS[g].label`).
@@ -220,6 +279,7 @@ impl Group {
             Group::FramePieces => "Frame pieces (tray)",
             Group::Sample => "Sample parts",
             Group::Banana => "Banana coil frame",
+            Group::CadCoil => "CAD banana solids",
         }
     }
 
@@ -271,6 +331,15 @@ impl Group {
             },
             Group::Sample => opaque(Color::srgb_u8(0xd9, 0xc0, 0x8a), 1.0),
             Group::Banana => opaque(Color::srgb_u8(0x8a, 0xa0, 0xc0), 1.0),
+            Group::CadCoil => StandardMaterial {
+                base_color: Color::srgb_u8(0xf0, 0xc4, 0x38).with_alpha(0.72),
+                metallic: 0.35,
+                perceptual_roughness: 0.5,
+                alpha_mode: AlphaMode::Blend,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            },
         }
     }
 
@@ -278,6 +347,9 @@ impl Group {
     /// the two new `banana_*` nodes. Returns `None` for an unrecognised name so
     /// the caller can decide how to handle it (skip + warn).
     pub fn from_node_name(name: &str) -> Option<Group> {
+        if name.starts_with("banana_coil_") {
+            return Some(Group::CadCoil);
+        }
         match name {
             "vessel_large_ports" | "vessel_small_ports" => Some(Group::Vessel),
             "shells" => Some(Group::Shells),
@@ -397,6 +469,7 @@ mod tests {
             "frame_piece_end",
             "banana_frame_channel",
             "banana_collars",
+            "banana_coil_1",
         ] {
             assert!(
                 Group::from_node_name(name).is_some(),
@@ -414,6 +487,7 @@ mod tests {
         assert!(!Group::FramePieces.default_visible());
         assert!(!Group::Sample.default_visible());
         assert!(!Group::Banana.default_visible());
+        assert!(Group::CadCoil.default_visible());
     }
 
     #[test]

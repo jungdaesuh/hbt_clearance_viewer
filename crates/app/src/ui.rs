@@ -21,8 +21,8 @@ use crate::camera::Orbit;
 use crate::csv_load::OpenCsvDialogRequest;
 use crate::materials::ClipMaterial;
 use crate::state::{
-    AppParams, Clearance, ColorMode, CutawayMode, CutawayState, Group, GroupTag, Interference,
-    MachineMeshes, ViewMode,
+    AppParams, CadDeviation, CadOverlayInfo, Clearance, ColorMode, CutawayMode, CutawayState,
+    Group, GroupTag, Interference, MachineMeshes, ViewMode,
 };
 
 /// Installs the UI: one startup spawn of the whole tree, plus the per-frame
@@ -178,14 +178,14 @@ struct WarningBanner;
 /// Build the whole UI tree once at startup. Each panel is an absolutely-positioned
 /// dark-glass `Node`; interactive leaves are spawned as standalone entities so they
 /// can carry their own `Action`/observer, then parented in.
-fn spawn_ui(mut commands: Commands) {
+fn spawn_ui(mut commands: Commands, cad_info: Res<CadOverlayInfo>) {
     spawn_title(&mut commands);
     spawn_legend(&mut commands);
     spawn_cutaway_panel(&mut commands);
     spawn_hud(&mut commands);
     spawn_tools(&mut commands);
     spawn_warning_banner(&mut commands);
-    spawn_loading_overlay(&mut commands);
+    spawn_loading_overlay(&mut commands, &cad_info);
 }
 
 /// Top-centre title block (two text lines), non-interactive.
@@ -275,6 +275,8 @@ fn spawn_legend(commands: &mut Commands) {
     for group in [Group::FramePieces, Group::Sample, Group::Banana] {
         add_checkbox(commands, panel, group);
     }
+    add_caption(commands, panel, "CAD overlay");
+    add_checkbox(commands, panel, Group::CadCoil);
 
     add_slider(
         commands,
@@ -439,7 +441,7 @@ const BANNER_BORDER: Color = Color::srgb(
 /// Full-window loading overlay (HTML `#load`): a centred "Building viewer…" label
 /// over the clear colour, on top of everything (high z), ignoring picks. Visible at
 /// startup; `hide_loading_overlay` collapses it once the machine meshes are ready.
-fn spawn_loading_overlay(commands: &mut Commands) {
+fn spawn_loading_overlay(commands: &mut Commands, cad_info: &CadOverlayInfo) {
     commands.spawn((
         Node {
             position_type: PositionType::Absolute,
@@ -456,7 +458,10 @@ fn spawn_loading_overlay(commands: &mut Commands) {
         Pickable::IGNORE,
         LoadingOverlay,
         children![(
-            Text::new("Building viewer..."),
+            Text::new(format!(
+                "Building viewer...\nCAD STEP {} | {} triangles",
+                cad_info.step_exported_at_utc, cad_info.mesh_triangles_total
+            )),
             TextFont {
                 font_size: 16.0,
                 ..default()
@@ -1082,6 +1087,8 @@ fn mm(value: f64) -> i64 {
 fn update_hud(
     clearance: Res<Clearance>,
     interference: Res<Interference>,
+    cad_deviation: Res<CadDeviation>,
+    cad_info: Res<CadOverlayInfo>,
     params: Res<AppParams>,
     mut hud: Query<&mut Text, With<HudText>>,
     mut dots: Query<(&StatusDot, &mut BackgroundColor)>,
@@ -1116,6 +1123,31 @@ fn update_hud(
             mm(itf.vessel_min_mm as f64),
             mm(itf.shell_min_mm as f64),
         ));
+    }
+
+    if let Some(cad) = &cad_deviation.0 {
+        match cad {
+            Ok(cad) => {
+                body.push_str(&format!(
+                    "\n\nCAD overlay (STEP {})\n\
+                     centerline -> surface\n\
+                     mean        {} mm\n\
+                     max         {} mm ({})",
+                    cad_info.step_exported_at_utc,
+                    mm(cad.mean_mm as f64),
+                    mm(cad.max_mm as f64),
+                    cad.max_coil,
+                ));
+            }
+            Err(err) => {
+                body.push_str(&format!(
+                    "\n\nCAD overlay (STEP {})\n\
+                     centerline -> surface unavailable\n\
+                     {err}",
+                    cad_info.step_exported_at_utc,
+                ));
+            }
+        }
     }
 
     if let Ok(mut text) = hud.single_mut() {

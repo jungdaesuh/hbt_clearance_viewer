@@ -19,6 +19,8 @@ path = "src/main.rs"
 bevy = { workspace = true }
 hbt-clearance-core = { path = "../core" }
 rfd = "0.17.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 # Web (wasm32) build only — never compiled into the native binary.
 #   console_error_panic_hook: readable panic messages in the browser console.

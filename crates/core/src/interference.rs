@@ -49,8 +49,9 @@ use crate::geom::{self, u_channel_from_params};
 use crate::params::Params;
 
 use parry3d::math::{Pose, Real, Vector};
-use parry3d::query::{self, ClosestPoints};
+use parry3d::query::{self, ClosestPoints, PointQuery};
 use parry3d::shape::{TriMesh, TriMeshBuilderError};
+use std::fmt;
 
 /// How far apart (metres) two surfaces may be and still have their closest
 /// points reported. Set well past the machine's full extent (HBT-EP spans ~2.6 m
@@ -115,6 +116,64 @@ pub struct InterferenceReport {
     /// Smallest coil↔shell gap (`+∞` if no coils).
     pub shell_min_mm: f32,
 }
+
+/// The centerline point and nearest CAD-surface point that realise one deviation
+/// maximum, both in metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeviationWitness {
+    /// Coil centerline point.
+    pub centerline: [f32; 3],
+    /// Nearest point on the CAD STEP surface.
+    pub surface: [f32; 3],
+}
+
+/// Per-coil centerline → CAD STEP surface deviation, in **millimetres**.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CadCoilDeviation {
+    pub coil: String,
+    pub mean_mm: f32,
+    pub max_mm: f32,
+    pub max_witness: Option<DeviationWitness>,
+}
+
+/// Full CAD overlay deviation report, in **millimetres**.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CadDeviationReport {
+    pub per_coil: Vec<CadCoilDeviation>,
+    pub mean_mm: f32,
+    pub max_mm: f32,
+    pub max_coil: String,
+}
+
+/// Why a CAD centerline→surface deviation report could not be computed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CadDeviationError {
+    NonNumericCadSurface { name: String },
+    InvalidCadTriMesh { name: String, error: String },
+    NonNumericCoilId { id: String },
+    MissingCadSurface { coil: String },
+}
+
+impl fmt::Display for CadDeviationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CadDeviationError::NonNumericCadSurface { name } => {
+                write!(f, "CAD surface name must end in a numeric coil id: {name}")
+            }
+            CadDeviationError::InvalidCadTriMesh { name, error } => {
+                write!(f, "CAD coil TriMesh for {name}: {error}")
+            }
+            CadDeviationError::NonNumericCoilId { id } => {
+                write!(f, "simsopt coil id must be numeric: {id}")
+            }
+            CadDeviationError::MissingCadSurface { coil } => {
+                write!(f, "no CAD STEP surface for simsopt coil {coil}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CadDeviationError {}
 
 /// Metres → millimetres, matching the analytic engine's reporting unit.
 const M_TO_MM: f32 = 1000.0;
@@ -264,4 +323,106 @@ pub fn interference(
         vessel_min_mm,
         shell_min_mm,
     }
+}
+
+/// Centerline-to-surface deviation between the loaded simsopt coil centerlines and
+/// their corresponding as-drawn CAD banana STEP solids.
+///
+/// The CAD solids are supplied as named `banana_coil_<n>` surfaces in the same
+/// physical metre frame as the coils. Each simsopt coil is projected only to the
+/// CAD surface with the same numeric coil id; this preserves the STEP(10)↔CSV(10)
+/// correspondence and cannot hide clocking errors by snapping to the nearest
+/// wrong CAD coil. The point query uses `solid = false`, so this is strictly a
+/// surface-distance query, not a filled-volume containment query. This
+/// intentionally does not infer or extract any centerline from the STEP asset.
+pub fn cad_surface_deviation(
+    coils: &CoilSet,
+    cad_surfaces: &[(String, geom::Mesh)],
+) -> Result<CadDeviationReport, CadDeviationError> {
+    let cad_trimeshes: Vec<(u32, TriMesh)> = cad_surfaces
+        .iter()
+        .map(|(name, mesh)| {
+            let id = numeric_coil_id(name)
+                .ok_or_else(|| CadDeviationError::NonNumericCadSurface { name: name.clone() })?;
+            let tm = trimesh_from_mesh(mesh).map_err(|e| CadDeviationError::InvalidCadTriMesh {
+                name: name.clone(),
+                error: format!("{e:?}"),
+            })?;
+            Ok((id, tm))
+        })
+        .collect::<Result<_, _>>()?;
+
+    let mut per_coil = Vec::with_capacity(coils.len());
+    let mut global_sum_mm = 0.0;
+    let mut global_count = 0usize;
+    let mut max_mm = f32::NEG_INFINITY;
+    let mut max_coil = String::new();
+
+    for coil in coils.iter() {
+        let coil_id =
+            numeric_coil_id(&coil.id).ok_or_else(|| CadDeviationError::NonNumericCoilId {
+                id: coil.id.clone(),
+            })?;
+        let (_, cad_tm) = cad_trimeshes
+            .iter()
+            .find(|(id, _)| *id == coil_id)
+            .ok_or_else(|| CadDeviationError::MissingCadSurface {
+                coil: coil.id.clone(),
+            })?;
+
+        let mut sum_mm = 0.0;
+        let mut coil_max_mm = f32::NEG_INFINITY;
+        let mut max_witness = None;
+
+        for &[x, y, z] in &coil.points {
+            let centerline = Vector::new(x as f32, y as f32, z as f32);
+            let projection = cad_tm.project_local_point(centerline, false);
+            let deviation_mm = (projection.point - centerline).length() * M_TO_MM;
+            sum_mm += deviation_mm;
+            global_sum_mm += deviation_mm;
+            global_count += 1;
+
+            if deviation_mm > coil_max_mm {
+                coil_max_mm = deviation_mm;
+                max_witness = Some(DeviationWitness {
+                    centerline: centerline.to_array(),
+                    surface: projection.point.to_array(),
+                });
+            }
+        }
+
+        let point_count = coil.points.len();
+        let mean_mm = if point_count == 0 {
+            0.0
+        } else {
+            sum_mm / point_count as f32
+        };
+        let coil_max_mm = if point_count == 0 { 0.0 } else { coil_max_mm };
+        if coil_max_mm > max_mm {
+            max_mm = coil_max_mm;
+            max_coil.clone_from(&coil.id);
+        }
+        per_coil.push(CadCoilDeviation {
+            coil: coil.id.clone(),
+            mean_mm,
+            max_mm: coil_max_mm,
+            max_witness,
+        });
+    }
+
+    let mean_mm = if global_count == 0 {
+        0.0
+    } else {
+        global_sum_mm / global_count as f32
+    };
+    Ok(CadDeviationReport {
+        per_coil,
+        mean_mm,
+        max_mm: if coils.is_empty() { 0.0 } else { max_mm },
+        max_coil,
+    })
+}
+
+fn numeric_coil_id(id: &str) -> Option<u32> {
+    id.strip_prefix("banana_coil_").unwrap_or(id).parse().ok()
 }

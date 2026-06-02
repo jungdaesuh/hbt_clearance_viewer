@@ -13,7 +13,7 @@
 //!    new capability), so these bands are generous but meaningful; the actual
 //!    values are printed with `eprintln!` (visible under `--nocapture`).
 
-use hbt_clearance_core::{interference, CoilSet, Mesh, Params};
+use hbt_clearance_core::{interference, CadDeviationError, Coil, CoilSet, Mesh, Params};
 
 // ---------------------------------------------------------------------------
 // Asset-free unit fixtures.
@@ -124,6 +124,11 @@ mod parry_probe {
 // ---------------------------------------------------------------------------
 
 const GLB_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hbt_assembly.glb");
+const BANANAS_GLB_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../app/assets/bananas_from_step.glb"
+);
+const FRAME_CONTRACT_JSON: &str = include_str!("../../app/assets/frame_contract.json");
 const COILS_JSON: &str = include_str!("golden/coils.json");
 
 /// Combine a `gltf` node's world transform with the primitive vertex/index data
@@ -218,6 +223,101 @@ fn cyl_radius_extent(m: &Mesh) -> (f32, f32) {
         hi = hi.max(r);
     }
     (lo, hi)
+}
+
+#[test]
+fn banana_step_overlay_asset_has_registered_nodes() {
+    let (document, _buffers, _images) =
+        gltf::import(BANANAS_GLB_PATH).expect("import bananas_from_step.glb");
+    let names: Vec<_> = document
+        .nodes()
+        .filter_map(|node| node.name().map(str::to_string))
+        .collect();
+    let expected: Vec<_> = (1..=10).map(|i| format!("banana_coil_{i}")).collect();
+    assert_eq!(names, expected, "CAD banana GLB node names must be stable");
+
+    let triangle_count: usize = document
+        .meshes()
+        .flat_map(|mesh| mesh.primitives())
+        .map(|primitive| {
+            primitive
+                .indices()
+                .expect("banana primitive has indices")
+                .count()
+                / 3
+        })
+        .sum();
+    assert_eq!(
+        triangle_count, 22_334,
+        "normal-quality Fusion tessellation changed"
+    );
+
+    let contract: serde_json::Value =
+        serde_json::from_str(FRAME_CONTRACT_JSON).expect("frame_contract.json parses");
+    assert_eq!(contract["schema_version"], 1);
+    assert_eq!(
+        contract["generated_glb"]["node_count"], 10,
+        "contract must describe the same 10 GLB nodes"
+    );
+    assert_eq!(
+        contract["generated_glb"]["mesh_triangles_total"], 22_334,
+        "contract triangle count must match the GLB validation target"
+    );
+    assert_eq!(
+        contract["converter"]["centerline_extraction_from_step"], false,
+        "STEP converter must not derive centerlines"
+    );
+}
+
+#[test]
+fn banana_step_overlay_deviation_preserves_coil_assignment() {
+    let (document, buffers, _images) =
+        gltf::import(BANANAS_GLB_PATH).expect("import bananas_from_step.glb");
+    let cad: Vec<_> = (1..=10)
+        .map(|i| {
+            let name = format!("banana_coil_{i}");
+            let mesh = extract_meshes(&document, &buffers, &[name.as_str()]);
+            (name, mesh)
+        })
+        .collect();
+    let coils: CoilSet = serde_json::from_str(COILS_JSON).expect("golden coils.json");
+
+    let report =
+        hbt_clearance_core::cad_surface_deviation(&coils, &cad).expect("assigned CAD deviation");
+    eprintln!(
+        "CAD deviation: mean_mm={:.2}, max_mm={:.2}, max_coil={}",
+        report.mean_mm, report.max_mm, report.max_coil
+    );
+
+    assert!(
+        report.mean_mm > 85.0 && report.mean_mm < 100.0,
+        "CAD centerline-to-surface mean {:.2} mm outside expected assigned-coil band",
+        report.mean_mm
+    );
+    assert!(
+        report.max_mm > 220.0 && report.max_mm < 240.0,
+        "CAD centerline-to-surface max {:.2} mm outside expected assigned-coil band",
+        report.max_mm
+    );
+    assert_eq!(report.per_coil.len(), 10);
+}
+
+#[test]
+fn cad_deviation_fails_closed_on_missing_assigned_surface() {
+    let coils = CoilSet::from_coils(vec![Coil {
+        id: "2".to_string(),
+        points: vec![[0.5, 0.5, 0.5]],
+    }]);
+    let cad = vec![("banana_coil_1".to_string(), cube([0.0, 0.0, 0.0], 1.0))];
+
+    let err =
+        hbt_clearance_core::cad_surface_deviation(&coils, &cad).expect_err("missing CAD surface");
+    assert_eq!(
+        err,
+        CadDeviationError::MissingCadSurface {
+            coil: "2".to_string()
+        }
+    );
 }
 
 #[test]
