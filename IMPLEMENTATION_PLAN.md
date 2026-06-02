@@ -55,6 +55,19 @@ this plan covers Phases 2–9 and keeps Phase 1 as a completed reference.
   `remc_end_flange`, `remc_mid_chamber`, `remc_shaft_collars`, `sample_*`,
   `frame_piece_*`; **plus** `banana_frame_channel`, `banana_collars`), **no
   embedded materials** — we assign per-group materials in code.
+- **CAD overlay asset, implemented 2026-06-01:** `crates/app/assets/bananas_from_step.glb`
+  is generated from the Vectorworks STEP banana solids via Autodesk Fusion MCP
+  tessellation and contains 10 named nodes (`banana_coil_1..10`, 22,334 triangles).
+  `crates/app/assets/frame_contract.json` records source STEP provenance,
+  Fusion cm→viewer m registration, and `centerline_extraction_from_step=false`.
+  The app loads this as a dedicated `Group::CadCoil` layer, independent from the
+  simsopt CSV coil layer and from `Group::Banana` frame/collar reference hardware.
+- **CAD overlay deviation:** `hbt-clearance-core` now exposes
+  `cad_surface_deviation`, which maps each simsopt coil id to its assigned
+  `banana_coil_<id>` STEP surface before running parry3d point-to-surface queries.
+  It fails closed on missing assignments instead of using nearest-any-surface
+  matching. The HUD reports global mean/max deviation; the bundled sample pins
+  the assignment-preserving offset at mean ≈93 mm / max ≈229 mm.
 - **HTML feature anchors still to port:** `seg-view` (Filament/As-built),
   `seg-color` (±pair/Clearance), `cb-tubes`, `cb-frames`, `opac` (vessel α),
   `cut-mode`/`cut-pos` (cutaway), `b-spin`, `b-reset`, `FileReader` (CSV

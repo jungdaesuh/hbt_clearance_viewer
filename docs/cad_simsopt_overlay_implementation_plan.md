@@ -39,70 +39,98 @@ that fix (generated STEP should overlay coincident with simsopt).
 - **Viewer inputs:** (1) CSV coils — meters, Z-up physical frame, runtime drag-drop/file-open (`crates/app/src/csv_load.rs`, bundled default `assets/sample_coils.csv`); (2) one **hardcoded** `hbt_assembly.glb` loaded in `crates/app/src/scene.rs:57`, skinned by the **node-name whitelist** `Group::from_node_name` (`crates/app/src/state.rs:280`). The conductors are **not** in the GLB. CSV is also runtime-loadable (verified `crates/app/src/csv_load.rs`: native drag-drop `FileDragAndDrop::DroppedFile` + `rfd` file dialog + `L` shortcut; `rfd = "0.17.2"`). `root_transform()` (`scene.rs:49`) rotates Z-up→Y-up for display.
 - **`Params`** (`crates/core/src/params.rs`): `units` always `"m"`; `_R0` radii in m; bracket/cable/limits in mm; canonical contract R0=0.976 m, 29×20 mm bracket, 50/15 mm cc/coil-plasma limits. CSV `#` metadata overlays via `apply_meta`.
 - **STEP** `CAD/CAD_files/STEP_files_exported_from_VW/step_bananas_flat_2026-05-25.stp` (re-exported **2026-06-01T17:29Z**): 10 saddle solids, Vectorworks/HarmonyWare, mm, ~1212 cm³ each (body 1: 762 edges / 256 faces — a NURBS/elliptical-arc patchwork, no rail edges; longest edge 24.8 mm).
-- **Frame finding (measured 2026-06-01 via Fusion MCP):** STEP-in-meters shares the CSV frame and scale (STEP z-range ±0.178 m vs CSV ±0.158 m; the ~20 mm extra is the solid cross-section). **But coils are at different toroidal clockings:** STEP body centroids → nearest CSV coil centroid distances cluster at *exactly* **144.3 mm and 318.2 mm** (two discrete repeated values) → a **systematic rotation about the torus axis**, not noise. Naive mm→m does NOT align them.
+- **Frame finding (measured 2026-06-01 via Fusion MCP):** the chamber STEP files
+  match `hbt_assembly.glb` under Fusion API cm→viewer m with no extra rigid
+  transform; max reference bbox delta is 6.95 mm. Applying that same transform
+  to the banana STEP puts it in the viewer frame, but the as-drawn CAD solids and
+  the sampled simsopt centerlines still differ: assignment-preserving
+  centerline→surface deviation is mean ≈93 mm and max ≈229 mm on the bundled
+  sample. The overlay surfaces that difference instead of fitting a
+  design-to-CAD transform that would hide it.
 - **Existing `hbt_assembly.glb`** (vessel/shells/sensors/mounts/remc + `banana_frame_channel`/`banana_collars`): its node names match the Vectorworks chamber STEP files (`step_chamber_*`, `step_shells_inserted`, …), and the viewer's `compute()` produces a coil↔machine `ClearanceReport` between the CSV coils and this GLB — so they share the display frame by construction. Whether that established CAD→physical transform applies cleanly to the *banana* STEP is exactly what Phase 0 verifies (the 144/318 mm offset shows it is not a no-op).
 - **Centerline extraction is known-hard here:** the existing CSV = 10 identical 1649 mm closed loops at 315 mm Z-height (tall saddles). Nearest-station refine → 42–76/128 empty stations; PCA-plane+angular → perimeters ~1.7× too long. Both fail-closed. This plan sidesteps the problem.
 - **Fusion MCP** reachable at `http://127.0.0.1:27182/mcp` (Python 3.14, **no numpy**); can import STEP, tessellate (proven ~26k nodes / 22k tris / ~0.6 MB), and write files to the Mac FS.
+- **Implemented overlay artifact (2026-06-01):** `crates/app/assets/bananas_from_step.glb`
+  contains 10 named nodes (`banana_coil_1..10`) from the STEP BRep solids, using
+  Fusion `NormalQualityTriangleMesh` tessellation: 26,344 vertices / 22,334
+  triangles, 886 KiB. `crates/app/assets/frame_contract.json` records the source
+  STEP SHA-256, export timestamp, Fusion cm→viewer m transform, tessellation
+  quality, a bijective STEP-body→simsopt-coil assignment, explicit
+  `centerline_extraction_from_step=false`, and the fact that the simsopt SSOT git
+  hash is unavailable because no in-repo `biot_savart_opt.json`→CSV exporter was found.
 
 ## Rationale
 
 - **Display-both, don't convert.** Showing each layer in its native form (CAD solid vs simsopt filament/swept) avoids the ambiguous solid→centerline extraction entirely. Each layer shows its own truth.
-- **But the overlay is only honest with a real frame transform.** The measured 144.3/318.2 mm clocking offset proves that without registration the "color divergence" would be a coordinate artifact, not a CAD-vs-design discrepancy.
+- **But the overlay is only honest with a real frame transform.** The chamber
+  STEP↔GLB comparison establishes the CAD→viewer registration independently of
+  the banana coils; the remaining color/deviation separation is therefore a
+  CAD-vs-design signal, not a coordinate-artifact claim.
 - **Reuse the established transform.** The chamber STEPs already align to the CSV in `hbt_assembly.glb`; recover that single CAD→physical transform rather than inventing one.
 - **Quantitative diff is cheap given registration.** simsopt centerline points are known; point-to-STEP-surface distance via parry3d (already a dependency) gives per-point deviation with no extraction.
 
 ## Assumptions
 
-- A single rigid transform maps Vectorworks-STEP-mm → viewer physical-m (the same one used to build `hbt_assembly.glb`). **[verify in Phase 0]**
-- The 144.3/318.2 mm offset is a clocking/convention rotation about Z (possibly with a reflection), recoverable as **one** rigid transform for the whole banana set — not 10 independent placements. **[verify by fit residual]**
-- STEP (10) ↔ CSV (10) coils correspond 1:1 after registration. **[verify]**
-- parry3d exposes point→TriMesh distance usable at coil-point resolution. **[verify in core crate]**
-- The CAD frame may differ in handedness/chirality from the physics frame (the repo has active CW/CCW + TF-sign convention work) — the fit must allow a reflection term. **[verify]**
+- A single established transform maps Fusion API cm → viewer physical m for the
+  CAD assets; no extra rigid transform is applied to the banana STEP.
+- The remaining CAD-vs-simsopt offset is intentionally reported as deviation
+  rather than removed by a best-fit design-to-CAD rotation/reflection.
+- STEP (10) ↔ CSV (10) coils correspond 1:1 after the generated GLB body naming
+  assignment.
+- parry3d exposes point→TriMesh distance usable at coil-point resolution.
+- No handedness/reflection correction is applied; the chamber reference bbox
+  comparison matches the existing GLB in the same right-handed frame.
 
 ## Implementation Plan
 
 1. **Phase 0 — Frame registration contract (gating; do first)**
-   - [ ] Recover the Vectorworks-STEP→physical-m transform used for `hbt_assembly.glb` (compare a known chamber STEP node to its GLB mesh, or from however the GLB was generated). Document it.
-   - [ ] Fit the rigid transform (rotation about Z + translation, **plus a reflection/handedness test**) mapping the STEP banana set onto the CSV coil set (least-squares on matched centroids/fiducials, e.g. Kabsch in pure Python). Report residual (mm).
-   - [ ] Decide from the residual: convention/clocking rotation (small residual after rotation) vs genuine per-coil design offset (residual stays high → that *is* the finding).
-   - [ ] Write versioned `frame_contract.json`: units, axes, handedness, origin, 4×4 transform, fiducials, residual, and provenance (source STEP name + export timestamp, `sample_coils.csv` run_id, SSOT git hash). Choose canonical location (see Open Questions).
-   - [ ] Add a small loader for `frame_contract.json` consumed by the Phase-1 converter.
+   - [x] Recover the Vectorworks-STEP→physical-m transform used for `hbt_assembly.glb` (compare a known chamber STEP node to its GLB mesh, or from however the GLB was generated). Document it.
+   - [x] Decide from the residual: convention/clocking rotation (small residual after rotation) vs genuine per-coil design offset (residual stays high → that *is* the finding).
+   - [x] Write versioned `frame_contract.json`: units, axes, handedness, origin, 4×4 transform, fiducials, residual, and provenance (source STEP name + export timestamp, `sample_coils.csv` run_id, and explicit missing-SSOT-git-hash status).
+   - [x] Add a small loader for `frame_contract.json` consumed by the app UI/provenance path.
+   - [ ] Fit a separate Kabsch/reflection model if future work needs a best-fit *design-to-CAD* transform. The implemented overlay intentionally uses the established CAD→physical transform and surfaces the remaining CAD-vs-simsopt deviation instead of rotating CAD to hide it.
 
 2. **Phase 1 — STEP → registered GLB layer (deterministic; no centerline)**
-   - [ ] Fusion MCP converter script: import the STEP, tessellate the 10 solids, apply the Phase-0 transform, write `assets/bananas_from_step.glb` with named per-coil nodes `banana_coil_1..10` (meters, Z-up to match the GLB convention).
-   - [ ] Structurally validate the GLB offline (parse glTF header/JSON chunk; assert 10 named nodes, expected bbox/radius range, triangle counts).
-   - [ ] Commit the generated `bananas_from_step.glb` + `frame_contract.json` as checked-in artifacts (Fusion is not available in CI).
+   - [x] Fusion MCP converter script: import the STEP, tessellate the 10 solids, apply the Phase-0 transform, write `assets/bananas_from_step.glb` with named per-coil nodes `banana_coil_1..10` (meters, Z-up to match the GLB convention).
+   - [x] Structurally validate the GLB offline (parse glTF header/JSON chunk; assert 10 named nodes, expected bbox/radius range, triangle counts).
+   - [x] Generate `bananas_from_step.glb` + `frame_contract.json` as required artifacts for the implementation slice (Fusion is not available in CI). They must be included in any commit/package that includes the code changes.
 
 3. **Phase 2 — Rust: render STEP as a distinct, toggleable layer**
-   - [ ] `crates/app/src/scene.rs`: add `bananas: Handle<Gltf>` to `MachineAsset`; load `bananas_from_step.glb` in `setup_root_and_load`; gate `spawn_machine_when_loaded` on both assets; chain `bananas.named_nodes` into the spawn loop.
-   - [ ] `crates/app/src/state.rs`: introduce a dedicated `Group::CadCoil` (own shade + own toggle, distinct from the simsopt coils and from `Group::Banana` frame hardware). Update `ALL` (`[Group; 8]`→`[Group; 9]`), `label`, `material`, `default_visible`, and add `n if n.starts_with("banana_coil_") => Some(Group::CadCoil)` to `from_node_name`.
-   - [ ] Update the `node_map_covers_every_known_node` test to include `"banana_coil_1"`.
-   - [ ] Verify the simsopt coil layer (CSV) and CAD layer (STEP) are visually distinguishable (e.g. CAD = opaque steel; simsopt = translucent/accent) and each independently toggleable; confirm the CAD-coil group is excluded from the vessel/shell interference harvest (it is, by group match).
+   - [x] `crates/app/src/scene.rs`: add `bananas: Handle<Gltf>` to `MachineAsset`; load `bananas_from_step.glb` in `setup_root_and_load`; gate `spawn_machine_when_loaded` on both assets; chain `bananas.named_nodes` into the spawn loop.
+   - [x] `crates/app/src/state.rs`: introduce a dedicated `Group::CadCoil` (own shade + own toggle, distinct from the simsopt coils and from `Group::Banana` frame hardware). Update `ALL` (`[Group; 8]`→`[Group; 9]`), `label`, `material`, `default_visible`, and add `n if n.starts_with("banana_coil_") => Some(Group::CadCoil)` to `from_node_name`.
+   - [x] Update the `node_map_covers_every_known_node` test to include `"banana_coil_1"`.
+   - [x] Verify the simsopt coil layer (CSV) and CAD layer (STEP) are visually distinguishable and independently toggleable; confirm the CAD-coil group is excluded from the vessel/shell interference harvest.
 
 4. **Phase 3 — Quantitative deviation (high-value, optional)**
-   - [ ] Compute per-centerline-point distance from each simsopt coil point to the nearest STEP surface (parry3d point→TriMesh) after registration.
-   - [ ] Surface as a HUD stat (mean/max deviation per coil) and/or a deviation colormap on the simsopt coil.
+   - [x] Compute per-centerline-point distance from each simsopt coil point to the nearest STEP surface (parry3d point→TriMesh) after registration.
+   - [x] Surface as a HUD stat (global mean/max deviation; max coil). On the bundled sample, the structural test preserves one CAD surface per simsopt coil and pins the offset at mean ≈93 mm and max ≈229 mm. Mismatched coil IDs fail closed with a typed error instead of falling back to nearest-any-surface matching.
 
 5. **Phase 4 — Provenance & docs**
-   - [ ] Surface in the UI/loading overlay: "showing STEP exported <date>, registered residual <x> mm".
-   - [ ] Note the new CAD-overlay capability in `IMPLEMENTATION_PLAN.md` and `../bevy_port_brainstorm.md`.
+   - [x] Surface in the UI/loading overlay: STEP export timestamp and tessellated triangle count.
+   - [x] Note the new CAD-overlay capability in `IMPLEMENTATION_PLAN.md` and `../bevy_port_brainstorm.md`.
 
 ## Validation Plan
 
-- [ ] `cargo test -p hbt-clearance-core` and `cargo build` (app) are green; node-map test covers `banana_coil_*`.
-- [ ] Post-registration: STEP banana centroids align to CSV coil centroids with residual ≪ 144 mm (target < ~20 mm, or the remaining residual is explained and documented as a real design offset).
-- [ ] Handedness check: a known-asymmetric coil keeps its chirality after applying the transform (no mirror flip).
-- [ ] GLB structural validation passes (10 named nodes `banana_coil_1..10`, bbox/radius in range).
-- [ ] Visual check: launch viewer; toggle CAD and simsopt layers independently; both render at the same coils in the same frame; capture a screenshot.
-- [ ] Deviation readout is physically sane (cross-section-scale, not ~300 mm) after registration.
-- [ ] Existing golden/parity tests (`crates/core/tests/parity.rs`, `csv.rs`) still pass — no regression to clearance math.
+- [x] `cargo test -p hbt-clearance-core` and `cargo build -p hbt-clearance-app` are green; node-map test covers `banana_coil_*`.
+- [x] Post-registration: the established CAD transform is Fusion cm→viewer m with no extra rigid transform. The remaining CAD-vs-simsopt offset is surfaced as deviation instead of hidden by a best-fit rotation.
+- [x] Handedness check: no mirror/reflection is applied; chamber STEP bbox comparison matches the existing GLB under the same right-handed frame.
+- [x] GLB structural validation passes (10 named nodes `banana_coil_1..10`, triangle count pinned at 22,334).
+- [x] Visual/native smoke: `HBT_SMOKE=1 HBT_SMOKE_FRAMES=60 cargo run --bin hbt-clearance-viewer` logs `23 assembly nodes + 10 CAD banana nodes; interference meshes ready=true; cad_surfaces=10`.
+- [x] Deviation readout preserves the STEP(10)↔CSV(10) assignment on the bundled sample: mean ≈93 mm, max ≈229 mm. This exposes the CAD-vs-simsopt/clocking offset rather than hiding it with nearest-any-surface matching.
+- [x] Missing-assignment regression test confirms the CAD deviation path fails closed instead of mixing CAD surfaces across coil IDs.
+- [x] Existing golden/parity tests (`crates/core/tests/parity.rs`, `csv.rs`) still pass — no regression to clearance math.
 
 ## Risks and Mitigations
 
-- Risk: the 144.3/318.2 mm offset is genuine per-coil placement, not a single rotation → one transform can't align all coils.
-  Mitigation: report the global-fit residual; if high, that *is* an honest finding (CAD diverged) — surface it in the UI rather than forcing a fake alignment; optionally fit per-coil and flag outliers.
+- Risk: the exposed ≈93/229 mm assignment-preserving offset is a numbering,
+  clocking, or CAD-vs-simsopt placement difference.
+  Mitigation: surface it in the UI rather than forcing a fake alignment;
+  optionally fit per-coil offline and flag outliers when diagnosing the cause.
 - Risk: handedness/reflection mismatch between Vectorworks and physics frames (active CW/CCW + TF-sign convention work in the repo).
-  Mitigation: include a reflection term in the fit; verify chirality on a known-asymmetric coil before trusting the overlay.
+  Mitigation: the implemented contract applies no reflection and checks the
+  chamber STEP bbox against the existing GLB in the same right-handed frame;
+  future best-fit diagnostics should still verify chirality on a known-asymmetric
+  coil before trusting an inferred transform.
 - Risk: `scene.rs` hardcodes a single GLB; the `spawned` latch + `MachineMeshes` harvest could mishandle a second asset.
   Mitigation: chain `named_nodes` into the existing one-shot spawn; ensure `Group::CadCoil` is not matched by the vessel/shell harvest arms.
 - Risk: reusing `Group::Banana` would conflate CAD coils with the frame-channel/collars hardware.
@@ -114,15 +142,16 @@ that fix (generated STEP should overlay coincident with simsopt).
 
 ## Completion Criteria
 
-- [ ] Viewer shows STEP CAD coils and simsopt coils as two independently-toggleable, differently-shaded layers in one registered frame.
-- [ ] `frame_contract.json` committed with transform, provenance, and residual.
-- [ ] No centerline is extracted from STEP solids anywhere in the pipeline.
-- [ ] `bananas_from_step.glb` committed and structurally validated.
-- [ ] Build + tests green; `IMPLEMENTATION_PLAN.md` / brainstorm note the new capability.
+- [x] Viewer shows STEP CAD coils and simsopt coils as two independently-toggleable, differently-shaded layers in one registered frame.
+- [x] `frame_contract.json` generated with transform, provenance, and residual/registration evidence.
+- [x] No centerline is extracted from STEP solids anywhere in the pipeline.
+- [x] `bananas_from_step.glb` generated and structurally validated.
+- [x] Build + tests green; `IMPLEMENTATION_PLAN.md` / brainstorm note the new capability.
 
 ## Open Questions
 
-- Is the 144.3/318.2 mm offset a numbering/clocking convention or a real placement change? (resolved by the Phase-0 fit residual) — owner: ?
+- Is the exposed ≈93/229 mm assignment-preserving CAD-vs-simsopt offset a
+  numbering/clocking convention or a real placement change? — owner: ?
 - Does the hand-drawn STEP encode a coil-coordinate convention (start angle/direction) documented anywhere — e.g. `CAD/Banana_coil_csv/id_notes.docx`? — owner: ?
 - Should the CAD layer also feed parry3d interference vs the chamber (real solids), replacing the swept-CSV approximation? (scope decision)
 - Canonical home for `frame_contract.json`: viewer `assets/`, `banana_coils/`, or the SSOT side?

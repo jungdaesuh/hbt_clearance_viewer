@@ -1,12 +1,13 @@
 //! GLB load + per-group machine render.
 //!
-//! The `hbt_assembly.glb` carries geometry but no materials, so we walk its named
-//! nodes, map each name → `Group`, and spawn the node's mesh under `MachineRoot`
-//! with the group's [`ClipMaterial`] (a `StandardMaterial` plus the cutaway clip
-//! plane), `GroupTag`, `PartLabel`, and default visibility. We use the named-node
-//! path (not bare `SceneRoot`) so the mapping is explicit per node and the node's
-//! own transform is applied — the nodes are identity in this asset, but applying
-//! the transform keeps us correct regardless.
+//! The `hbt_assembly.glb` and `bananas_from_step.glb` carry geometry but no app
+//! materials, so we walk their named nodes, map each name → `Group`, and spawn the
+//! node's mesh under `MachineRoot` with the group's [`ClipMaterial`] (a
+//! `StandardMaterial` plus the cutaway clip plane), `GroupTag`, `PartLabel`, and
+//! default visibility. We use the named-node path (not bare `SceneRoot`) so the
+//! mapping is explicit per node and the node's own transform is applied — the
+//! nodes are identity in these assets, but applying the transform keeps us correct
+//! regardless.
 //!
 //! On load we also harvest the vessel + shell triangle data into [`MachineMeshes`]
 //! (in the coils' physical metre frame — the node transform only, NOT the render
@@ -16,13 +17,13 @@
 
 use crate::materials::{clip_material, ClipMaterial};
 use crate::state::{
-    nice_label, AppParams, Clearance, Coils, CoilsChanged, Group, GroupTag, Interference,
-    MachineMeshes, MachineRoot, PartLabel,
+    nice_label, AppParams, CadDeviation, Clearance, Coils, CoilsChanged, Group, GroupTag,
+    Interference, MachineMeshes, MachineRoot, PartLabel,
 };
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::{Gltf, GltfMesh, GltfNode};
 use bevy::prelude::*;
-use hbt_clearance_core::{compute, geom, interference};
+use hbt_clearance_core::{cad_surface_deviation, compute, geom, interference};
 
 /// Spawns the Z-up→Y-up `MachineRoot` and kicks off the GLB load at startup, then
 /// skins + spawns each named machine mesh under the root once the asset is ready,
@@ -37,10 +38,11 @@ impl Plugin for ScenePlugin {
     }
 }
 
-/// Handle to the loading GLB + a one-shot "already spawned" latch.
+/// Handles to the loading GLBs + a one-shot "already spawned" latch.
 #[derive(Resource)]
 struct MachineAsset {
-    gltf: Handle<Gltf>,
+    assembly: Handle<Gltf>,
+    bananas: Handle<Gltf>,
     spawned: bool,
 }
 
@@ -54,7 +56,8 @@ fn root_transform() -> Transform {
 fn setup_root_and_load(mut commands: Commands, asset_server: Res<AssetServer>) {
     commands.spawn((MachineRoot, root_transform(), Visibility::default()));
     commands.insert_resource(MachineAsset {
-        gltf: asset_server.load::<Gltf>("hbt_assembly.glb"),
+        assembly: asset_server.load::<Gltf>("hbt_assembly.glb"),
+        bananas: asset_server.load::<Gltf>("bananas_from_step.glb"),
         spawned: false,
     });
 }
@@ -68,6 +71,12 @@ struct GltfAssets<'w> {
     gltf_meshes: Res<'w, Assets<GltfMesh>>,
     nodes: Res<'w, Assets<GltfNode>>,
     meshes: Res<'w, Assets<Mesh>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HarvestKind {
+    Assembly,
+    CadBananas,
 }
 
 /// Once the `Gltf` is loaded, spawn each named node's mesh as a child of
@@ -90,10 +99,15 @@ fn spawn_machine_when_loaded(
     // one-shot spawn: the vessel/shell harvest below reads the mesh CPU data out of
     // `Assets<Mesh>` directly, and the `spawned` latch means a too-early read never
     // retries — which would leave `MachineMeshes` empty (no interference).
-    if !asset_server.is_loaded_with_dependencies(&machine.gltf) {
+    if !asset_server.is_loaded_with_dependencies(&machine.assembly)
+        || !asset_server.is_loaded_with_dependencies(&machine.bananas)
+    {
         return;
     }
-    let Some(gltf) = assets.gltfs.get(&machine.gltf) else {
+    let Some(assembly) = assets.gltfs.get(&machine.assembly) else {
+        return;
+    };
+    let Some(bananas) = assets.gltfs.get(&machine.bananas) else {
         return;
     };
     let Ok(root) = roots.single() else {
@@ -101,9 +115,57 @@ fn spawn_machine_when_loaded(
     };
 
     // Accumulate the vessel (large + small ports) and shell surfaces in the coils'
-    // physical metre frame; both feed the swept-solid interference engine.
-    let mut vessel = MeshAccum::default();
-    let mut shell = MeshAccum::default();
+    // physical metre frame; both feed the swept-solid interference engine. The
+    // CAD banana solids are accumulated separately for centerline→surface
+    // deviation, not for vessel/shell interference.
+    let mut harvested = MeshHarvest::default();
+
+    let assembly_nodes = spawn_gltf_nodes(
+        &mut commands,
+        assembly,
+        &assets,
+        &mut materials,
+        root,
+        HarvestKind::Assembly,
+        &mut harvested,
+    );
+    let cad_nodes = spawn_gltf_nodes(
+        &mut commands,
+        bananas,
+        &assets,
+        &mut materials,
+        root,
+        HarvestKind::CadBananas,
+        &mut harvested,
+    );
+
+    let MeshHarvest {
+        vessel,
+        shell,
+        cad_coils,
+    } = harvested;
+    machine_meshes.vessel = vessel.into_mesh();
+    machine_meshes.shell = shell.into_mesh();
+    machine_meshes.cad_coils = cad_coils;
+
+    machine.spawned = true;
+    info!(
+        "machine spawned: {assembly_nodes} assembly nodes + {cad_nodes} CAD banana nodes; interference meshes ready={}; cad_surfaces={}",
+        machine_meshes.ready(),
+        machine_meshes.cad_coils.len()
+    );
+}
+
+fn spawn_gltf_nodes(
+    commands: &mut Commands,
+    gltf: &Gltf,
+    assets: &GltfAssets,
+    materials: &mut Assets<ClipMaterial>,
+    root: Entity,
+    harvest_kind: HarvestKind,
+    harvested: &mut MeshHarvest,
+) -> usize {
+    let mut spawned_nodes = 0usize;
 
     for (name, node_handle) in gltf.named_nodes.iter() {
         let Some(group) = Group::from_node_name(name) else {
@@ -125,18 +187,24 @@ fn spawn_machine_when_loaded(
         let material = materials.add(clip_material(group.material()));
         let visibility = group.default_visibility();
         let label = nice_label(name);
+        let mut cad_surface = MeshAccum::default();
 
         for primitive in &gltf_mesh.primitives {
             // Harvest vessel/shell triangles (physical frame = node transform only).
             match group {
-                Group::Vessel => {
+                Group::Vessel if harvest_kind == HarvestKind::Assembly => {
                     if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
-                        vessel.add(mesh, &node.transform);
+                        harvested.vessel.add(mesh, &node.transform);
                     }
                 }
-                Group::Shells => {
+                Group::Shells if harvest_kind == HarvestKind::Assembly => {
                     if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
-                        shell.add(mesh, &node.transform);
+                        harvested.shell.add(mesh, &node.transform);
+                    }
+                }
+                Group::CadCoil if harvest_kind == HarvestKind::CadBananas => {
+                    if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
+                        cad_surface.add(mesh, &node.transform);
                     }
                 }
                 _ => {}
@@ -153,17 +221,25 @@ fn spawn_machine_when_loaded(
                 ))
                 .insert(ChildOf(root));
         }
+        if group == Group::CadCoil && harvest_kind == HarvestKind::CadBananas {
+            if let Some(mesh) = cad_surface.into_mesh() {
+                harvested.cad_coils.push((name.to_string(), mesh));
+            }
+        }
+        spawned_nodes += 1;
     }
 
-    machine_meshes.vessel = vessel.into_mesh();
-    machine_meshes.shell = shell.into_mesh();
+    spawned_nodes
+}
 
-    machine.spawned = true;
-    info!(
-        "machine spawned: {} named nodes; interference meshes ready={}",
-        gltf.named_nodes.len(),
-        machine_meshes.ready()
-    );
+/// Named machine surfaces harvested from the loaded GLBs for computational
+/// geometry. Kept separate from rendering so both outputs stay in the physical
+/// metre frame.
+#[derive(Default)]
+struct MeshHarvest {
+    vessel: MeshAccum,
+    shell: MeshAccum,
+    cad_coils: Vec<(String, geom::Mesh)>,
 }
 
 /// Recompute the clearance + interference reports. Runs the analytic clearance
@@ -178,6 +254,7 @@ fn recompute_reports(
     machine_meshes: Res<MachineMeshes>,
     mut clearance: ResMut<Clearance>,
     mut interference_report: ResMut<Interference>,
+    mut cad_deviation: ResMut<CadDeviation>,
 ) {
     let coils_dirty = coils_changed.read().count() > 0;
 
@@ -192,6 +269,17 @@ fn recompute_reports(
             return;
         };
         interference_report.0 = Some(interference(&coils.0, &params.0, vessel, shell));
+    }
+
+    let cad_pending = cad_deviation.0.is_none();
+    if (coils_dirty || cad_pending) && !machine_meshes.cad_coils.is_empty() {
+        match cad_surface_deviation(&coils.0, &machine_meshes.cad_coils) {
+            Ok(report) => cad_deviation.0 = Some(Ok(report)),
+            Err(err) => {
+                warn!("could not compute CAD overlay deviation: {err}");
+                cad_deviation.0 = Some(Err(err));
+            }
+        }
     }
 }
 
