@@ -13,7 +13,8 @@ Top-level required fields:
 - `coordinate_frame`: `simsopt_xyz_m`
 - `source`: converter provenance and lineage verdicts
 - `coils`: ordered centerline coils, each with `id`, optional `current_A`, and `points`
-- `generated_meshes`: optional precomputed display meshes with `positions` and triangle `indices`
+- `generated_meshes`: optional precomputed display meshes with `positions` and
+  non-empty triangle `indices` for each included mesh
 
 Supported `source.contract_family` values:
 
@@ -26,9 +27,10 @@ Supported `source.conversion_mode` values:
 - `centerline_only`
 - `generated_solid`
 
-The Rust parser rejects raw Simsopt JSON, unsupported units/frames, duplicate coil
-ids, non-finite coordinates, empty coils, and invalid mesh indices. A rejected
-load leaves the active scene unchanged and reports the error in the viewer banner.
+The Rust parser rejects raw Simsopt JSON, unsupported units/frames, duplicate
+coil ids, non-finite coordinates, empty coils, and invalid or empty generated
+meshes. A rejected load leaves the active scene unchanged and reports the error
+in the viewer banner.
 
 ## Converter
 
