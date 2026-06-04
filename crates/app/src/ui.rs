@@ -47,6 +47,7 @@ impl Plugin for UiPlugin {
                     update_hud,
                     hide_loading_overlay,
                     update_warning_banner,
+                    update_design_load_target,
                 ),
             );
     }
@@ -174,6 +175,10 @@ struct LoadingOverlay;
 /// The top-centre warning banner `Text` (HTML `#banner`); shown by `update_warning_banner`.
 #[derive(Component, Debug, Clone, Copy)]
 struct WarningBanner;
+
+/// Marks the visible design-file drop/load target in the tools panel.
+#[derive(Component, Debug, Clone, Copy)]
+struct DesignLoadTargetText;
 
 // --- Spawn -------------------------------------------------------------------
 
@@ -405,20 +410,29 @@ fn spawn_hud(commands: &mut Commands) {
         .insert(ChildOf(panel));
 }
 
-/// Top-right tool buttons: Load CSV, Spin, Reset.
+/// Top-right tools: design load/drop target plus camera buttons.
 fn spawn_tools(commands: &mut Commands) {
+    let panel = commands
+        .spawn(panel_node(Node {
+            position_type: PositionType::Absolute,
+            top: px(12.0),
+            right: px(12.0),
+            width: px(PANEL_WIDTH),
+            row_gap: px(7.0),
+            ..default()
+        }))
+        .id();
+
+    add_design_load_target(commands, panel);
+
     let bar = commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                top: px(12.0),
-                right: px(12.0),
-                flex_direction: FlexDirection::Row,
-                column_gap: px(6.0),
-                ..default()
-            },
-            Pickable::IGNORE,
-        ))
+        .spawn(Node {
+            flex_direction: FlexDirection::Row,
+            column_gap: px(6.0),
+            width: percent(100.0),
+            ..default()
+        })
+        .insert(ChildOf(panel))
         .id();
 
     add_tool_button(commands, bar, "Load design", Action::LoadDesign);
@@ -770,6 +784,49 @@ fn add_tool_button(commands: &mut Commands, parent: Entity, label: &str, action:
         .observe(on_hover_leave);
 }
 
+fn add_design_load_target(commands: &mut Commands, parent: Entity) {
+    commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                padding: UiRect::axes(px(8.0), px(7.0)),
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::all(px(7.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(3.0),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(
+                0x0b as f32 / 255.0,
+                0x0e as f32 / 255.0,
+                0x14 as f32 / 255.0,
+                0.68,
+            )),
+            BorderColor::all(LINE),
+            Pickable::IGNORE,
+        ))
+        .insert(ChildOf(parent))
+        .with_children(|p| {
+            p.spawn((
+                Text::new(default_design_load_target_text()),
+                TextFont {
+                    font_size: 11.5,
+                    ..default()
+                },
+                TextColor(TXT),
+                DesignLoadTargetText,
+            ));
+            p.spawn((
+                Text::new("Raw BoozerSurface JSON\nuses .viewer.json sidecar"),
+                TextFont {
+                    font_size: 10.0,
+                    ..default()
+                },
+                TextColor(DIM),
+            ));
+        });
+}
+
 /// `Display::Flex` when the check glyph should be shown, `Display::None` otherwise.
 fn glyph_display(checked: bool) -> Display {
     if checked {
@@ -1072,6 +1129,65 @@ fn update_warning_banner(
     }
 }
 
+fn update_design_load_target(
+    loaded_design: Res<LoadedDesignInfo>,
+    load_status: Res<DesignLoadStatus>,
+    mut labels: Query<&mut Text, With<DesignLoadTargetText>>,
+) {
+    if !loaded_design.is_changed() && !load_status.is_changed() {
+        return;
+    }
+    let text = design_load_target_text(&loaded_design, &load_status);
+    for mut label in labels.iter_mut() {
+        label.0 = text.clone();
+    }
+}
+
+fn design_load_target_text(
+    loaded_design: &LoadedDesignInfo,
+    load_status: &DesignLoadStatus,
+) -> String {
+    if load_status.severity == DesignLoadSeverity::Error {
+        if load_status
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("raw Simsopt"))
+        {
+            return format!(
+                "Rejected: create .viewer.json sidecar\nCurrent: {}",
+                loaded_design.source_name
+            );
+        }
+        return format!(
+            "Rejected: see banner\nCurrent: {}",
+            loaded_design.source_name
+        );
+    }
+    if load_status.message.is_some() {
+        format!(
+            "Loaded: {}\n{}",
+            loaded_design.source_name,
+            design_load_prompt()
+        )
+    } else {
+        default_design_load_target_text()
+    }
+}
+
+fn default_design_load_target_text() -> String {
+    format!("{}\n.csv or viewer artifact .json", design_load_prompt())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn design_load_prompt() -> &'static str {
+    "Drop here or load design"
+}
+
+#[cfg(target_arch = "wasm32")]
+fn design_load_prompt() -> &'static str {
+    "Load design"
+}
+
 // --- HUD ---------------------------------------------------------------------
 
 /// The HUD body before the first report is available.
@@ -1260,5 +1376,49 @@ fn pass_fail(value: bool) -> &'static str {
         "pass"
     } else {
         "fail"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn design_load_target_default_names_supported_inputs() {
+        let text = default_design_load_target_text();
+
+        assert!(text.contains(".csv"));
+        assert!(text.contains("viewer artifact .json"));
+    }
+
+    #[test]
+    fn design_load_target_success_reports_loaded_source() {
+        let loaded = LoadedDesignInfo::csv("coils.csv", 10);
+        let status = DesignLoadStatus {
+            severity: DesignLoadSeverity::Info,
+            message: Some("loaded 10 coils from CSV 'coils.csv'".to_string()),
+        };
+
+        let text = design_load_target_text(&loaded, &status);
+
+        assert!(text.contains("Loaded: coils.csv"));
+        assert!(text.contains(".csv"));
+    }
+
+    #[test]
+    fn design_load_target_raw_boozer_error_points_to_converter() {
+        let loaded = LoadedDesignInfo::csv("sample_coils.csv", 10);
+        let status = DesignLoadStatus {
+            severity: DesignLoadSeverity::Error,
+            message: Some(
+                "JSON load rejected: raw Simsopt/SIMSON BoozerSurface JSON is not a viewer render artifact"
+                    .to_string(),
+            ),
+        };
+
+        let text = design_load_target_text(&loaded, &status);
+
+        assert!(text.contains("create .viewer.json sidecar"));
+        assert!(text.contains("Current: sample_coils.csv"));
     }
 }

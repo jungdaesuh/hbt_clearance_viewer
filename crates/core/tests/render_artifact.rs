@@ -41,6 +41,23 @@ fn raw_simsopt_json_is_rejected() {
 }
 
 #[test]
+fn raw_simsopt_json_with_nonstandard_numbers_is_rejected_as_raw() {
+    let raw = r#"{
+        "@class": "SIMSON",
+        "simsopt_objs": {
+            "BoozerSurface1": {
+                "@module": "simsopt.geo.boozersurface",
+                "@class": "BoozerSurface"
+            }
+        },
+        "lower_bounds": [-Infinity]
+    }"#;
+
+    let err = parse_boozer_render_artifact(raw).unwrap_err();
+    assert!(matches!(err, RenderArtifactError::RawSimsoptJson));
+}
+
+#[test]
 fn unsupported_units_are_rejected() {
     let mut payload = fixture_value();
     payload["units"] = json!("cm");
