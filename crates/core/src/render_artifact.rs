@@ -205,6 +205,9 @@ impl std::error::Error for RenderArtifactError {}
 pub fn parse_boozer_render_artifact(
     text: &str,
 ) -> Result<BoozerRenderArtifact, RenderArtifactError> {
+    if looks_like_raw_simsopt_text(text) {
+        return Err(RenderArtifactError::RawSimsoptJson);
+    }
     let value: Value = serde_json::from_str(text).map_err(RenderArtifactError::Json)?;
     if looks_like_raw_simsopt_json(&value) {
         return Err(RenderArtifactError::RawSimsoptJson);
@@ -217,6 +220,39 @@ pub fn parse_boozer_render_artifact(
         serde_json::from_value(value).map_err(RenderArtifactError::Json)?;
     validate_artifact(&artifact)?;
     Ok(artifact)
+}
+
+fn looks_like_raw_simsopt_text(text: &str) -> bool {
+    ["SIMSON", "BoozerSurface", "BoozerSurfaceFiniteI"]
+        .iter()
+        .any(|class| contains_json_string_pair(text, "@class", class))
+}
+
+fn contains_json_string_pair(text: &str, key: &str, value: &str) -> bool {
+    let quoted_key = format!("\"{key}\"");
+    let mut search_start = 0;
+    while let Some(relative_start) = text[search_start..].find(&quoted_key) {
+        let after_key = search_start + relative_start + quoted_key.len();
+        let after_space = text[after_key..].trim_start_matches(char::is_whitespace);
+        let Some(after_colon) = after_space.strip_prefix(':') else {
+            search_start = after_key;
+            continue;
+        };
+        if quoted_value_matches(after_colon.trim_start_matches(char::is_whitespace), value) {
+            return true;
+        }
+        search_start = after_key;
+    }
+    false
+}
+
+fn quoted_value_matches(text: &str, value: &str) -> bool {
+    let Some(after_quote) = text.strip_prefix('"') else {
+        return false;
+    };
+    after_quote
+        .strip_prefix(value)
+        .is_some_and(|remaining| remaining.starts_with('"'))
 }
 
 fn validate_artifact(artifact: &BoozerRenderArtifact) -> Result<(), RenderArtifactError> {

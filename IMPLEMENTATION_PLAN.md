@@ -71,8 +71,10 @@ this plan covers Phases 2–9 and keeps Phase 1 as a completed reference.
 - **Boozer render artifact ingest, implemented 2026-06-04:** the app's load path
   accepts either coil CSV or a preconverted viewer-owned JSON artifact
   (`artifact_type = hbt_clearance_boozer_render_artifact`, `schema_version = 1`).
-  Raw Simsopt `SIMSON` / `BoozerSurface` JSON is rejected in Rust and must be
-  converted with `simsopt-surrogate/examples/single_stage_optimization/banana_opt/viewer_export.py`.
+  Raw Simsopt `SIMSON` / `BoozerSurface` JSON is not interpreted in Rust. Native
+  raw-file drops resolve a same-directory `<raw-stem>.viewer.json` sidecar when
+  present; otherwise the raw drop is rejected and must be converted with
+  `simsopt-surrogate/examples/single_stage_optimization/banana_opt/viewer_export.py`.
   The artifact parser lives in the core crate, validates metre-frame centerlines
   plus optional generated meshes, and reports source lineage/provenance in the HUD.
 - **HTML feature anchors still to port:** `seg-view` (Filament/As-built),

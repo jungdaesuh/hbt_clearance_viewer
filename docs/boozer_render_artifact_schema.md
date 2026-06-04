@@ -1,7 +1,9 @@
 # Boozer Render Artifact Schema
 
 The clearance viewer loads CSV files and preconverted Boozer render artifacts.
-It does not load raw Simsopt `SIMSON` / `BoozerSurface` JSON directly.
+It does not interpret raw Simsopt `SIMSON` / `BoozerSurface` JSON directly. On
+native builds, dropping a raw Simsopt JSON will load a same-directory
+`<raw-stem>.viewer.json` sidecar if present.
 
 ## Artifact Contract
 
@@ -64,6 +66,8 @@ count-equivalent TF/banana/proxy/VF partition. If no such profile exists, pass
 Native viewer:
 
 - Drag-drop a `.csv` or viewer artifact `.json` onto the window.
+- Drag-drop a raw Simsopt `surf_*_boozer_surface.json` when its converted
+  `<raw-stem>.viewer.json` sidecar is next to it.
 - Use the `Load design` button or `L` shortcut for the same file types.
 
 Web viewer:
@@ -72,4 +76,5 @@ Web viewer:
 
 Successful artifact loads update the HUD with source name, contract family,
 object class, conversion mode, source SHA-256 prefix, lineage flags, coil count,
-and generated mesh triangle count.
+and generated mesh triangle count. A raw Simsopt JSON without its sidecar is
+rejected with a converter-sidecar message and leaves the current scene unchanged.

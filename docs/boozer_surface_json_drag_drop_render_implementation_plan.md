@@ -11,7 +11,7 @@ artifact; the Rust app loads only that artifact contract.
 ## Goals
 
 - A user can drop or pick a viewer render artifact JSON on native or web builds and see the corresponding coil layer rendered.
-- A user who drops raw Simsopt `surf_*_boozer_surface.json` gets a clear preconversion-required error, not a hidden runtime dependency.
+- A native user who drops raw Simsopt `surf_*_boozer_surface.json` gets the corresponding same-directory `<raw-stem>.viewer.json` sidecar loaded when present, and gets a clear sidecar-required error otherwise.
 - A separate converter can transform raw single-stage Boozer JSON from `simsopt-surrogate` and `baseline-original` into the same viewer artifact schema.
 - Conversion preserves source provenance, units, coil identity, winding-surface frame, and generated-solid validation metrics.
 - The UI exposes clear loading, success, and rejection states with keyboard and screen-reader-accessible controls.
@@ -20,7 +20,7 @@ artifact; the Rust app loads only that artifact contract.
 ## Non-Goals
 
 - Do not deserialize arbitrary Simsopt `SIMSON` graphs directly in Rust.
-- Do not invoke Python, Simsopt, shell commands, or converter sidecars from the Rust viewer.
+- Do not invoke Python, Simsopt, shell commands, or converter processes from the Rust viewer.
 - Do not add new Rust runtime dependencies for conversion. Use the existing `serde` / `serde_json` artifact parse path.
 - Do not make the web build execute Simsopt Python locally in the browser.
 - Do not silently best-fit or rotate coil data to hide CAD-vs-Simsopt disagreement.
@@ -103,12 +103,12 @@ The safest design is an explicit three-stage boundary:
 2. Viewer artifact schema owns the interchange contract: versioned JSON with explicit source contract family, lineage verdicts, units, frame, centerlines, optional meshes, and validation metrics.
 3. Rust viewer owns interactive rendering only: file acquisition, user feedback, typed render-artifact parsing, ECS state swaps, mesh spawning, toggles, and reporting.
 
-This avoids a shallow Rust clone of Simsopt's serializer and avoids hiding a Python/Simsopt runtime dependency inside the viewer. Native and web builds have the same rule: load `.csv` or viewer render artifact `.json`; reject raw Simsopt JSON with an actionable preconversion message. The converter is a separate tool that can be run in the correct Simsopt checkout/environment before opening the viewer.
+This avoids a shallow Rust clone of Simsopt's serializer and avoids hiding a Python/Simsopt runtime dependency inside the viewer. Native builds load `.csv`, viewer render artifact `.json`, or a raw Simsopt JSON only through an already-converted same-directory `<raw-stem>.viewer.json` sidecar. Web builds load `.csv` or viewer render artifact `.json` through the picker and reject raw Simsopt JSON with an actionable preconversion message. The converter is a separate tool that can be run in the correct Simsopt checkout/environment before opening the viewer.
 
 ## Assumptions
 
 - The native workflow must not rely on a configured Simsopt-surrogate Python executable, `SIMSOPT_SURROGATE_ROOT`, or a subprocess converter.
-- Native and web builds both require preconverted render artifacts for Boozer designs.
+- Native and web builds both require preconverted render artifacts for Boozer designs; native raw-file loads can resolve the deterministic sidecar path.
 - The render artifact schema can be versioned independently of Simsopt's `SIMSON` schema.
 - The viewer can render generated geometry from in-memory Rust meshes, not only GLB files served by Bevy `AssetServer`.
 - Raw dropped JSON files are external input and must fail loudly with non-sensitive diagnostics.
@@ -150,9 +150,9 @@ This avoids a shallow Rust clone of Simsopt's serializer and avoids hiding a Pyt
    - [ ] Detect file kind by extension and top-level shape:
      - `.csv` -> existing CSV path.
      - viewer render artifact JSON -> parse directly in Rust on native and web.
-     - Simsopt `SIMSON` `BoozerSurface` or `BoozerSurfaceFiniteI` JSON -> reject in native and web with "preconvert required".
+     - Simsopt `SIMSON` `BoozerSurface` or `BoozerSurfaceFiniteI` JSON -> on native, load a same-directory `<raw-stem>.viewer.json` sidecar when present; otherwise reject with "sidecar required". On web, reject with "preconvert required".
    - [ ] Do not spawn converter processes, resolve converter paths, inspect Python environments, or read Simsopt checkouts from the Rust app.
-   - [ ] For raw Simsopt JSON rejection, show a sanitized example command that references the external converter documentation, not a local absolute converter path.
+   - [ ] For raw Simsopt JSON rejection, show deterministic sidecar guidance that references the external converter documentation, not a local absolute converter path.
    - [ ] Preserve the current loaded dataset if conversion or parsing fails.
 
 4. Render artifact geometry in-memory.
@@ -207,7 +207,8 @@ This avoids a shallow Rust clone of Simsopt's serializer and avoids hiding a Pyt
 - [ ] Compare converter centerline output against current `export_sample_coils.py` CSV output for the same source; coordinates and currents must match within formatting tolerance.
 - [ ] Validate generated mesh orientation: radial half-extent near 10 mm and binormal half-extent near 14.5 mm for the 29 mm x 20 mm conductor envelope.
 - [ ] Native manual test: drag preconverted viewer render artifact JSON onto the app; verify render, toggles, HUD provenance, and no stale prior layer.
-- [ ] Native manual test: drag raw Simsopt `surf_opt_boozer_surface.json` onto the app; verify it is rejected with preconversion guidance and that no converter process runs.
+- [ ] Native manual test: drag raw Simsopt `surf_opt_boozer_surface.json` onto the app with `<raw-stem>.viewer.json` present; verify the sidecar renders and that no converter process runs.
+- [ ] Native manual test: drag raw Simsopt `surf_opt_boozer_surface.json` without the sidecar; verify it is rejected with sidecar guidance and the current scene remains unchanged.
 - [ ] Native manual test: drag malformed JSON and wrong-object JSON; verify current scene remains unchanged and error status is visible.
 - [ ] Web manual test: load preconverted render artifact JSON through picker; verify render and accessible status; verify raw Simsopt JSON is rejected with the same preconversion message.
 - [ ] Dependency audit: prove the Rust diff adds no Simsopt, Python, subprocess, CAD, mesh-conversion, or new parser crate dependencies.
@@ -245,7 +246,7 @@ This avoids a shallow Rust clone of Simsopt's serializer and avoids hiding a Pyt
 
 ## Completion Criteria
 
-- [ ] Native viewer accepts `.csv` and viewer render artifact `.json`, and rejects raw Simsopt JSON with a clear preconversion message.
+- [ ] Native viewer accepts `.csv`, viewer render artifact `.json`, and raw Simsopt JSON with an existing same-directory `<raw-stem>.viewer.json` sidecar; raw without sidecar is rejected with clear sidecar guidance.
 - [ ] Web viewer accepts `.csv` and viewer render artifact `.json`, and rejects raw Simsopt JSON with the same clear message.
 - [ ] Dropped viewer render artifact JSON renders the corresponding centerline and optional generated-solid coil layer.
 - [ ] Rust viewer implementation adds no Simsopt, Python, subprocess, CAD, mesh-conversion, or new parser crate dependency.

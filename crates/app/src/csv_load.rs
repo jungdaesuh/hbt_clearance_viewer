@@ -17,7 +17,9 @@
 //! path (`parse_coil_csv` → `Params::apply_meta` → swap `AppParams` + `Coils`);
 //! JSON must be the stable viewer artifact parsed by
 //! [`parse_boozer_render_artifact`]. Raw Simsopt `SIMSON`/`BoozerSurface` JSON is
-//! rejected here and must be preconverted by the external Simsopt-side converter.
+//! never interpreted here; native loads resolve a same-directory
+//! `<raw-stem>.viewer.json` sidecar when present, otherwise they reject with
+//! converter guidance.
 //!
 //! **Cross-platform file acquisition** is the only thing that differs between
 //! native and web, and it is the only target-cfg in the crate:
@@ -41,7 +43,9 @@ use bevy::prelude::*;
 use bevy::tasks::IoTaskPool;
 use hbt_clearance_core::{
     parse_boozer_render_artifact, parse_coil_csv, BoozerRenderArtifact, CsvParseError,
+    RenderArtifactError,
 };
+use std::path::{Path, PathBuf};
 
 use crate::coils::to_bevy_mesh;
 use crate::materials::{clip_material, ClipMaterial};
@@ -113,7 +117,11 @@ struct DesignLoadParams<'w, 's> {
 
 #[derive(Debug)]
 enum LoadedDesignResult {
-    Loaded { source_name: String, text: String },
+    Loaded {
+        source_name: String,
+        source_path: Option<PathBuf>,
+        text: String,
+    },
     Error(String),
     Dismissed,
 }
@@ -181,14 +189,16 @@ async fn load_file_from_dialog(
         return LoadedDesignResult::Dismissed;
     };
 
-    match std::fs::read_to_string(handle.path()) {
+    let source_path = handle.path().to_path_buf();
+    match std::fs::read_to_string(&source_path) {
         Ok(text) => LoadedDesignResult::Loaded {
-            source_name: source_name_for_path(handle.path()),
+            source_name: source_name_for_path(&source_path),
+            source_path: Some(source_path),
             text,
         },
         Err(err) => LoadedDesignResult::Error(format!(
             "could not read design file '{}': {err}",
-            handle.path().display()
+            source_path.display()
         )),
     }
 }
@@ -206,7 +216,12 @@ fn accept_dropped_files(mut drops: MessageReader<FileDragAndDrop>, mut load: Des
     for event in drops.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
             match std::fs::read_to_string(path_buf) {
-                Ok(text) => load_design_text(&source_name_for_path(path_buf), &text, &mut load),
+                Ok(text) => load_design_text(
+                    &source_name_for_path(path_buf),
+                    Some(path_buf),
+                    &text,
+                    &mut load,
+                ),
                 Err(err) => reject_load(
                     &format!("could not read design file '{}': {err}", path_buf.display()),
                     &mut load.load_status,
@@ -285,7 +300,11 @@ fn design_file_dialog() -> rfd::AsyncFileDialog {
 #[cfg(target_arch = "wasm32")]
 fn decode_dialog_file(source_name: String, bytes: Vec<u8>) -> LoadedDesignResult {
     match String::from_utf8(bytes) {
-        Ok(text) => LoadedDesignResult::Loaded { source_name, text },
+        Ok(text) => LoadedDesignResult::Loaded {
+            source_name,
+            source_path: None,
+            text,
+        },
         Err(err) => LoadedDesignResult::Error(format!(
             "picked design file '{source_name}' is not valid UTF-8: {err}"
         )),
@@ -303,9 +322,11 @@ fn drain_loaded_design(
     while let Ok(design_result) = channel.receiver.try_recv() {
         dialog_state.open = false;
         match design_result {
-            LoadedDesignResult::Loaded { source_name, text } => {
-                load_design_text(&source_name, &text, &mut load)
-            }
+            LoadedDesignResult::Loaded {
+                source_name,
+                source_path,
+                text,
+            } => load_design_text(&source_name, source_path.as_deref(), &text, &mut load),
             LoadedDesignResult::Error(message) => reject_load(&message, &mut load.load_status),
             LoadedDesignResult::Dismissed => (),
         }
@@ -326,10 +347,17 @@ fn drain_loaded_design(
 /// dataset is preserved — a malformed or empty file never silently blanks the
 /// view. (A visible warning banner is a later UI polish item; the `warn!` is
 /// the honest signal until then.)
-fn load_design_text(source_name: &str, text: &str, load: &mut DesignLoadParams) {
+fn load_design_text(
+    source_name: &str,
+    source_path: Option<&Path>,
+    text: &str,
+    load: &mut DesignLoadParams,
+) {
     match infer_file_kind(source_name, text) {
         DesignFileKind::Csv => load_coils(source_name, text, load),
-        DesignFileKind::RenderArtifactJson => load_render_artifact(source_name, text, load),
+        DesignFileKind::RenderArtifactJson => {
+            load_render_artifact(source_name, source_path, text, load)
+        }
     }
 }
 
@@ -366,45 +394,128 @@ fn load_coils(source_name: &str, text: &str, load: &mut DesignLoadParams) {
     }
 }
 
-fn load_render_artifact(source_name: &str, text: &str, load: &mut DesignLoadParams) {
+fn load_render_artifact(
+    source_name: &str,
+    source_path: Option<&Path>,
+    text: &str,
+    load: &mut DesignLoadParams,
+) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = source_path;
+
     match parse_boozer_render_artifact(text) {
         Ok(artifact) => {
-            match replace_generated_meshes(
-                &mut load.commands,
-                &load.root,
-                &mut load.meshes,
-                &mut load.materials,
-                &mut load.generated,
-                &artifact,
-            ) {
-                Ok(()) => {
-                    load.app_params.0 = artifact.to_params();
-                    load.coils.0 = artifact.to_coil_set();
-                    *load.loaded_design = loaded_info_from_artifact(source_name, &artifact);
-                    mark_loaded(
-                        &format!(
-                            "loaded {} coils from viewer artifact '{}'",
-                            load.coils.0.len(),
-                            source_name
-                        ),
-                        &mut load.load_status,
-                    );
-                    load.coils_changed.write(CoilsChanged);
-                    info!(
-                        "loaded {} coils and {} generated mesh triangles from viewer artifact '{}'",
-                        load.coils.0.len(),
-                        artifact.mesh_triangle_count(),
-                        source_name
-                    );
-                }
-                Err(message) => reject_load(&message, &mut load.load_status),
+            if let Err(message) = apply_render_artifact(source_name, artifact, load) {
+                reject_load(&message, &mut load.load_status);
             }
+        }
+        Err(RenderArtifactError::RawSimsoptJson) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(path) = source_path {
+                match load_raw_simsopt_sidecar(path, load) {
+                    Ok(()) => return,
+                    Err(message) => {
+                        reject_load(&message, &mut load.load_status);
+                        return;
+                    }
+                }
+            }
+            reject_load(
+                &raw_simsopt_rejection_message(source_name),
+                &mut load.load_status,
+            );
         }
         Err(err) => reject_load(
             &format!("JSON load rejected for '{source_name}': {err}; keeping current coils"),
             &mut load.load_status,
         ),
     }
+}
+
+fn apply_render_artifact(
+    source_name: &str,
+    artifact: BoozerRenderArtifact,
+    load: &mut DesignLoadParams,
+) -> Result<(), String> {
+    replace_generated_meshes(
+        &mut load.commands,
+        &load.root,
+        &mut load.meshes,
+        &mut load.materials,
+        &mut load.generated,
+        &artifact,
+    )?;
+    load.app_params.0 = artifact.to_params();
+    load.coils.0 = artifact.to_coil_set();
+    *load.loaded_design = loaded_info_from_artifact(source_name, &artifact);
+    mark_loaded(
+        &format!(
+            "loaded {} coils from viewer artifact '{}'",
+            load.coils.0.len(),
+            source_name
+        ),
+        &mut load.load_status,
+    );
+    load.coils_changed.write(CoilsChanged);
+    info!(
+        "loaded {} coils and {} generated mesh triangles from viewer artifact '{}'",
+        load.coils.0.len(),
+        artifact.mesh_triangle_count(),
+        source_name
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_raw_simsopt_sidecar(raw_path: &Path, load: &mut DesignLoadParams) -> Result<(), String> {
+    let sidecar_path = viewer_sidecar_path(raw_path);
+    if !sidecar_path.exists() {
+        return Err(raw_simsopt_sidecar_missing_message(raw_path, &sidecar_path));
+    }
+    let sidecar_text = std::fs::read_to_string(&sidecar_path).map_err(|err| {
+        format!(
+            "could not read viewer sidecar '{}': {err}; keeping current coils",
+            sidecar_path.display()
+        )
+    })?;
+    let sidecar_name = source_name_for_path(&sidecar_path);
+    let artifact = parse_boozer_render_artifact(&sidecar_text).map_err(|err| {
+        format!(
+            "JSON load rejected for '{}': viewer sidecar '{}' is invalid: {err}; keeping current coils",
+            source_name_for_path(raw_path),
+            sidecar_name
+        )
+    })?;
+    apply_render_artifact(&sidecar_name, artifact, load)?;
+    info!(
+        "raw Simsopt JSON '{}' loaded through viewer sidecar '{}'",
+        raw_path.display(),
+        sidecar_path.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn viewer_sidecar_path(raw_path: &Path) -> PathBuf {
+    let Some(stem) = raw_path.file_stem().and_then(|name| name.to_str()) else {
+        return raw_path.with_file_name("design.viewer.json");
+    };
+    raw_path.with_file_name(format!("{stem}.viewer.json"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn raw_simsopt_sidecar_missing_message(raw_path: &Path, sidecar_path: &Path) -> String {
+    format!(
+        "JSON load rejected for '{}': raw Simsopt/SIMSON BoozerSurface JSON needs converter sidecar '{}'; run viewer_export.py, then drop the raw file again or drop the sidecar; keeping current coils",
+        source_name_for_path(raw_path),
+        source_name_for_path(sidecar_path)
+    )
+}
+
+fn raw_simsopt_rejection_message(source_name: &str) -> String {
+    format!(
+        "JSON load rejected for '{source_name}': raw Simsopt/SIMSON BoozerSurface JSON needs converter output; drop a viewer artifact .json; keeping current coils"
+    )
 }
 
 fn replace_generated_meshes(
@@ -560,6 +671,96 @@ mod tests {
             .is_some_and(|message| message.contains("viewer artifact")));
 
         std::fs::remove_file(artifact_path).expect("temporary drop fixture should be removable");
+    }
+
+    #[test]
+    fn dropped_raw_simsopt_json_loads_viewer_sidecar() {
+        let raw_path = write_temp_design(
+            r#"{
+                "@class": "SIMSON",
+                "simsopt_objs": {
+                    "BoozerSurface1": {
+                        "@module": "simsopt.geo.boozersurface",
+                        "@class": "BoozerSurface"
+                    }
+                },
+                "lower_bounds": [-Infinity]
+            }"#,
+        );
+        let sidecar_path = viewer_sidecar_path(&raw_path);
+        std::fs::write(&sidecar_path, BOOZER_ARTIFACT)
+            .expect("temporary sidecar fixture should be writable");
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: raw_path.clone(),
+        });
+        app.update();
+
+        let loaded_design = app.world().resource::<LoadedDesignInfo>();
+        assert_eq!(loaded_design.source_name, "surf_opt_boozer_surface.json");
+        assert_eq!(loaded_design.source_kind, "boozer_render_artifact");
+        assert_eq!(loaded_design.coil_count, 2);
+        assert_eq!(
+            app.world()
+                .resource::<DynamicGeneratedCoils>()
+                .entities
+                .len(),
+            1
+        );
+
+        let load_status = app.world().resource::<DesignLoadStatus>();
+        assert_eq!(load_status.severity, DesignLoadSeverity::Info);
+        assert!(load_status
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("viewer artifact")));
+
+        std::fs::remove_file(raw_path).expect("temporary raw fixture should be removable");
+        std::fs::remove_file(sidecar_path).expect("temporary sidecar should be removable");
+    }
+
+    #[test]
+    fn dropped_raw_simsopt_json_without_sidecar_preserves_current_coils() {
+        let raw_path = write_temp_design(
+            r#"{
+                "@class": "SIMSON",
+                "simsopt_objs": {
+                    "BoozerSurface1": {
+                        "@module": "simsopt.geo.boozersurface",
+                        "@class": "BoozerSurface"
+                    }
+                }
+            }"#,
+        );
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: raw_path.clone(),
+        });
+        app.update();
+
+        let loaded_design = app.world().resource::<LoadedDesignInfo>();
+        assert_eq!(loaded_design.source_name, "sample_coils.csv");
+        assert_eq!(app.world().resource::<Coils>().0.len(), 10);
+        assert!(app
+            .world()
+            .resource::<DynamicGeneratedCoils>()
+            .entities
+            .is_empty());
+
+        let load_status = app.world().resource::<DesignLoadStatus>();
+        assert_eq!(load_status.severity, DesignLoadSeverity::Error);
+        assert!(load_status
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("converter sidecar")));
+
+        std::fs::remove_file(raw_path).expect("temporary raw fixture should be removable");
     }
 
     fn drop_test_app() -> App {
