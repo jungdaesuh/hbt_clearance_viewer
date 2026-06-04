@@ -379,6 +379,23 @@ fn cad_deviation_fails_closed_on_missing_assigned_surface() {
 }
 
 #[test]
+fn cad_deviation_accepts_boozer_sidecar_banana_ids() {
+    let coils = CoilSet::from_coils(vec![Coil {
+        id: "banana_001".to_string(),
+        points: vec![[0.5, 0.5, 0.0]],
+    }]);
+    let cad = vec![("banana_coil_1".to_string(), cube([0.0, 0.0, 0.0], 1.0))];
+
+    let report =
+        hbt_clearance_core::cad_surface_deviation(&coils, &cad).expect("sidecar coil id matches");
+
+    assert_eq!(report.max_coil, "banana_001");
+    assert_eq!(report.per_coil.len(), 1);
+    assert_eq!(report.per_coil[0].coil, "banana_001");
+    assert_eq!(report.per_coil[0].mean_mm, 0.0);
+}
+
+#[test]
 fn interference_on_designed_set_is_clear_and_physical() {
     let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
 
