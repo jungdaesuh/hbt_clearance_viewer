@@ -53,7 +53,7 @@ fn cube(origin: [f32; 3], size: f32) -> Mesh {
 /// This pins the parry wiring, the metres→mm conversion, and witness correctness
 /// with no external asset.
 mod parry_probe {
-    use hbt_clearance_core::trimesh_from_mesh;
+    use hbt_clearance_core::{trimesh_from_mesh, MeshToTriMeshError};
     use parry3d::math::Pose;
     use parry3d::query::{self, ClosestPoints};
 
@@ -117,6 +117,24 @@ mod parry_probe {
             "overlap closest_points must be Intersecting, got {cp:?}"
         );
     }
+
+    #[test]
+    fn partial_triangle_index_buffer_is_rejected() {
+        let mut mesh = cube([0.0, 0.0, 0.0], 1.0);
+        mesh.indices.push(0);
+
+        let err = match trimesh_from_mesh(&mesh) {
+            Ok(_) => panic!("partial trailing triangle must not be silently dropped"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                MeshToTriMeshError::IncompleteTriangleIndex { index_count } if index_count == mesh.indices.len()
+            ),
+            "unexpected mesh conversion error: {err}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +145,10 @@ const GLB_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hbt_assemb
 const BANANAS_GLB_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../app/assets/bananas_from_step.glb"
+);
+const GENERATED_GLB_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../app/assets/bananas_generated.glb"
 );
 const FRAME_CONTRACT_JSON: &str = include_str!("../../app/assets/frame_contract.json");
 const COILS_JSON: &str = include_str!("golden/coils.json");
@@ -266,6 +288,42 @@ fn banana_step_overlay_asset_has_registered_nodes() {
     assert_eq!(
         contract["converter"]["centerline_extraction_from_step"], false,
         "STEP converter must not derive centerlines"
+    );
+}
+
+#[test]
+fn generated_coil_overlay_asset_has_registered_nodes() {
+    let (document, _buffers, _images) =
+        gltf::import(GENERATED_GLB_PATH).expect("import bananas_generated.glb");
+    // The trimesh exporter adds a 'world' root frame; the coil nodes are the
+    // generated_coil_* children the viewer maps to Group::GeneratedCoil.
+    let mut names: Vec<_> = document
+        .nodes()
+        .filter_map(|node| node.name().map(str::to_string))
+        .filter(|n| n.starts_with("generated_coil_"))
+        .collect();
+    names.sort();
+    let mut expected: Vec<_> = (1..=10).map(|i| format!("generated_coil_{i}")).collect();
+    expected.sort();
+    assert_eq!(
+        names, expected,
+        "generated coil GLB must expose the 10 generated_coil_* nodes"
+    );
+
+    let triangle_count: usize = document
+        .meshes()
+        .flat_map(|mesh| mesh.primitives())
+        .map(|primitive| {
+            primitive
+                .indices()
+                .expect("generated primitive has indices")
+                .count()
+                / 3
+        })
+        .sum();
+    assert_eq!(
+        triangle_count, 51_200,
+        "generated display-mesh density changed (--corner-pts knob)"
     );
 }
 

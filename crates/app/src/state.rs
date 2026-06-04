@@ -522,6 +522,26 @@ impl DatasetBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct ContractProvenance {
+        sample_coils: ContractSampleCoils,
+    }
+
+    #[derive(Deserialize)]
+    struct ContractSampleCoils {
+        run_id: String,
+        source_biot_savart: String,
+        source_biot_savart_sha256: String,
+        source_git_hash: String,
+    }
+
+    fn meta_value<'a>(meta: &'a [(String, String)], key: &str) -> &'a str {
+        meta.iter()
+            .find_map(|(name, value)| (name == key).then_some(value.as_str()))
+            .expect("sample CSV metadata key exists")
+    }
 
     #[test]
     fn node_map_covers_every_known_node() {
@@ -584,5 +604,27 @@ mod tests {
         let bundle = default_dataset();
         assert!(!bundle.coils.is_empty(), "sample CSV must yield coils");
         assert!(bundle.report.cc_min.is_finite());
+    }
+
+    #[test]
+    fn sample_coils_provenance_matches_frame_contract() {
+        let parsed = parse_coil_csv(SAMPLE_CSV).expect("bundled sample_coils.csv must parse");
+        let contract: ContractProvenance =
+            serde_json::from_str(FRAME_CONTRACT).expect("frame_contract.json parses");
+        let sample = contract.sample_coils;
+
+        assert_eq!(sample.run_id, meta_value(&parsed.meta, "run_id"));
+        assert_eq!(
+            sample.source_biot_savart,
+            meta_value(&parsed.meta, "source_biot_savart")
+        );
+        assert_eq!(
+            sample.source_biot_savart_sha256,
+            meta_value(&parsed.meta, "source_biot_savart_sha256")
+        );
+        assert_eq!(
+            sample.source_git_hash,
+            meta_value(&parsed.meta, "source_git_hash")
+        );
     }
 }

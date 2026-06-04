@@ -175,6 +175,27 @@ impl fmt::Display for CadDeviationError {
 
 impl std::error::Error for CadDeviationError {}
 
+/// Why a plain geometry mesh could not be converted into a parry [`TriMesh`].
+#[derive(Debug)]
+pub enum MeshToTriMeshError {
+    IncompleteTriangleIndex { index_count: usize },
+    InvalidTriMesh(TriMeshBuilderError),
+}
+
+impl fmt::Display for MeshToTriMeshError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MeshToTriMeshError::IncompleteTriangleIndex { index_count } => write!(
+                f,
+                "mesh index buffer length {index_count} is not divisible by 3"
+            ),
+            MeshToTriMeshError::InvalidTriMesh(error) => write!(f, "{error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for MeshToTriMeshError {}
+
 /// Metres → millimetres, matching the analytic engine's reporting unit.
 const M_TO_MM: f32 = 1000.0;
 
@@ -182,13 +203,19 @@ const M_TO_MM: f32 = 1000.0;
 ///
 /// Converts `[f32; 3]` vertices to parry's `Vector` (`glam::Vec3` under the
 /// default `f32` build) and the flat `Vec<u32>` index list to the `Vec<[u32; 3]>`
-/// triangle list `TriMesh::new` expects. The trailing partial triangle (if the
-/// index count is not a multiple of three) is dropped via `chunks_exact`, so a
-/// malformed buffer can only *under*-report triangles, never index out of range.
+/// triangle list `TriMesh::new` expects. Malformed buffers with a trailing
+/// partial triangle are rejected before conversion; dropping those indices would
+/// under-report physical surface area and can hide clearance contacts.
 ///
 /// `TriMesh::new` is fallible (it validates the index buffer); the error is
 /// propagated honestly rather than unwrapped.
-pub fn trimesh_from_mesh(mesh: &geom::Mesh) -> Result<TriMesh, TriMeshBuilderError> {
+pub fn trimesh_from_mesh(mesh: &geom::Mesh) -> Result<TriMesh, MeshToTriMeshError> {
+    if mesh.indices.len() % 3 != 0 {
+        return Err(MeshToTriMeshError::IncompleteTriangleIndex {
+            index_count: mesh.indices.len(),
+        });
+    }
+
     let vertices: Vec<Vector> = mesh
         .positions
         .iter()
@@ -199,7 +226,7 @@ pub fn trimesh_from_mesh(mesh: &geom::Mesh) -> Result<TriMesh, TriMeshBuilderErr
         .chunks_exact(3)
         .map(|f| [f[0], f[1], f[2]])
         .collect();
-    TriMesh::new(vertices, indices)
+    TriMesh::new(vertices, indices).map_err(MeshToTriMeshError::InvalidTriMesh)
 }
 
 /// Compute a [`Contact`] between two world-frame parry triangle meshes.

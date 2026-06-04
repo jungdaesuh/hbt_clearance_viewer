@@ -35,6 +35,7 @@
 //! file, raw Simsopt JSON, or invalid artifact leaves the current dataset
 //! untouched and records why in [`DesignLoadStatus`].
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::tasks::IoTaskPool;
@@ -94,6 +95,20 @@ struct DynamicGeneratedCoils {
 #[derive(Resource, Debug, Clone, Copy, Default)]
 struct DesignDialogState {
     open: bool,
+}
+
+#[derive(SystemParam)]
+struct DesignLoadParams<'w, 's> {
+    commands: Commands<'w, 's>,
+    app_params: ResMut<'w, AppParams>,
+    coils: ResMut<'w, Coils>,
+    root: Query<'w, 's, Entity, With<MachineRoot>>,
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<ClipMaterial>>,
+    generated: ResMut<'w, DynamicGeneratedCoils>,
+    loaded_design: ResMut<'w, LoadedDesignInfo>,
+    load_status: ResMut<'w, DesignLoadStatus>,
+    coils_changed: MessageWriter<'w, CoilsChanged>,
 }
 
 #[derive(Debug)]
@@ -187,39 +202,14 @@ async fn load_file_from_dialog(
 /// reads the dropped `File` → `ArrayBuffer` and feeds bytes through the same
 /// `LoadedDesignChannel`. Until then the rfd "Load design" button is the web load path.
 #[cfg(not(target_arch = "wasm32"))]
-fn accept_dropped_files(
-    mut drops: MessageReader<FileDragAndDrop>,
-    mut commands: Commands,
-    mut app_params: ResMut<AppParams>,
-    mut coils: ResMut<Coils>,
-    root: Query<Entity, With<MachineRoot>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<ClipMaterial>>,
-    mut generated: ResMut<DynamicGeneratedCoils>,
-    mut loaded_design: ResMut<LoadedDesignInfo>,
-    mut load_status: ResMut<DesignLoadStatus>,
-    mut coils_changed: MessageWriter<CoilsChanged>,
-) {
+fn accept_dropped_files(mut drops: MessageReader<FileDragAndDrop>, mut load: DesignLoadParams) {
     for event in drops.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
             match std::fs::read_to_string(path_buf) {
-                Ok(text) => load_design_text(
-                    &source_name_for_path(path_buf),
-                    &text,
-                    &mut commands,
-                    &mut app_params,
-                    &mut coils,
-                    &root,
-                    &mut meshes,
-                    &mut materials,
-                    &mut generated,
-                    &mut loaded_design,
-                    &mut load_status,
-                    &mut coils_changed,
-                ),
+                Ok(text) => load_design_text(&source_name_for_path(path_buf), &text, &mut load),
                 Err(err) => reject_load(
                     &format!("could not read design file '{}': {err}", path_buf.display()),
-                    &mut load_status,
+                    &mut load.load_status,
                 ),
             }
         }
@@ -308,35 +298,15 @@ fn decode_dialog_file(source_name: String, bytes: Vec<u8>) -> LoadedDesignResult
 fn drain_loaded_design(
     channel: bevy::ecs::system::NonSend<LoadedDesignChannel>,
     mut dialog_state: ResMut<DesignDialogState>,
-    mut commands: Commands,
-    mut app_params: ResMut<AppParams>,
-    mut coils: ResMut<Coils>,
-    root: Query<Entity, With<MachineRoot>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<ClipMaterial>>,
-    mut generated: ResMut<DynamicGeneratedCoils>,
-    mut loaded_design: ResMut<LoadedDesignInfo>,
-    mut load_status: ResMut<DesignLoadStatus>,
-    mut coils_changed: MessageWriter<CoilsChanged>,
+    mut load: DesignLoadParams,
 ) {
     while let Ok(design_result) = channel.receiver.try_recv() {
         dialog_state.open = false;
         match design_result {
-            LoadedDesignResult::Loaded { source_name, text } => load_design_text(
-                &source_name,
-                &text,
-                &mut commands,
-                &mut app_params,
-                &mut coils,
-                &root,
-                &mut meshes,
-                &mut materials,
-                &mut generated,
-                &mut loaded_design,
-                &mut load_status,
-                &mut coils_changed,
-            ),
-            LoadedDesignResult::Error(message) => reject_load(&message, &mut load_status),
+            LoadedDesignResult::Loaded { source_name, text } => {
+                load_design_text(&source_name, &text, &mut load)
+            }
+            LoadedDesignResult::Error(message) => reject_load(&message, &mut load.load_status),
             LoadedDesignResult::Dismissed => (),
         }
     }
@@ -356,128 +326,83 @@ fn drain_loaded_design(
 /// dataset is preserved — a malformed or empty file never silently blanks the
 /// view. (A visible warning banner is a later UI polish item; the `warn!` is
 /// the honest signal until then.)
-fn load_design_text(
-    source_name: &str,
-    text: &str,
-    commands: &mut Commands,
-    app_params: &mut AppParams,
-    coils: &mut Coils,
-    root: &Query<Entity, With<MachineRoot>>,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<ClipMaterial>,
-    generated: &mut DynamicGeneratedCoils,
-    loaded_design: &mut LoadedDesignInfo,
-    load_status: &mut DesignLoadStatus,
-    coils_changed: &mut MessageWriter<CoilsChanged>,
-) {
+fn load_design_text(source_name: &str, text: &str, load: &mut DesignLoadParams) {
     match infer_file_kind(source_name, text) {
-        DesignFileKind::Csv => load_coils(
-            source_name,
-            text,
-            commands,
-            app_params,
-            coils,
-            generated,
-            loaded_design,
-            load_status,
-            coils_changed,
-        ),
-        DesignFileKind::RenderArtifactJson => load_render_artifact(
-            source_name,
-            text,
-            commands,
-            app_params,
-            coils,
-            root,
-            meshes,
-            materials,
-            generated,
-            loaded_design,
-            load_status,
-            coils_changed,
-        ),
+        DesignFileKind::Csv => load_coils(source_name, text, load),
+        DesignFileKind::RenderArtifactJson => load_render_artifact(source_name, text, load),
     }
 }
 
-fn load_coils(
-    source_name: &str,
-    text: &str,
-    commands: &mut Commands,
-    app_params: &mut AppParams,
-    coils: &mut Coils,
-    generated: &mut DynamicGeneratedCoils,
-    loaded_design: &mut LoadedDesignInfo,
-    load_status: &mut DesignLoadStatus,
-    coils_changed: &mut MessageWriter<CoilsChanged>,
-) {
+fn load_coils(source_name: &str, text: &str, load: &mut DesignLoadParams) {
     match parse_coil_csv(text) {
         Ok(parsed) => {
-            app_params
+            load.app_params
                 .0
                 .apply_meta(parsed.meta.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-            coils.0 = parsed.coils;
-            clear_generated_meshes(commands, generated);
-            *loaded_design = LoadedDesignInfo::csv(source_name, coils.0.len());
+            load.coils.0 = parsed.coils;
+            clear_generated_meshes(&mut load.commands, &mut load.generated);
+            *load.loaded_design = LoadedDesignInfo::csv(source_name, load.coils.0.len());
             mark_loaded(
-                &format!("loaded {} coils from CSV '{}'", coils.0.len(), source_name),
-                load_status,
+                &format!(
+                    "loaded {} coils from CSV '{}'",
+                    load.coils.0.len(),
+                    source_name
+                ),
+                &mut load.load_status,
             );
-            coils_changed.write(CoilsChanged);
-            info!("loaded {} coils from CSV '{}'", coils.0.len(), source_name);
+            load.coils_changed.write(CoilsChanged);
+            info!(
+                "loaded {} coils from CSV '{}'",
+                load.coils.0.len(),
+                source_name
+            );
         }
         Err(err @ CsvParseError::NoCoils) => {
             reject_load(
                 &format!("CSV load rejected for '{source_name}': {err}; keeping current coils"),
-                load_status,
+                &mut load.load_status,
             );
         }
     }
 }
 
-fn load_render_artifact(
-    source_name: &str,
-    text: &str,
-    commands: &mut Commands,
-    app_params: &mut AppParams,
-    coils: &mut Coils,
-    root: &Query<Entity, With<MachineRoot>>,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<ClipMaterial>,
-    generated: &mut DynamicGeneratedCoils,
-    loaded_design: &mut LoadedDesignInfo,
-    load_status: &mut DesignLoadStatus,
-    coils_changed: &mut MessageWriter<CoilsChanged>,
-) {
+fn load_render_artifact(source_name: &str, text: &str, load: &mut DesignLoadParams) {
     match parse_boozer_render_artifact(text) {
         Ok(artifact) => {
-            match replace_generated_meshes(commands, root, meshes, materials, generated, &artifact)
-            {
+            match replace_generated_meshes(
+                &mut load.commands,
+                &load.root,
+                &mut load.meshes,
+                &mut load.materials,
+                &mut load.generated,
+                &artifact,
+            ) {
                 Ok(()) => {
-                    app_params.0 = artifact.to_params();
-                    coils.0 = artifact.to_coil_set();
-                    *loaded_design = loaded_info_from_artifact(source_name, &artifact);
+                    load.app_params.0 = artifact.to_params();
+                    load.coils.0 = artifact.to_coil_set();
+                    *load.loaded_design = loaded_info_from_artifact(source_name, &artifact);
                     mark_loaded(
                         &format!(
                             "loaded {} coils from viewer artifact '{}'",
-                            coils.0.len(),
+                            load.coils.0.len(),
                             source_name
                         ),
-                        load_status,
+                        &mut load.load_status,
                     );
-                    coils_changed.write(CoilsChanged);
+                    load.coils_changed.write(CoilsChanged);
                     info!(
                         "loaded {} coils and {} generated mesh triangles from viewer artifact '{}'",
-                        coils.0.len(),
+                        load.coils.0.len(),
                         artifact.mesh_triangle_count(),
                         source_name
                     );
                 }
-                Err(message) => reject_load(&message, load_status),
+                Err(message) => reject_load(&message, &mut load.load_status),
             }
         }
         Err(err) => reject_load(
             &format!("JSON load rejected for '{source_name}': {err}; keeping current coils"),
-            load_status,
+            &mut load.load_status,
         ),
     }
 }

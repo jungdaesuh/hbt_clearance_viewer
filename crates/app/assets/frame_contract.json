@@ -146,11 +146,46 @@
   "known_registration_note": "The as-drawn CAD banana solids and bundled simsopt CSV centerlines are in the same physical frame/scale after the established CAD transform, but their toroidal clocking differs; the overlay intentionally exposes that deviation rather than rotating the CAD to the CSV.",
   "sample_coils": {
     "path": "CAD/banana_coils/hbt_clearance_viewer/assets/sample_coils.csv",
-    "run_id": "5dg8x587_sample",
+    "run_id": "box_lever_matrix_2026-05-28/mpol=10-ntor=10-650169b7",
     "units": "m",
     "coil_count": 10,
     "points_per_coil": 128,
-    "simsopt_ssot_git_hash_status": "unavailable: no in-repo biot_savart_opt.json-to-sample_coils.csv exporter/provenance binding was found"
+    "exporter": "CAD/banana_coils/hbt_clearance_viewer/tools/export_sample_coils.py",
+    "source_biot_savart": "autoresearch/runs/box_lever_matrix_2026-05-28/conf/mpol=10-ntor=10-650169b7/biot_savart_opt.json",
+    "source_biot_savart_sha256": "49669b465f613488e2ec9aa8038489daa332b4577f70b703b9df3a17a8979c5e",
+    "source_git_hash": "af298579",
+    "simsopt_ssot_git_hash_status": "available: sample_coils.csv is emitted by tools/export_sample_coils.py from the biot_savart_opt.json above; source SHA-256 + autoresearch git hash recorded here",
+    "deviation_block_provenance_note": "body_to_simsopt_assignment and assigned_mean_deviation_mm were computed against the PRIOR 5dg8x587_sample centerlines, not this box_lever_matrix sample, and have not been recomputed against the current coils. The runtime CAD-deviation HUD recomputes live against this sample; the pinned interference.rs deviation test uses golden/coils.json (the HTML-reference lineage), not this CSV."
+  },
+  "generated_from_sim_overlay": {
+    "purpose": "The as-designed CAD generated directly from the simsopt SSOT (Group::GeneratedCoil, cyan) so it is coincident with the simsopt coils by construction -- the overlay's validation layer, complementary to the as-drawn hand-CAD (bananas_from_step.glb, gold).",
+    "generator": "CAD/banana_coils/hbt_clearance_viewer/tools/generate_banana_cad.py",
+    "cross_section": "rounded 29 mm (binormal) x 20 mm (radial) bar, 3 mm corner fillet; winding-surface-anchored frame ported from crates/core/src/geom.rs:frames() (golden parity <= 1e-6)",
+    "source_boozer_surface": "CAD/CAD_files/STEP_files_generated_from_simsopt/source_row02_confON_m12n12_boozer_surface.json",
+    "source_sha256": "9913b7c6e5843566b786cc38c33907bf1896a5c742a4cbae7337d16d4c241637",
+    "source_provenance_note": "The originally-promoted run (box_lever_matrix_2026-05-28/mpol=10-ntor=10-650169b7) was deleted before CAD generation; this row02_confON_m12n12 boozer surface (from boozer_surface_json_bundle_2026-06-02) is the closest surviving design, 0.29 mm from the grey sample_coils.csv centerlines (<< the 10 mm conductor half-thickness, so visually coincident). The source JSON is copied into the repo for reproducibility.",
+    "step": {
+      "path": "CAD/CAD_files/STEP_files_generated_from_simsopt/step_bananas_generated_row02_confON_m12n12.stp",
+      "sha256": "fa8274b065400f23dc0dcb87a7224482b339750ccd691d889a295473305c2276",
+      "units": "millimetre",
+      "solids": 10,
+      "named": "PRODUCT('banana_coil_1'..'banana_coil_10')",
+      "all_valid": true,
+      "volume_cm3_each": 1128
+    },
+    "glb": {
+      "path": "CAD/banana_coils/hbt_clearance_viewer/crates/app/assets/bananas_generated.glb",
+      "sha256": "e7edcb8a47d60219fe3322678fc7ec1ccd299c7c7ef31dc2eb3d32940f3fe2e8",
+      "node_prefix": "generated_coil_",
+      "node_count": 10,
+      "mesh_triangles_total": 51200,
+      "units": "m"
+    },
+    "validation": {
+      "centerline_to_surface_deviation_mm": {"mean": 9.9, "max": 9.9},
+      "interpretation": "approximately the conductor radial half-thickness (10 mm) -- coincident with simsopt by construction, vs the as-drawn hand-CAD's ~93 mm. This is the drift-elimination evidence.",
+      "orientation_probe_mm": {"radial_half": 9.9, "binormal_half": 14.4, "expected": "10.0 / 14.5"}
+    }
   },
   "generated_glb": {
     "path": "CAD/banana_coils/hbt_clearance_viewer/crates/app/assets/bananas_from_step.glb",
