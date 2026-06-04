@@ -20,6 +20,7 @@ pub struct StatePlugin;
 impl Plugin for StatePlugin {
     fn build(&self, app: &mut App) {
         let (params, coils, clearance) = default_dataset().into_resources();
+        let loaded_design = LoadedDesignInfo::csv("sample_coils.csv", coils.0.len());
         app.add_message::<CoilsChanged>()
             .init_resource::<ViewMode>()
             .init_resource::<ColorMode>()
@@ -28,6 +29,8 @@ impl Plugin for StatePlugin {
             .init_resource::<Interference>()
             .init_resource::<CadDeviation>()
             .insert_resource(CadOverlayInfo::from_contract())
+            .insert_resource(DesignLoadStatus::default())
+            .insert_resource(loaded_design)
             .insert_resource(params)
             .insert_resource(coils)
             .insert_resource(clearance);
@@ -150,6 +153,66 @@ pub struct CadOverlayInfo {
     pub max_reference_bbox_delta_mm: f64,
 }
 
+/// Last successfully loaded design source shown in the HUD.
+#[derive(Resource, Debug, Clone, PartialEq)]
+pub struct LoadedDesignInfo {
+    pub source_name: String,
+    pub source_kind: String,
+    pub coil_count: usize,
+    pub mesh_triangle_count: usize,
+    pub contract_family: Option<String>,
+    pub source_object_class: Option<String>,
+    pub conversion_mode: Option<String>,
+    pub source_sha256: Option<String>,
+    pub vacuum_lineage_ok: Option<bool>,
+    pub finite_current_lineage_ok: Option<bool>,
+    pub promotion_eligible: Option<bool>,
+    pub validation_mean_mm: Option<f64>,
+    pub validation_max_mm: Option<f64>,
+}
+
+impl LoadedDesignInfo {
+    pub fn csv(source_name: impl Into<String>, coil_count: usize) -> Self {
+        Self {
+            source_name: source_name.into(),
+            source_kind: "coil_csv".to_string(),
+            coil_count,
+            mesh_triangle_count: 0,
+            contract_family: None,
+            source_object_class: None,
+            conversion_mode: None,
+            source_sha256: None,
+            vacuum_lineage_ok: None,
+            finite_current_lineage_ok: None,
+            promotion_eligible: None,
+            validation_mean_mm: None,
+            validation_max_mm: None,
+        }
+    }
+}
+
+/// Visible status for the most recent load attempt.
+#[derive(Resource, Debug, Clone, PartialEq)]
+pub struct DesignLoadStatus {
+    pub severity: DesignLoadSeverity,
+    pub message: Option<String>,
+}
+
+impl Default for DesignLoadStatus {
+    fn default() -> Self {
+        Self {
+            severity: DesignLoadSeverity::Info,
+            message: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesignLoadSeverity {
+    Info,
+    Error,
+}
+
 #[derive(Deserialize)]
 struct FrameContract {
     source_step: ContractSourceStep,
@@ -252,11 +315,12 @@ pub enum Group {
     Sample,
     Banana,
     CadCoil,
+    GeneratedCoil,
 }
 
 impl Group {
     /// All groups, for building per-group UI toggles.
-    pub const ALL: [Group; 9] = [
+    pub const ALL: [Group; 10] = [
         Group::Vessel,
         Group::Shells,
         Group::Sensors,
@@ -266,6 +330,7 @@ impl Group {
         Group::Sample,
         Group::Banana,
         Group::CadCoil,
+        Group::GeneratedCoil,
     ];
 
     /// Legend label for this group (the HTML `GROUPS[g].label`).
@@ -280,6 +345,7 @@ impl Group {
             Group::Sample => "Sample parts",
             Group::Banana => "Banana coil frame",
             Group::CadCoil => "CAD banana solids",
+            Group::GeneratedCoil => "Generated coils (from sim)",
         }
     }
 
@@ -340,6 +406,18 @@ impl Group {
                 cull_mode: None,
                 ..default()
             },
+            // Sim-generated coil solids (cyan), distinct from the as-drawn CAD gold
+            // and the simsopt filament tubes; same translucent style as `CadCoil` so
+            // the two solid layers read as a pair.
+            Group::GeneratedCoil => StandardMaterial {
+                base_color: Color::srgb_u8(0x30, 0xc8, 0xd0).with_alpha(0.72),
+                metallic: 0.35,
+                perceptual_roughness: 0.5,
+                alpha_mode: AlphaMode::Blend,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            },
         }
     }
 
@@ -349,6 +427,9 @@ impl Group {
     pub fn from_node_name(name: &str) -> Option<Group> {
         if name.starts_with("banana_coil_") {
             return Some(Group::CadCoil);
+        }
+        if name.starts_with("generated_coil_") {
+            return Some(Group::GeneratedCoil);
         }
         match name {
             "vessel_large_ports" | "vessel_small_ports" => Some(Group::Vessel),
@@ -470,6 +551,7 @@ mod tests {
             "banana_frame_channel",
             "banana_collars",
             "banana_coil_1",
+            "generated_coil_1",
         ] {
             assert!(
                 Group::from_node_name(name).is_some(),

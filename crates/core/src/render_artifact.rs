@@ -1,0 +1,396 @@
+//! Viewer-owned render artifact for preconverted Boozer-surface outputs.
+//!
+//! The clearance viewer intentionally does not interpret Simsopt `SIMSON` JSON.
+//! Raw BoozerSurface files are domain artifacts with Python-side contracts,
+//! compatibility loaders, and lineage rules. This module only accepts the small,
+//! stable JSON shape emitted by an external converter: metre-frame centerlines,
+//! optional prebuilt display meshes, and source provenance.
+
+use crate::{Coil, CoilSet, Mesh, Params, Point};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fmt;
+
+/// Stable artifact type marker required at the JSON top level.
+pub const ARTIFACT_TYPE: &str = "hbt_clearance_boozer_render_artifact";
+/// Current viewer artifact schema version.
+pub const SCHEMA_VERSION: u32 = 1;
+/// Only metre-frame Simsopt XYZ coordinates are accepted.
+pub const COORDINATE_FRAME: &str = "simsopt_xyz_m";
+
+/// Parsed, validated Boozer render artifact.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BoozerRenderArtifact {
+    pub artifact_type: String,
+    pub schema_version: u32,
+    pub source: BoozerRenderSource,
+    pub units: String,
+    pub coordinate_frame: String,
+    #[serde(default)]
+    pub winding_surface: Option<WindingSurface>,
+    #[serde(rename = "tf_current_kA", default)]
+    pub tf_current_ka: Option<f64>,
+    pub coils: Vec<RenderedCoil>,
+    #[serde(default)]
+    pub generated_meshes: Vec<RenderedMesh>,
+    #[serde(default)]
+    pub validation: Option<RenderValidationMetrics>,
+}
+
+impl BoozerRenderArtifact {
+    /// Convert validated centerlines into the clearance engine's coil set.
+    pub fn to_coil_set(&self) -> CoilSet {
+        CoilSet::from_coils(
+            self.coils
+                .iter()
+                .map(|coil| Coil {
+                    id: coil.id.clone(),
+                    points: coil.points.clone(),
+                })
+                .collect(),
+        )
+    }
+
+    /// Build params for this artifact by overlaying artifact-owned metadata on
+    /// the canonical defaults. CSV metadata loading keeps its historical
+    /// incremental behavior; artifacts are self-contained and do not inherit a
+    /// prior file's winding/current metadata.
+    pub fn to_params(&self) -> Params {
+        let mut params = Params::default();
+        params.units = self.units.clone();
+        params.run_id = self.source.display_name.clone();
+        if let Some(winding) = &self.winding_surface {
+            params.winding_r0 = winding.r0_m;
+            params.winding_a = winding.a_m;
+        }
+        params.tf_ka = self.tf_current_ka;
+        params
+    }
+
+    pub fn mesh_triangle_count(&self) -> usize {
+        self.generated_meshes
+            .iter()
+            .map(|mesh| mesh.indices.len() / 3)
+            .sum()
+    }
+}
+
+/// Provenance and contract summary from the external converter.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BoozerRenderSource {
+    pub display_name: String,
+    pub source_sha256: String,
+    pub contract_family: String,
+    pub source_object_class: String,
+    pub conversion_mode: String,
+    #[serde(default)]
+    pub source_commit: Option<String>,
+    #[serde(default)]
+    pub source_repo: Option<String>,
+    #[serde(default)]
+    pub vacuum_lineage_ok: bool,
+    #[serde(default)]
+    pub finite_current_lineage_ok: bool,
+    #[serde(default)]
+    pub promotion_eligible: bool,
+}
+
+/// Coil winding-surface dimensions in metres.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct WindingSurface {
+    #[serde(rename = "R0_m")]
+    pub r0_m: f64,
+    pub a_m: f64,
+}
+
+/// One rendered coil centerline.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RenderedCoil {
+    pub id: String,
+    #[serde(rename = "current_A", default)]
+    pub current_a: Option<f64>,
+    pub points: Vec<Point>,
+}
+
+/// Optional precomputed display mesh, already in the viewer frame/units.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RenderedMesh {
+    pub id: String,
+    pub positions: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+}
+
+impl RenderedMesh {
+    pub fn to_geom_mesh(&self) -> Mesh {
+        Mesh {
+            positions: self.positions.clone(),
+            indices: self.indices.clone(),
+        }
+    }
+}
+
+/// Converter-side validation metrics shown as provenance, not recomputed here.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct RenderValidationMetrics {
+    #[serde(default)]
+    pub mean_surface_offset_mm: Option<f64>,
+    #[serde(default)]
+    pub max_surface_offset_mm: Option<f64>,
+    #[serde(default)]
+    pub generated_mesh_triangles: Option<usize>,
+}
+
+/// A JSON parse/contract failure at the external file boundary.
+#[derive(Debug)]
+pub enum RenderArtifactError {
+    Json(serde_json::Error),
+    RawSimsoptJson,
+    UnsupportedJson,
+    UnsupportedArtifactType(String),
+    UnsupportedSchema(u32),
+    UnsupportedUnits(String),
+    UnsupportedCoordinateFrame(String),
+    EmptyCoils,
+    DuplicateCoilId(String),
+    EmptyCoil(String),
+    NonFinitePoint(String),
+    InvalidSource(String),
+    InvalidWindingSurface,
+    InvalidCurrent(String),
+    InvalidMesh(String),
+}
+
+impl fmt::Display for RenderArtifactError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(err) => write!(f, "invalid JSON: {err}"),
+            Self::RawSimsoptJson => write!(
+                f,
+                "raw Simsopt/SIMSON BoozerSurface JSON is not a viewer render artifact"
+            ),
+            Self::UnsupportedJson => write!(
+                f,
+                "JSON is neither a viewer render artifact nor a supported coil CSV"
+            ),
+            Self::UnsupportedArtifactType(kind) => {
+                write!(f, "unsupported render artifact type '{kind}'")
+            }
+            Self::UnsupportedSchema(schema) => {
+                write!(f, "unsupported render artifact schema_version {schema}")
+            }
+            Self::UnsupportedUnits(units) => write!(f, "unsupported artifact units '{units}'"),
+            Self::UnsupportedCoordinateFrame(frame) => {
+                write!(f, "unsupported artifact coordinate_frame '{frame}'")
+            }
+            Self::EmptyCoils => write!(f, "render artifact contains no coils"),
+            Self::DuplicateCoilId(id) => write!(f, "duplicate render-artifact coil id '{id}'"),
+            Self::EmptyCoil(id) => write!(f, "render-artifact coil '{id}' contains no points"),
+            Self::NonFinitePoint(id) => {
+                write!(f, "render-artifact coil '{id}' contains a non-finite point")
+            }
+            Self::InvalidSource(message) => write!(f, "invalid render-artifact source: {message}"),
+            Self::InvalidWindingSurface => write!(f, "invalid winding-surface dimensions"),
+            Self::InvalidCurrent(name) => write!(f, "non-finite current value for '{name}'"),
+            Self::InvalidMesh(message) => write!(f, "invalid generated mesh: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for RenderArtifactError {}
+
+/// Parse and validate a viewer render artifact.
+pub fn parse_boozer_render_artifact(
+    text: &str,
+) -> Result<BoozerRenderArtifact, RenderArtifactError> {
+    let value: Value = serde_json::from_str(text).map_err(RenderArtifactError::Json)?;
+    if looks_like_raw_simsopt_json(&value) {
+        return Err(RenderArtifactError::RawSimsoptJson);
+    }
+    if value.get("artifact_type").and_then(Value::as_str).is_none() {
+        return Err(RenderArtifactError::UnsupportedJson);
+    }
+
+    let artifact: BoozerRenderArtifact =
+        serde_json::from_value(value).map_err(RenderArtifactError::Json)?;
+    validate_artifact(&artifact)?;
+    Ok(artifact)
+}
+
+fn validate_artifact(artifact: &BoozerRenderArtifact) -> Result<(), RenderArtifactError> {
+    if artifact.artifact_type != ARTIFACT_TYPE {
+        return Err(RenderArtifactError::UnsupportedArtifactType(
+            artifact.artifact_type.clone(),
+        ));
+    }
+    if artifact.schema_version != SCHEMA_VERSION {
+        return Err(RenderArtifactError::UnsupportedSchema(
+            artifact.schema_version,
+        ));
+    }
+    if artifact.units != "m" {
+        return Err(RenderArtifactError::UnsupportedUnits(
+            artifact.units.clone(),
+        ));
+    }
+    if artifact.coordinate_frame != COORDINATE_FRAME {
+        return Err(RenderArtifactError::UnsupportedCoordinateFrame(
+            artifact.coordinate_frame.clone(),
+        ));
+    }
+    validate_source(&artifact.source)?;
+    validate_winding(artifact.winding_surface)?;
+    validate_optional_current("tf_current_kA", artifact.tf_current_ka)?;
+    validate_coils(&artifact.coils)?;
+    validate_meshes(&artifact.generated_meshes)
+}
+
+fn validate_source(source: &BoozerRenderSource) -> Result<(), RenderArtifactError> {
+    if source.display_name.trim().is_empty() {
+        return Err(RenderArtifactError::InvalidSource(
+            "display_name is empty".to_string(),
+        ));
+    }
+    if source.source_sha256.trim().is_empty() {
+        return Err(RenderArtifactError::InvalidSource(
+            "source_sha256 is empty".to_string(),
+        ));
+    }
+    if !matches!(
+        source.contract_family.as_str(),
+        "simsopt_surrogate_vacuum" | "simsopt_surrogate_finite_i" | "baseline_original_vacuum"
+    ) {
+        return Err(RenderArtifactError::InvalidSource(format!(
+            "unsupported contract_family '{}'",
+            source.contract_family
+        )));
+    }
+    if source.source_object_class.trim().is_empty() {
+        return Err(RenderArtifactError::InvalidSource(
+            "source_object_class is empty".to_string(),
+        ));
+    }
+    if !matches!(
+        source.conversion_mode.as_str(),
+        "centerline_only" | "generated_solid"
+    ) {
+        return Err(RenderArtifactError::InvalidSource(format!(
+            "unsupported conversion_mode '{}'",
+            source.conversion_mode
+        )));
+    }
+    Ok(())
+}
+
+fn validate_winding(winding: Option<WindingSurface>) -> Result<(), RenderArtifactError> {
+    if let Some(winding) = winding {
+        if !winding.r0_m.is_finite() || !winding.a_m.is_finite() {
+            return Err(RenderArtifactError::InvalidWindingSurface);
+        }
+        if winding.r0_m <= 0.0 || winding.a_m <= 0.0 {
+            return Err(RenderArtifactError::InvalidWindingSurface);
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_current(name: &str, value: Option<f64>) -> Result<(), RenderArtifactError> {
+    if let Some(value) = value {
+        if !value.is_finite() {
+            return Err(RenderArtifactError::InvalidCurrent(name.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_coils(coils: &[RenderedCoil]) -> Result<(), RenderArtifactError> {
+    if coils.is_empty() {
+        return Err(RenderArtifactError::EmptyCoils);
+    }
+    let mut ids = HashSet::with_capacity(coils.len());
+    for coil in coils {
+        if coil.id.trim().is_empty() {
+            return Err(RenderArtifactError::InvalidSource(
+                "coil id is empty".to_string(),
+            ));
+        }
+        if !ids.insert(coil.id.as_str()) {
+            return Err(RenderArtifactError::DuplicateCoilId(coil.id.clone()));
+        }
+        validate_optional_current(&coil.id, coil.current_a)?;
+        if coil.points.is_empty() {
+            return Err(RenderArtifactError::EmptyCoil(coil.id.clone()));
+        }
+        if coil
+            .points
+            .iter()
+            .flatten()
+            .any(|coordinate| !coordinate.is_finite())
+        {
+            return Err(RenderArtifactError::NonFinitePoint(coil.id.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_meshes(meshes: &[RenderedMesh]) -> Result<(), RenderArtifactError> {
+    let mut ids = HashSet::with_capacity(meshes.len());
+    for mesh in meshes {
+        if mesh.id.trim().is_empty() {
+            return Err(RenderArtifactError::InvalidMesh(
+                "mesh id is empty".to_string(),
+            ));
+        }
+        if !ids.insert(mesh.id.as_str()) {
+            return Err(RenderArtifactError::InvalidMesh(format!(
+                "duplicate mesh id '{}'",
+                mesh.id
+            )));
+        }
+        if mesh.positions.is_empty() {
+            return Err(RenderArtifactError::InvalidMesh(format!(
+                "mesh '{}' has no positions",
+                mesh.id
+            )));
+        }
+        if mesh.indices.len() % 3 != 0 {
+            return Err(RenderArtifactError::InvalidMesh(format!(
+                "mesh '{}' index count is not divisible by 3",
+                mesh.id
+            )));
+        }
+        if mesh
+            .positions
+            .iter()
+            .flatten()
+            .any(|coordinate| !coordinate.is_finite())
+        {
+            return Err(RenderArtifactError::InvalidMesh(format!(
+                "mesh '{}' contains a non-finite position",
+                mesh.id
+            )));
+        }
+        let vertex_count = mesh.positions.len() as u32;
+        if mesh.indices.iter().any(|&index| index >= vertex_count) {
+            return Err(RenderArtifactError::InvalidMesh(format!(
+                "mesh '{}' has an out-of-range index",
+                mesh.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn looks_like_raw_simsopt_json(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let class = map.get("@class").and_then(Value::as_str);
+            matches!(
+                class,
+                Some("SIMSON" | "BoozerSurface" | "BoozerSurfaceFiniteI")
+            ) || map.values().any(looks_like_raw_simsopt_json)
+        }
+        Value::Array(values) => values.iter().any(looks_like_raw_simsopt_json),
+        _ => false,
+    }
+}

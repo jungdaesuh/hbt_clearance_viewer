@@ -15,6 +15,7 @@ pub mod csv;
 pub mod geom;
 pub mod interference;
 pub mod params;
+pub mod render_artifact;
 
 pub use clearance::{compute, ClearanceReport, PerCoil, Status};
 pub use coils::{Coil, CoilSet, Point};
@@ -26,3 +27,8 @@ pub use interference::{
     StructureContact, Witness,
 };
 pub use params::Params;
+pub use render_artifact::{
+    parse_boozer_render_artifact, BoozerRenderArtifact, BoozerRenderSource, RenderArtifactError,
+    RenderValidationMetrics, RenderedCoil, RenderedMesh, WindingSurface, ARTIFACT_TYPE,
+    COORDINATE_FRAME, SCHEMA_VERSION,
+};

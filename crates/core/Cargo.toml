@@ -7,11 +7,11 @@ description = "Pure clearance/geometry engine for the HBT-EP banana-coil viewer 
 
 [dependencies]
 serde = { workspace = true }
+serde_json = { workspace = true }
 glam = { workspace = true }
 parry3d = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 # GLB loading is exercised only by the interference integration test; the core
 # library itself never touches the filesystem or glTF.
 gltf = { workspace = true }

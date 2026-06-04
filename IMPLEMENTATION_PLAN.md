@@ -68,6 +68,13 @@ this plan covers Phases 2–9 and keeps Phase 1 as a completed reference.
   It fails closed on missing assignments instead of using nearest-any-surface
   matching. The HUD reports global mean/max deviation; the bundled sample pins
   the assignment-preserving offset at mean ≈93 mm / max ≈229 mm.
+- **Boozer render artifact ingest, implemented 2026-06-04:** the app's load path
+  accepts either coil CSV or a preconverted viewer-owned JSON artifact
+  (`artifact_type = hbt_clearance_boozer_render_artifact`, `schema_version = 1`).
+  Raw Simsopt `SIMSON` / `BoozerSurface` JSON is rejected in Rust and must be
+  converted with `simsopt-surrogate/examples/single_stage_optimization/banana_opt/viewer_export.py`.
+  The artifact parser lives in the core crate, validates metre-frame centerlines
+  plus optional generated meshes, and reports source lineage/provenance in the HUD.
 - **HTML feature anchors still to port:** `seg-view` (Filament/As-built),
   `seg-color` (±pair/Clearance), `cb-tubes`, `cb-frames`, `opac` (vessel α),
   `cut-mode`/`cut-pos` (cutaway), `b-spin`, `b-reset`, `FileReader` (CSV
@@ -186,11 +193,16 @@ this plan covers Phases 2–9 and keeps Phase 1 as a completed reference.
 - [ ] Per-group visibility checkboxes (from `GROUPS`), driven by `GroupTag`.
 - [ ] `opac` vessel-α slider (0–1) on the vessel group's material opacity/`depth_write`.
 
-### Phase 7 — CSV load
-- [ ] Native drag-drop: read `FileDragAndDrop::DroppedFile { path_buf, .. }` →
-  `parse_coil_csv` → `Params::apply_meta` → emit `CoilsChanged` → rebuild + refit.
-- [ ] "Load CSV" button → `rfd` file dialog (native + wasm async).
-- [ ] On `NoCoils`, show the warning banner (mirror "⚠ No coils parsed").
+### Phase 7 — Design load
+- [x] Native drag-drop: read `FileDragAndDrop::DroppedFile { path_buf, .. }`,
+  dispatch `.csv` through `parse_coil_csv`, dispatch viewer artifact `.json`
+  through `parse_boozer_render_artifact`, emit `CoilsChanged`, rebuild + refit.
+- [x] "Load design" button / `L` shortcut → `rfd` file dialog (native + wasm async)
+  for CSV and viewer artifact JSON.
+- [x] On `NoCoils` or invalid artifact JSON, show the warning banner and keep the
+  current dataset/scene unchanged.
+- [x] Render artifact provenance in HUD; optional generated meshes spawn as the
+  `GeneratedCoil` layer and remain separate from static GLB/CAD overlays.
 
 ### Phase 8 — Web build
 - [ ] `rustup target add wasm32-unknown-unknown`; Trunk `index.html` + `Trunk.toml`;

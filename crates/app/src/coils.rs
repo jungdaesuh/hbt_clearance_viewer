@@ -101,7 +101,7 @@ fn color_dirty(
 /// Build a renderable Bevy mesh from a core `geom::Mesh`: a triangle list with
 /// the f32 positions, a `u32` index buffer, and computed smooth normals. Mirrors
 /// the GLB-mesh contract `scene` consumes (same topology + attribute set).
-fn to_bevy_mesh(src: geom::Mesh) -> Mesh {
+pub(crate) fn to_bevy_mesh(src: geom::Mesh) -> Mesh {
     Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
