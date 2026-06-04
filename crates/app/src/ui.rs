@@ -14,6 +14,7 @@
 //! primary camera; no separate UI camera is spawned). Clicks/drags arrive as
 //! `Pointer` observer events (`UiPickingPlugin` ships in `DefaultPlugins`).
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 
@@ -1088,22 +1089,25 @@ fn mm(value: f64) -> i64 {
     value.round() as i64
 }
 
+#[derive(SystemParam)]
+struct HudParams<'w, 's> {
+    clearance: Res<'w, Clearance>,
+    interference: Res<'w, Interference>,
+    cad_deviation: Res<'w, CadDeviation>,
+    cad_info: Res<'w, CadOverlayInfo>,
+    loaded_design: Res<'w, LoadedDesignInfo>,
+    load_status: Res<'w, DesignLoadStatus>,
+    params: Res<'w, AppParams>,
+    hud: Query<'w, 's, &'static mut Text, With<HudText>>,
+    dots: Query<'w, 's, (&'static StatusDot, &'static mut BackgroundColor)>,
+}
+
 /// Rewrite the HUD text + recolour the three status dots from the live reports each
 /// frame. Mirrors the HTML `updateHUD`: the analytic figures drive the four lines
 /// and the dot bands, and the swept-solid `Interference` (when present) appends a
 /// "TRUE interference" block with the real coil-coil / vessel / shell gaps.
-fn update_hud(
-    clearance: Res<Clearance>,
-    interference: Res<Interference>,
-    cad_deviation: Res<CadDeviation>,
-    cad_info: Res<CadOverlayInfo>,
-    loaded_design: Res<LoadedDesignInfo>,
-    load_status: Res<DesignLoadStatus>,
-    params: Res<AppParams>,
-    mut hud: Query<&mut Text, With<HudText>>,
-    mut dots: Query<(&StatusDot, &mut BackgroundColor)>,
-) {
-    let c = &clearance.0;
+fn update_hud(mut hud_params: HudParams) {
+    let c = &hud_params.clearance.0;
 
     let wall_suffix = if c.outboard_fits {
         ""
@@ -1123,7 +1127,7 @@ fn update_hud(
         mm(c.shell_min),
     );
 
-    if let Some(itf) = &interference.0 {
+    if let Some(itf) = &hud_params.interference.0 {
         body.push_str(&format!(
             "\n\nTRUE interference (swept solid)\n\
              coil-coil   {} mm\n\
@@ -1135,7 +1139,7 @@ fn update_hud(
         ));
     }
 
-    if let Some(cad) = &cad_deviation.0 {
+    if let Some(cad) = &hud_params.cad_deviation.0 {
         match cad {
             Ok(cad) => {
                 body.push_str(&format!(
@@ -1143,7 +1147,7 @@ fn update_hud(
                      centerline -> surface\n\
                      mean        {} mm\n\
                      max         {} mm ({})",
-                    cad_info.step_exported_at_utc,
+                    hud_params.cad_info.step_exported_at_utc,
                     mm(cad.mean_mm as f64),
                     mm(cad.max_mm as f64),
                     cad.max_coil,
@@ -1154,15 +1158,19 @@ fn update_hud(
                     "\n\nCAD overlay (STEP {})\n\
                      centerline -> surface unavailable\n\
                      {err}",
-                    cad_info.step_exported_at_utc,
+                    hud_params.cad_info.step_exported_at_utc,
                 ));
             }
         }
     }
 
-    append_loaded_design(&mut body, &loaded_design, &load_status);
+    append_loaded_design(
+        &mut body,
+        &hud_params.loaded_design,
+        &hud_params.load_status,
+    );
 
-    if let Ok(mut text) = hud.single_mut() {
+    if let Ok(mut text) = hud_params.hud.single_mut() {
         text.0 = body;
     }
 
@@ -1170,10 +1178,10 @@ fn update_hud(
     // read from the live `AppParams` (SSOT) — the HTML reads `PARAMS.cc_limit_mm` /
     // `PARAMS.coil_plasma_limit_mm`, so this tracks the active run rather than a
     // freshly-constructed default.
-    for (dot, mut bg) in dots.iter_mut() {
+    for (dot, mut bg) in hud_params.dots.iter_mut() {
         bg.0 = match dot {
             StatusDot::CoilCoil => {
-                if c.cc_min < params.0.cc_limit_mm {
+                if c.cc_min < hud_params.params.0.cc_limit_mm {
                     WARN
                 } else {
                     OK
@@ -1187,7 +1195,7 @@ fn update_hud(
                 }
             }
             StatusDot::Shell => {
-                if c.shell_min < params.0.coil_plasma_limit_mm {
+                if c.shell_min < hud_params.params.0.coil_plasma_limit_mm {
                     BAD
                 } else {
                     WARN

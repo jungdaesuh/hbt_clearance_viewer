@@ -43,6 +43,7 @@ impl Plugin for ScenePlugin {
 struct MachineAsset {
     assembly: Handle<Gltf>,
     bananas: Handle<Gltf>,
+    generated: Handle<Gltf>,
     spawned: bool,
 }
 
@@ -58,6 +59,7 @@ fn setup_root_and_load(mut commands: Commands, asset_server: Res<AssetServer>) {
     commands.insert_resource(MachineAsset {
         assembly: asset_server.load::<Gltf>("hbt_assembly.glb"),
         bananas: asset_server.load::<Gltf>("bananas_from_step.glb"),
+        generated: asset_server.load::<Gltf>("bananas_generated.glb"),
         spawned: false,
     });
 }
@@ -77,6 +79,9 @@ struct GltfAssets<'w> {
 enum HarvestKind {
     Assembly,
     CadBananas,
+    /// Sim-generated coil solids: rendered only, no surface harvested (they are
+    /// coincident with the simsopt filament by construction, not a vessel/shell).
+    Generated,
 }
 
 /// Once the `Gltf` is loaded, spawn each named node's mesh as a child of
@@ -101,6 +106,7 @@ fn spawn_machine_when_loaded(
     // retries — which would leave `MachineMeshes` empty (no interference).
     if !asset_server.is_loaded_with_dependencies(&machine.assembly)
         || !asset_server.is_loaded_with_dependencies(&machine.bananas)
+        || !asset_server.is_loaded_with_dependencies(&machine.generated)
     {
         return;
     }
@@ -108,6 +114,9 @@ fn spawn_machine_when_loaded(
         return;
     };
     let Some(bananas) = assets.gltfs.get(&machine.bananas) else {
+        return;
+    };
+    let Some(generated) = assets.gltfs.get(&machine.generated) else {
         return;
     };
     let Ok(root) = roots.single() else {
@@ -138,6 +147,15 @@ fn spawn_machine_when_loaded(
         HarvestKind::CadBananas,
         &mut harvested,
     );
+    let generated_nodes = spawn_gltf_nodes(
+        &mut commands,
+        generated,
+        &assets,
+        &mut materials,
+        root,
+        HarvestKind::Generated,
+        &mut harvested,
+    );
 
     let MeshHarvest {
         vessel,
@@ -150,7 +168,7 @@ fn spawn_machine_when_loaded(
 
     machine.spawned = true;
     info!(
-        "machine spawned: {assembly_nodes} assembly nodes + {cad_nodes} CAD banana nodes; interference meshes ready={}; cad_surfaces={}",
+        "machine spawned: {assembly_nodes} assembly nodes + {cad_nodes} CAD banana nodes + {generated_nodes} generated nodes; interference meshes ready={}; cad_surfaces={}",
         machine_meshes.ready(),
         machine_meshes.cad_coils.len()
     );
@@ -168,14 +186,17 @@ fn spawn_gltf_nodes(
     let mut spawned_nodes = 0usize;
 
     for (name, node_handle) in gltf.named_nodes.iter() {
-        let Some(group) = Group::from_node_name(name) else {
-            warn!("GLB node '{name}' has no group mapping; skipping");
-            continue;
-        };
         let Some(node) = assets.nodes.get(node_handle) else {
             continue;
         };
+        // Skip structural/no-mesh nodes silently (e.g. the trimesh exporter's 'world'
+        // root frame). Only a node that actually carries a mesh but maps to no group
+        // is a real manifest gap worth warning about.
         let Some(mesh_handle) = node.mesh.as_ref() else {
+            continue;
+        };
+        let Some(group) = Group::from_node_name(name) else {
+            warn!("GLB mesh node '{name}' has no group mapping; skipping");
             continue;
         };
         let Some(gltf_mesh) = assets.gltf_meshes.get(mesh_handle) else {

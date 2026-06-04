@@ -57,9 +57,11 @@ impl BoozerRenderArtifact {
     /// incremental behavior; artifacts are self-contained and do not inherit a
     /// prior file's winding/current metadata.
     pub fn to_params(&self) -> Params {
-        let mut params = Params::default();
-        params.units = self.units.clone();
-        params.run_id = self.source.display_name.clone();
+        let mut params = Params {
+            units: self.units.clone(),
+            run_id: self.source.display_name.clone(),
+            ..Params::default()
+        };
         if let Some(winding) = &self.winding_surface {
             params.winding_r0 = winding.r0_m;
             params.winding_a = winding.a_m;
