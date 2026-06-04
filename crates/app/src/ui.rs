@@ -6,8 +6,8 @@
 //! ([`ViewMode`]/[`ColorMode`]), a per-[`Group`] visibility checkbox, the vessel-α
 //! slider (mutating the Vessel group's [`ClipMaterial`] alpha), the cutaway
 //! mode + position controls ([`CutawayState`]), the Spin/Reset camera buttons
-//! (driving the public [`crate::camera::Orbit`] resource), the "Load coils (CSV)"
-//! button (writing [`OpenCsvDialogRequest`]), and a live HUD bound to [`Clearance`]
+//! (driving the public [`crate::camera::Orbit`] resource), the load-design button
+//! (writing [`OpenDesignDialogRequest`]), and a live HUD bound to [`Clearance`]
 //! + [`Interference`] with red/amber/green status dots matching the HTML thresholds.
 //!
 //! UI renders on the existing `Camera3d` (Bevy 0.18 `UiRenderPlugin` targets the
@@ -18,11 +18,12 @@ use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 
 use crate::camera::Orbit;
-use crate::csv_load::OpenCsvDialogRequest;
+use crate::csv_load::OpenDesignDialogRequest;
 use crate::materials::ClipMaterial;
 use crate::state::{
     AppParams, CadDeviation, CadOverlayInfo, Clearance, ColorMode, CutawayMode, CutawayState,
-    Group, GroupTag, Interference, MachineMeshes, ViewMode,
+    DesignLoadSeverity, DesignLoadStatus, Group, GroupTag, Interference, LoadedDesignInfo,
+    MachineMeshes, ViewMode,
 };
 
 /// Installs the UI: one startup spawn of the whole tree, plus the per-frame
@@ -124,7 +125,7 @@ enum Action {
     ToggleGroup(Group),
     ToggleSpin,
     ResetCamera,
-    LoadCsv,
+    LoadDesign,
 }
 
 /// A draggable slider track; the action says which resource the `[0,1]` value drives.
@@ -215,7 +216,7 @@ fn spawn_title(commands: &mut Commands) {
                 TextColor(TXT),
             ));
             p.spawn((
-                Text::new("filament <-> as-built · clearance heatmap · cutaway · load a coil CSV"),
+                Text::new("filament <-> as-built · clearance heatmap · cutaway · load design"),
                 TextFont {
                     font_size: SMALL_FONT,
                     ..default()
@@ -277,6 +278,7 @@ fn spawn_legend(commands: &mut Commands) {
     }
     add_caption(commands, panel, "CAD overlay");
     add_checkbox(commands, panel, Group::CadCoil);
+    add_checkbox(commands, panel, Group::GeneratedCoil);
 
     add_slider(
         commands,
@@ -418,7 +420,7 @@ fn spawn_tools(commands: &mut Commands) {
         ))
         .id();
 
-    add_tool_button(commands, bar, "Load coils (CSV)", Action::LoadCsv);
+    add_tool_button(commands, bar, "Load design", Action::LoadDesign);
     add_tool_button(commands, bar, "Spin", Action::ToggleSpin);
     add_tool_button(commands, bar, "Reset", Action::ResetCamera);
 }
@@ -791,7 +793,7 @@ struct ClickCtx<'w, 's> {
     color: ResMut<'w, ColorMode>,
     cutaway: ResMut<'w, CutawayState>,
     orbit: ResMut<'w, Orbit>,
-    csv: MessageWriter<'w, OpenCsvDialogRequest>,
+    design_load: MessageWriter<'w, OpenDesignDialogRequest>,
     groups: Query<'w, 's, (&'static GroupTag, &'static mut Visibility)>,
 }
 
@@ -827,8 +829,8 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
         // state the camera plugin's `R` handler restores (same az/el, radius derived
         // from the fitted bounding sphere, target at origin, spin off).
         Action::ResetCamera => *ctx.orbit = Orbit::default(),
-        Action::LoadCsv => {
-            ctx.csv.write(OpenCsvDialogRequest);
+        Action::LoadDesign => {
+            ctx.design_load.write(OpenDesignDialogRequest);
         }
     }
 }
@@ -1035,17 +1037,23 @@ fn hide_loading_overlay(
     }
 }
 
-/// Drive the warning banner from `AppParams` (HTML's two `#banner` conditions): TF
-/// over the 80 kA hardware limit, else a stale-run notice, else hidden. Runs only
-/// when `AppParams` changes (a CSV reload), so the banner tracks the active run.
+/// Drive the warning banner from the last load attempt plus `AppParams` (HTML's
+/// two original `#banner` conditions): load errors first, then TF over the 80 kA
+/// hardware limit, then a stale-run notice, else hidden.
 fn update_warning_banner(
     params: Res<AppParams>,
+    load_status: Res<DesignLoadStatus>,
     mut banner: Query<(&mut Text, &mut Node), With<WarningBanner>>,
 ) {
-    if !params.is_changed() {
+    if !params.is_changed() && !load_status.is_changed() {
         return;
     }
-    let message = if let Some(tf) = params.0.tf_ka.filter(|tf| tf.abs() > 80.0) {
+    let message = if load_status.severity == DesignLoadSeverity::Error {
+        load_status
+            .message
+            .as_ref()
+            .map(|message| format!("! {message}"))
+    } else if let Some(tf) = params.0.tf_ka.filter(|tf| tf.abs() > 80.0) {
         Some(format!("! TF={tf} kA exceeds 80 kA hardware limit"))
     } else if params.0.run_id.to_lowercase().contains("stale") {
         Some("! Showing stale coils - drag-drop a corrected set to update".to_string())
@@ -1089,6 +1097,8 @@ fn update_hud(
     interference: Res<Interference>,
     cad_deviation: Res<CadDeviation>,
     cad_info: Res<CadOverlayInfo>,
+    loaded_design: Res<LoadedDesignInfo>,
+    load_status: Res<DesignLoadStatus>,
     params: Res<AppParams>,
     mut hud: Query<&mut Text, With<HudText>>,
     mut dots: Query<(&StatusDot, &mut BackgroundColor)>,
@@ -1150,6 +1160,8 @@ fn update_hud(
         }
     }
 
+    append_loaded_design(&mut body, &loaded_design, &load_status);
+
     if let Ok(mut text) = hud.single_mut() {
         text.0 = body;
     }
@@ -1182,5 +1194,63 @@ fn update_hud(
                 }
             }
         };
+    }
+}
+
+fn append_loaded_design(
+    body: &mut String,
+    loaded_design: &LoadedDesignInfo,
+    load_status: &DesignLoadStatus,
+) {
+    body.push_str(&format!(
+        "\n\nLoaded design\nsource      {}\nkind        {}\ncoils       {}",
+        loaded_design.source_name, loaded_design.source_kind, loaded_design.coil_count,
+    ));
+    if let Some(family) = &loaded_design.contract_family {
+        body.push_str(&format!("\ncontract    {family}"));
+    }
+    if let Some(class) = &loaded_design.source_object_class {
+        body.push_str(&format!("\nobject      {class}"));
+    }
+    if let Some(mode) = &loaded_design.conversion_mode {
+        body.push_str(&format!("\nmode        {mode}"));
+    }
+    if loaded_design.mesh_triangle_count > 0 {
+        body.push_str(&format!(
+            "\nmesh tris   {}",
+            loaded_design.mesh_triangle_count
+        ));
+    }
+    if let Some(sha) = &loaded_design.source_sha256 {
+        let end = sha.len().min(12);
+        body.push_str(&format!("\nsha256      {}", &sha[..end]));
+    }
+    if let Some(vacuum) = loaded_design.vacuum_lineage_ok {
+        body.push_str(&format!("\nvacuum      {}", pass_fail(vacuum)));
+    }
+    if let Some(finite_i) = loaded_design.finite_current_lineage_ok {
+        body.push_str(&format!("\nfinite-I    {}", pass_fail(finite_i)));
+    }
+    if let Some(promotion) = loaded_design.promotion_eligible {
+        body.push_str(&format!("\npromotion   {}", pass_fail(promotion)));
+    }
+    if let (Some(mean), Some(max)) = (
+        loaded_design.validation_mean_mm,
+        loaded_design.validation_max_mm,
+    ) {
+        body.push_str(&format!("\nsource fit  {} / {} mm", mm(mean), mm(max),));
+    }
+    if load_status.severity == DesignLoadSeverity::Error {
+        if let Some(message) = &load_status.message {
+            body.push_str(&format!("\n\nLast load error\n{message}"));
+        }
+    }
+}
+
+fn pass_fail(value: bool) -> &'static str {
+    if value {
+        "pass"
+    } else {
+        "fail"
     }
 }
