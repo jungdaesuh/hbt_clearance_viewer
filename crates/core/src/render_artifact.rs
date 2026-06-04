@@ -353,6 +353,12 @@ fn validate_meshes(meshes: &[RenderedMesh]) -> Result<(), RenderArtifactError> {
                 mesh.id
             )));
         }
+        if mesh.indices.is_empty() {
+            return Err(RenderArtifactError::InvalidMesh(format!(
+                "mesh '{}' has no triangles",
+                mesh.id
+            )));
+        }
         if mesh.indices.len() % 3 != 0 {
             return Err(RenderArtifactError::InvalidMesh(format!(
                 "mesh '{}' index count is not divisible by 3",

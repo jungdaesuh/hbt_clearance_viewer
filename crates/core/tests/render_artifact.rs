@@ -69,6 +69,17 @@ fn invalid_mesh_indices_are_rejected() {
     );
 }
 
+#[test]
+fn generated_mesh_without_triangles_is_rejected() {
+    let mut payload = fixture_value();
+    payload["generated_meshes"][0]["indices"] = json!([]);
+
+    let err = parse_boozer_render_artifact(&payload.to_string()).unwrap_err();
+    assert!(
+        matches!(err, RenderArtifactError::InvalidMesh(message) if message.contains("no triangles"))
+    );
+}
+
 fn fixture_value() -> Value {
     serde_json::from_str(FIXTURE).expect("fixture JSON should parse")
 }
