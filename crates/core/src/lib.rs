@@ -22,9 +22,9 @@ pub use coils::{Coil, CoilSet, Point};
 pub use csv::{parse_coil_csv, CsvParseError, ParsedCsv};
 pub use geom::{frames, tube, u_channel, u_channel_from_params, Frame, Mesh};
 pub use interference::{
-    cad_surface_deviation, interference, trimesh_from_mesh, CadCoilDeviation, CadDeviationError,
-    CadDeviationReport, Contact, DeviationWitness, InterferenceReport, MeshToTriMeshError,
-    PairContact, StructureContact, Witness,
+    cad_surface_deviation, hardware_contacts, interference, trimesh_from_mesh, CadCoilDeviation,
+    CadDeviationError, CadDeviationReport, Contact, DeviationWitness, HardwareContact,
+    InterferenceReport, MeshToTriMeshError, PairContact, StructureContact, Witness,
 };
 pub use params::Params;
 pub use render_artifact::{

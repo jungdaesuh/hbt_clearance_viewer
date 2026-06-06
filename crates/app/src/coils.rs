@@ -20,7 +20,8 @@ use hbt_clearance_core::{Coil, Status};
 
 use crate::materials::{clip_material, ClipMaterial};
 use crate::state::{
-    AppParams, Clearance, CoilKind, CoilTag, Coils, CoilsChanged, ColorMode, MachineRoot, ViewMode,
+    AppParams, Clearance, CoilKind, CoilTag, Coils, CoilsChanged, ColorMode, HardwareContacts,
+    MachineRoot, ViewMode,
 };
 
 /// Spawns the coil tubes + frames under `MachineRoot`, keeps their visibility and
@@ -87,13 +88,16 @@ fn view_dirty(mode: Res<ViewMode>, fresh: Query<(), Added<CoilTag>>) -> bool {
 }
 
 /// `apply_color` runs when the colour mode changes, the clearance report changes
-/// (so `Clearance` recolouring stays live), or freshly rebuilt coils appear.
+/// (so `Clearance` recolouring stays live), the hardware-contact report changes (so
+/// the red contact override lands when the async job finishes), or freshly rebuilt
+/// coils appear.
 fn color_dirty(
     mode: Res<ColorMode>,
     clearance: Res<Clearance>,
+    hardware: Res<HardwareContacts>,
     fresh: Query<(), Added<CoilTag>>,
 ) -> bool {
-    mode.is_changed() || clearance.is_changed() || !fresh.is_empty()
+    mode.is_changed() || clearance.is_changed() || hardware.is_changed() || !fresh.is_empty()
 }
 
 // --- geom::Mesh → Bevy Mesh -------------------------------------------------
@@ -202,11 +206,14 @@ fn apply_view(mode: Res<ViewMode>, mut coils: Query<(&CoilTag, &mut Visibility)>
 
 /// Recolour every coil's tube + frame material in place (HTML `applyColor`):
 /// `Pair` colours tubes by ±pair group and frames neutral grey; `Clearance`
-/// colours both tube and frame by the coil's red/amber/green status.
+/// colours both tube and frame by the coil's red/amber/green status. A coil
+/// touching static hardware overrides both modes to red (see
+/// [`coil_contacts_hardware`]).
 fn apply_color(
     mode: Res<ColorMode>,
     coils: Res<Coils>,
     clearance: Res<Clearance>,
+    hardware: Res<HardwareContacts>,
     mut materials: ResMut<Assets<ClipMaterial>>,
     tags: Query<(&CoilTag, &MeshMaterial3d<ClipMaterial>)>,
 ) {
@@ -216,15 +223,31 @@ fn apply_color(
         let Some(material) = materials.get_mut(&handle.0) else {
             continue;
         };
-        let hex = match *mode {
-            ColorMode::Pair => match tag.kind {
-                CoilKind::Tube => pair_color(&pair, &tag.id),
-                CoilKind::Frame => FRAME_GREY,
-            },
-            ColorMode::Clearance => status_color(status_of(&clearance, &tag.id)),
+        // Hardware contact is the top-priority signal: a coil whose as-built
+        // U-channel touches static hardware is red regardless of colour mode.
+        let hex = if coil_contacts_hardware(&hardware, &tag.id) {
+            STATUS_RED
+        } else {
+            match *mode {
+                ColorMode::Pair => match tag.kind {
+                    CoilKind::Tube => pair_color(&pair, &tag.id),
+                    CoilKind::Frame => FRAME_GREY,
+                },
+                ColorMode::Clearance => status_color(status_of(&clearance, &tag.id)),
+            }
         };
         material.base.base_color = srgb_hex(hex);
     }
+}
+
+/// Whether a coil id is flagged as touching static hardware in the latest report.
+/// `None` (not computed yet, or reset while a recompute is pending) means no
+/// override, so coils fall back to their colour-mode hue.
+fn coil_contacts_hardware(hardware: &HardwareContacts, id: &str) -> bool {
+    hardware
+        .0
+        .as_ref()
+        .is_some_and(|contacts| contacts.iter().any(|c| c.overlapping && c.coil == id))
 }
 
 /// The HTML `pairColors`: group coils by |circular-mean φ| (φ = atan2(y, x)),
@@ -400,5 +423,29 @@ mod tests {
     fn srgb_hex_unpacks_channels() {
         assert_eq!(srgb_hex(0xff5a5a), Color::srgb_u8(0xff, 0x5a, 0x5a));
         assert_eq!(srgb_hex(0x9aa6b6), Color::srgb_u8(0x9a, 0xa6, 0xb6));
+    }
+
+    #[test]
+    fn coil_contacts_hardware_gates_the_red_override() {
+        use hbt_clearance_core::HardwareContact;
+
+        let contact = |coil: &str, overlapping| HardwareContact {
+            coil: coil.to_string(),
+            overlapping,
+        };
+
+        // Not computed yet (or reset while a recompute is pending) → no override.
+        assert!(!coil_contacts_hardware(&HardwareContacts(None), "json1:c1"));
+
+        let report = HardwareContacts(Some(vec![
+            contact("json1:c1", true),
+            contact("json1:c2", false),
+        ]));
+        // Only an overlapping entry whose id matches reds the coil.
+        assert!(coil_contacts_hardware(&report, "json1:c1"));
+        // A present-but-clear coil is not overridden.
+        assert!(!coil_contacts_hardware(&report, "json1:c2"));
+        // An id absent from the report is not overridden.
+        assert!(!coil_contacts_hardware(&report, "json9:missing"));
     }
 }

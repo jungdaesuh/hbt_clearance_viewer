@@ -132,16 +132,17 @@ hardware overlap is recomputed.
    - [ ] Add a core helper that returns whether a coil set overlaps a target
      mesh, reusing parry `query::intersection_test` (the same primitive
      `interference(...)` already uses). Boolean only — no `gap_mm`, no witness.
-   - [ ] For each visible loaded design, build its coil U-channels with
-     `geom::u_channel_from_params`, the same builder `rebuild_coils` uses, so the
-     checked geometry matches the drawn coil. Decide the param source
-     deliberately: `rebuild_coils` currently uses the aggregate `AppParams`;
-     checking each design's own `params` is more correct when designs differ but
-     requires `rebuild_coils` to match, or the red verdict will not match the
-     rendered geometry (see Risks).
-   - [ ] Clone visible per-design snapshots (`id`, `params`, `coils`) into the
-     `ReportComputeWorker` input so results stay per-design without borrowing
-     Bevy resources across threads; cache the combined hardware `TriMesh`.
+   - [x] For each visible coil, build its U-channel with
+     `geom::u_channel_from_params` from the same `Coils` + `AppParams` that
+     `rebuild_coils` draws, so the contact verdict always matches the rendered
+     coil. **Decided (v1): check the drawn geometry** (the aggregate `AppParams`);
+     per-design conductor dimensions are deferred — adopt per-design `params` only
+     by also threading them into `rebuild_coils`, or the red verdict would diverge
+     from what is shown (see Risks).
+   - [x] Reuse the existing worker input (the already-cloned `Coils` + `AppParams`);
+     per-design identity rides the `json{N}:` coil-id prefix, so no separate
+     per-design param snapshot is needed in v1. The combined hardware `geom::Mesh`
+     is cloned into the job and built into a `TriMesh` there.
    - [ ] Produce a per-design contact flag (and optionally the count of
      contacting coils). Continue computing the existing aggregate
      `InterferenceReport`/CAD deviation unchanged.
@@ -238,7 +239,10 @@ hardware overlap is recomputed.
 - [ ] A visible loaded JSON coil that overlaps/touches static hardware renders
   red in the scene.
 - [ ] A loaded JSON coil with no hardware contact keeps its normal color.
-- [ ] Each loaded design is evaluated independently with its own `Params`.
+- [x] Each visible coil is evaluated against the drawn geometry and its contact
+  rolls up per design via the `json{N}:` id prefix. (v1 checks the aggregate
+  `AppParams` that is rendered, so the red verdict always matches what is shown;
+  per-design conductor dimensions are the deferred option — see Risks.)
 - [ ] The `Loaded JSON` panel shows a per-design contact / clear indicator.
 - [ ] Yellow CAD banana solids and generated/reference banana overlays are never
   treated as hardware targets and never recolored.
@@ -249,8 +253,10 @@ hardware overlap is recomputed.
 
 - Add a single global "too close" distance later (one number) for near-miss
   warning, or keep contact strictly binary?
-- Should CSV-loaded coils also get contact coloring, or is this strictly for
-  loaded Boozer viewer JSON designs?
+- Resolved (v1, de facto): CSV-loaded coils get contact coloring too — the check
+  runs on the `Coils` resource, which carries CSV coils after a CSV load. They
+  get no panel badge (CSV loads clear `LoadedJsonDesigns`, so there is no design
+  row), only the red scene coloring. Revisit only if CSV coils should be exempt.
 - Color the whole coil red, or only the contacting segment?
 - Also tint the impacted hardware part, or color the coil only? (Tinting would
   require the per-part harvest dropped from v1.)

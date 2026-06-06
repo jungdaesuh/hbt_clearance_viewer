@@ -18,15 +18,15 @@
 use crate::materials::{clip_material, ClipMaterial};
 use crate::state::{
     nice_label, AppParams, CadDeviation, Clearance, Coils, CoilsChanged, Group, GroupTag,
-    Interference, MachineMeshes, MachineRoot, PartLabel, ReportComputeStatus,
+    HardwareContacts, Interference, MachineMeshes, MachineRoot, PartLabel, ReportComputeStatus,
 };
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::{Gltf, GltfMesh, GltfNode};
 use bevy::prelude::*;
 use bevy::tasks::{block_on, futures_lite::future, AsyncComputeTaskPool, Task};
 use hbt_clearance_core::{
-    cad_surface_deviation, compute, geom, interference, CadDeviationError, CadDeviationReport,
-    InterferenceReport,
+    cad_surface_deviation, compute, geom, hardware_contacts, interference, CadDeviationError,
+    CadDeviationReport, HardwareContact, InterferenceReport,
 };
 use std::time::{Duration, Instant};
 
@@ -56,6 +56,9 @@ struct ReportComputeResult {
     elapsed: Duration,
     interference: InterferenceReport,
     cad_deviation: Option<Result<CadDeviationReport, CadDeviationError>>,
+    /// Per-coil coil↔hardware overlap, or `None` when no hardware surface was
+    /// harvested (so the contact pass leaves coils their normal colour).
+    hardware_contacts: Option<Vec<HardwareContact>>,
 }
 
 /// Handles to the loading GLBs + a one-shot "already spawned" latch.
@@ -181,10 +184,12 @@ fn spawn_machine_when_loaded(
         vessel,
         shell,
         cad_coils,
+        hardware,
     } = harvested;
     machine_meshes.vessel = vessel.into_mesh();
     machine_meshes.shell = shell.into_mesh();
     machine_meshes.cad_coils = cad_coils;
+    machine_meshes.hardware = hardware.into_mesh();
 
     machine.spawned = true;
     info!(
@@ -231,7 +236,16 @@ fn spawn_gltf_nodes(
         let mut cad_surface = MeshAccum::default();
 
         for primitive in &gltf_mesh.primitives {
-            // Harvest vessel/shell triangles (physical frame = node transform only).
+            // Harvest triangles in the physical frame (node transform only). The
+            // combined `hardware` surface takes every static-hardware group by
+            // membership (not `HarvestKind`), so `Group::Banana` is captured from
+            // whichever GLB carries it; `vessel`/`shell` keep their own surfaces for
+            // the existing interference report.
+            if group.is_static_hardware() {
+                if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
+                    harvested.hardware.add(mesh, &node.transform);
+                }
+            }
             match group {
                 Group::Vessel if harvest_kind == HarvestKind::Assembly => {
                     if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
@@ -281,6 +295,10 @@ struct MeshHarvest {
     vessel: MeshAccum,
     shell: MeshAccum,
     cad_coils: Vec<(String, geom::Mesh)>,
+    /// Every static-hardware node merged into one surface, the coil↔hardware
+    /// contact target. Accumulated across all GLBs by group membership, so
+    /// `Group::Banana` is captured wherever it ships.
+    hardware: MeshAccum,
 }
 
 /// Recompute the clearance + interference reports. Runs the analytic clearance
@@ -292,6 +310,7 @@ struct MeshHarvest {
 struct ReportCtx<'w> {
     clearance: ResMut<'w, Clearance>,
     interference: ResMut<'w, Interference>,
+    hardware: ResMut<'w, HardwareContacts>,
     cad_deviation: ResMut<'w, CadDeviation>,
     worker: ResMut<'w, ReportComputeWorker>,
     status: ResMut<'w, ReportComputeStatus>,
@@ -308,6 +327,7 @@ fn recompute_reports(
         report.worker.as_mut(),
         report.status.as_mut(),
         report.interference.as_mut(),
+        report.hardware.as_mut(),
         report.cad_deviation.as_mut(),
     );
 
@@ -316,6 +336,7 @@ fn recompute_reports(
     if coils_dirty {
         report.clearance.0 = compute(&coils.0, &params.0);
         report.interference.0 = None;
+        report.hardware.0 = None;
         report.cad_deviation.0 = None;
         report.worker.pending_job_id = None;
         report.worker.pending_task = None;
@@ -343,6 +364,7 @@ fn drain_report_worker(
     report_worker: &mut ReportComputeWorker,
     report_status: &mut ReportComputeStatus,
     interference_report: &mut Interference,
+    hardware_contacts: &mut HardwareContacts,
     cad_deviation: &mut CadDeviation,
 ) {
     let Some(task) = &mut report_worker.pending_task else {
@@ -359,6 +381,7 @@ fn drain_report_worker(
     }
 
     interference_report.0 = Some(result.interference);
+    hardware_contacts.0 = result.hardware_contacts;
     cad_deviation.0 = result.cad_deviation;
     report_worker.pending_job_id = None;
     report_status.pending = false;
@@ -394,6 +417,7 @@ fn start_report_job(
     let vessel = vessel.clone();
     let shell = shell.clone();
     let cad_coils = machine_meshes.cad_coils.clone();
+    let hardware = machine_meshes.hardware.clone();
     let coil_count = coils.len();
 
     report_worker.pending_task = Some(AsyncComputeTaskPool::get().spawn(async move {
@@ -404,11 +428,15 @@ fn start_report_job(
         } else {
             Some(cad_surface_deviation(&coils, &cad_coils))
         };
+        let hw_contacts = hardware
+            .as_ref()
+            .map(|hw| hardware_contacts(&coils, &params, hw));
         ReportComputeResult {
             job_id,
             elapsed: started_at.elapsed(),
             interference,
             cad_deviation,
+            hardware_contacts: hw_contacts,
         }
     }));
 
@@ -495,12 +523,16 @@ mod tests {
             .insert_resource(Coils(coils))
             .insert_resource(Clearance(clearance))
             .insert_resource(Interference::default())
+            .insert_resource(HardwareContacts::default())
             .insert_resource(CadDeviation::default())
             .insert_resource(ReportComputeStatus::default())
             .insert_resource(MachineMeshes {
                 vessel: Some(cube_mesh([5.0, 5.0, 5.0], 1.0)),
                 shell: Some(cube_mesh([-5.0, -5.0, -5.0], 1.0)),
                 cad_coils: vec![("banana_coil_1".to_string(), cube_mesh([0.0, 0.0, 0.0], 1.0))],
+                // Hardware face at x=0.55 cuts across the coil's [0.5,0.6] span, so
+                // the as-built U-channel crosses it → a real `overlapping` verdict.
+                hardware: Some(cube_mesh([0.75, 0.5, 0.0], 0.2)),
             })
             .add_systems(PreUpdate, recompute_reports);
 
@@ -509,6 +541,7 @@ mod tests {
 
         assert!(app.world().resource::<ReportComputeStatus>().pending);
         assert!(app.world().resource::<Interference>().0.is_none());
+        assert!(app.world().resource::<HardwareContacts>().0.is_none());
         assert!(app.world().resource::<CadDeviation>().0.is_none());
 
         for _ in 0..100 {
@@ -525,6 +558,17 @@ mod tests {
             app.world().resource::<CadDeviation>().0,
             Some(Ok(_))
         ));
+
+        // The contact pass ran on the async path and produced a per-coil verdict:
+        // this coil's U-channel crosses the hardware face, so it reports overlap.
+        let contacts = app.world().resource::<HardwareContacts>();
+        let contacts = contacts.0.as_ref().expect("hardware contacts computed");
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].coil, "banana_001");
+        assert!(
+            contacts[0].overlapping,
+            "coil crossing the hardware face must report contact"
+        );
     }
 
     fn cube_mesh(center: [f32; 3], half: f32) -> geom::Mesh {
