@@ -31,6 +31,7 @@ impl Plugin for StatePlugin {
             .init_resource::<MachineMeshes>()
             .init_resource::<Interference>()
             .init_resource::<CadDeviation>()
+            .init_resource::<ReportComputeStatus>()
             .init_resource::<LoadedJsonDesigns>()
             .insert_resource(CadOverlayInfo::from_contract())
             .insert_resource(DesignLoadStatus::default())
@@ -137,6 +138,13 @@ pub struct Interference(pub Option<InterferenceReport>);
 /// the CAD banana GLB is loaded and harvested for the current coil set.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct CadDeviation(pub Option<Result<CadDeviationReport, CadDeviationError>>);
+
+/// Whether the expensive swept-solid/CAD reports are being recomputed off the
+/// render thread. The analytic centerline clearance remains synchronous.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReportComputeStatus {
+    pub pending: bool,
+}
 
 /// Provenance summary parsed from the bundled `frame_contract.json`.
 #[derive(Resource, Debug, Clone, PartialEq)]
