@@ -72,6 +72,14 @@ reference solids.
 - `crates/app/src/coils.rs` gives each loaded coil tube/frame its own
   `ClipMaterial`, but the least invasive violation rendering is to add local
   overlay geometry rather than recolor existing coil entities in place.
+- The scene renders under a Z-up→Y-up `MachineRoot` rotation
+  (`Quat::from_rotation_x(-π/2)` in `crates/app/src/scene.rs`), and coil and
+  machine meshes are spawned as its children. Consequently the
+  `interference(...)`/CAD report coordinates and parry `Witness` points are in
+  the physical Z-up frame, in metres. Geometry consumed in world/render space
+  must apply that same rotation: `draw_callout` in `crates/app/src/coils.rs`
+  already does this for the worst-pair callout, and `Orbit.target`/`Orbit.radius`
+  are defined in the Y-up render frame (`crates/app/src/camera.rs`).
 
 ## Rationale
 
@@ -171,6 +179,9 @@ split and recolor existing coil meshes.
      `state.rs` and initialize it in `StatePlugin`.
    - [ ] Add `ViolationMarker`, `ViolationSegmentOverlay`, and
      `ViolationHardwareOverlay` components in the app crate.
+   - [ ] Spawn these overlay entities as children of `MachineRoot` so they
+     inherit the Z-up→Y-up rotation, exactly as coil entities are spawned today;
+     witness/report points are otherwise in the physical Z-up frame.
    - [ ] Spawn small red/amber markers at witness points for disjoint near misses.
    - [ ] For hard hits where parry does not provide a single witness, add a
      fallback marker position from the closest centerline sample or closest
@@ -198,7 +209,10 @@ split and recolor existing coil meshes.
      highlights only that design/target pair, and shows detailed marker labels.
    - [ ] Add `Action::FocusViolation(...)` or an equivalent typed UI action that
      sets `Orbit.target` to the selected witness midpoint and reduces
-     `Orbit.radius` for inspection.
+     `Orbit.radius` for inspection. Rotate the midpoint from the physical Z-up
+     report frame into the Y-up render frame with the same `MachineRoot` −π/2 X
+     rotation `draw_callout` applies; `Orbit.target` is world-space, so a raw
+     report point would aim the camera at the wrong location.
 
 6. Tune the visual language.
    - [ ] Red means `Hit`: surfaces overlap or touch.
