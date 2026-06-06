@@ -25,7 +25,7 @@ use crate::state::{
     AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils, CoilsChanged, ColorMode,
     CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus, Group, GroupTag, Interference,
     LoadedDesignEntityTag, LoadedDesignId, LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns,
-    MachineMeshes, ViewMode,
+    MachineMeshes, ReportComputeStatus, ViewMode,
 };
 
 /// Installs the UI: one startup spawn of the whole tree, plus the per-frame
@@ -865,9 +865,22 @@ fn glyph_display(checked: bool) -> Display {
 #[derive(Component, Debug, Clone, Copy)]
 struct HoverFill;
 
+type MachineVisibilityQuery<'w, 's> = Query<'w, 's, (&'static GroupTag, &'static mut Visibility)>;
+type LoadedDesignVisibilityQuery<'w, 's> =
+    Query<'w, 's, (&'static LoadedDesignEntityTag, &'static mut Visibility)>;
+type VisibilityQueries<'w, 's> = ParamSet<
+    'w,
+    's,
+    (
+        MachineVisibilityQuery<'w, 's>,
+        LoadedDesignVisibilityQuery<'w, 's>,
+    ),
+>;
+
 /// The resources + query a click handler may write. Bundled into one `SystemParam`
 /// so the observer closure stays within the argument budget and `apply_action`
-/// takes a single context (the resources are all distinct, so no `ParamSet` needed).
+/// takes a single context. The two visibility queries share `Visibility`, so that
+/// pair stays in a `ParamSet`; the resource writes are otherwise distinct.
 #[derive(bevy::ecs::system::SystemParam)]
 struct ClickCtx<'w, 's> {
     view: ResMut<'w, ViewMode>,
@@ -879,14 +892,7 @@ struct ClickCtx<'w, 's> {
     loaded_jsons: ResMut<'w, LoadedJsonDesigns>,
     design_load: MessageWriter<'w, OpenDesignDialogRequest>,
     coils_changed: MessageWriter<'w, CoilsChanged>,
-    visibility: ParamSet<
-        'w,
-        's,
-        (
-            Query<'w, 's, (&'static GroupTag, &'static mut Visibility)>,
-            Query<'w, 's, (&'static LoadedDesignEntityTag, &'static mut Visibility)>,
-        ),
-    >,
+    visibility: VisibilityQueries<'w, 's>,
 }
 
 /// Build a click observer that applies `action`. A factory keeps every clickable
@@ -1361,6 +1367,7 @@ struct HudParams<'w, 's> {
     coils: Res<'w, Coils>,
     loaded_design: Res<'w, LoadedDesignInfo>,
     load_status: Res<'w, DesignLoadStatus>,
+    report_status: Res<'w, ReportComputeStatus>,
     params: Res<'w, AppParams>,
     hud: Query<'w, 's, &'static mut Text, With<HudText>>,
     dots: Query<'w, 's, (&'static StatusDot, &'static mut BackgroundColor)>,
@@ -1407,7 +1414,9 @@ fn update_hud(mut hud_params: HudParams) {
         mm(c.shell_min),
     );
 
-    if let Some(itf) = &hud_params.interference.0 {
+    if hud_params.report_status.pending {
+        body.push_str("\n\nTRUE interference / CAD overlay\ncomputing...");
+    } else if let Some(itf) = &hud_params.interference.0 {
         body.push_str(&format!(
             "\n\nTRUE interference (swept solid)\n\
              coil-coil   {} mm\n\
@@ -1419,27 +1428,29 @@ fn update_hud(mut hud_params: HudParams) {
         ));
     }
 
-    if let Some(cad) = &hud_params.cad_deviation.0 {
-        match cad {
-            Ok(cad) => {
-                body.push_str(&format!(
-                    "\n\nCAD overlay (STEP {})\n\
-                     centerline -> surface\n\
-                     mean        {} mm\n\
-                     max         {} mm ({})",
-                    hud_params.cad_info.step_exported_at_utc,
-                    mm(cad.mean_mm as f64),
-                    mm(cad.max_mm as f64),
-                    cad.max_coil,
-                ));
-            }
-            Err(err) => {
-                body.push_str(&format!(
-                    "\n\nCAD overlay (STEP {})\n\
-                     centerline -> surface unavailable\n\
-                     {err}",
-                    hud_params.cad_info.step_exported_at_utc,
-                ));
+    if !hud_params.report_status.pending {
+        if let Some(cad) = &hud_params.cad_deviation.0 {
+            match cad {
+                Ok(cad) => {
+                    body.push_str(&format!(
+                        "\n\nCAD overlay (STEP {})\n\
+                         centerline -> surface\n\
+                         mean        {} mm\n\
+                         max         {} mm ({})",
+                        hud_params.cad_info.step_exported_at_utc,
+                        mm(cad.mean_mm as f64),
+                        mm(cad.max_mm as f64),
+                        cad.max_coil,
+                    ));
+                }
+                Err(err) => {
+                    body.push_str(&format!(
+                        "\n\nCAD overlay (STEP {})\n\
+                         centerline -> surface unavailable\n\
+                         {err}",
+                        hud_params.cad_info.step_exported_at_utc,
+                    ));
+                }
             }
         }
     }

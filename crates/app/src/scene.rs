@@ -18,12 +18,17 @@
 use crate::materials::{clip_material, ClipMaterial};
 use crate::state::{
     nice_label, AppParams, CadDeviation, Clearance, Coils, CoilsChanged, Group, GroupTag,
-    Interference, MachineMeshes, MachineRoot, PartLabel,
+    Interference, MachineMeshes, MachineRoot, PartLabel, ReportComputeStatus,
 };
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::{Gltf, GltfMesh, GltfNode};
 use bevy::prelude::*;
-use hbt_clearance_core::{cad_surface_deviation, compute, geom, interference};
+use bevy::tasks::{block_on, futures_lite::future, AsyncComputeTaskPool, Task};
+use hbt_clearance_core::{
+    cad_surface_deviation, compute, geom, interference, CadDeviationError, CadDeviationReport,
+    InterferenceReport,
+};
+use std::time::{Duration, Instant};
 
 /// Spawns the Z-up→Y-up `MachineRoot` and kicks off the GLB load at startup, then
 /// skins + spawns each named machine mesh under the root once the asset is ready,
@@ -32,10 +37,25 @@ pub struct ScenePlugin;
 
 impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_root_and_load)
+        app.init_resource::<ReportComputeWorker>()
+            .add_systems(Startup, setup_root_and_load)
             .add_systems(Update, spawn_machine_when_loaded)
             .add_systems(PreUpdate, recompute_reports);
     }
+}
+
+#[derive(Resource, Default)]
+struct ReportComputeWorker {
+    next_job_id: u64,
+    pending_job_id: Option<u64>,
+    pending_task: Option<Task<ReportComputeResult>>,
+}
+
+struct ReportComputeResult {
+    job_id: u64,
+    elapsed: Duration,
+    interference: InterferenceReport,
+    cad_deviation: Option<Result<CadDeviationReport, CadDeviationError>>,
 }
 
 /// Handles to the loading GLBs + a one-shot "already spawned" latch.
@@ -268,40 +288,131 @@ struct MeshHarvest {
 /// swept-solid interference once the machine meshes are available and either the
 /// coils changed or interference has not yet been computed. Cheap + idempotent:
 /// it does nothing on a steady-state frame.
+#[derive(SystemParam)]
+struct ReportCtx<'w> {
+    clearance: ResMut<'w, Clearance>,
+    interference: ResMut<'w, Interference>,
+    cad_deviation: ResMut<'w, CadDeviation>,
+    worker: ResMut<'w, ReportComputeWorker>,
+    status: ResMut<'w, ReportComputeStatus>,
+}
+
 fn recompute_reports(
     mut coils_changed: MessageReader<CoilsChanged>,
     coils: Res<Coils>,
     params: Res<AppParams>,
     machine_meshes: Res<MachineMeshes>,
-    mut clearance: ResMut<Clearance>,
-    mut interference_report: ResMut<Interference>,
-    mut cad_deviation: ResMut<CadDeviation>,
+    mut report: ReportCtx,
 ) {
+    drain_report_worker(
+        report.worker.as_mut(),
+        report.status.as_mut(),
+        report.interference.as_mut(),
+        report.cad_deviation.as_mut(),
+    );
+
     let coils_dirty = coils_changed.read().count() > 0;
 
     if coils_dirty {
-        clearance.0 = compute(&coils.0, &params.0);
+        report.clearance.0 = compute(&coils.0, &params.0);
+        report.interference.0 = None;
+        report.cad_deviation.0 = None;
+        report.worker.pending_job_id = None;
+        report.worker.pending_task = None;
+        report.status.pending = false;
     }
 
-    let interference_pending = interference_report.0.is_none();
-    if machine_meshes.ready() && (coils_dirty || interference_pending) {
-        // `ready()` guarantees both are `Some`.
-        let (Some(vessel), Some(shell)) = (&machine_meshes.vessel, &machine_meshes.shell) else {
-            return;
+    if coils.0.is_empty() || !machine_meshes.ready() {
+        return;
+    }
+
+    let report_missing = report.interference.0.is_none()
+        || (!machine_meshes.cad_coils.is_empty() && report.cad_deviation.0.is_none());
+    if report_missing && report.worker.pending_job_id.is_none() {
+        start_report_job(
+            report.worker.as_mut(),
+            report.status.as_mut(),
+            &coils,
+            &params,
+            &machine_meshes,
+        );
+    }
+}
+
+fn drain_report_worker(
+    report_worker: &mut ReportComputeWorker,
+    report_status: &mut ReportComputeStatus,
+    interference_report: &mut Interference,
+    cad_deviation: &mut CadDeviation,
+) {
+    let Some(task) = &mut report_worker.pending_task else {
+        return;
+    };
+    let Some(result) = block_on(future::poll_once(task)) else {
+        return;
+    };
+    report_worker.pending_task = None;
+
+    if report_worker.pending_job_id != Some(result.job_id) {
+        info!("ignored stale swept-solid report job {}", result.job_id);
+        return;
+    }
+
+    interference_report.0 = Some(result.interference);
+    cad_deviation.0 = result.cad_deviation;
+    report_worker.pending_job_id = None;
+    report_status.pending = false;
+
+    if let Some(Err(err)) = &cad_deviation.0 {
+        warn!("could not compute CAD overlay deviation: {err}");
+    }
+    info!(
+        "swept-solid report job {} finished in {:.3}s",
+        result.job_id,
+        result.elapsed.as_secs_f64()
+    );
+}
+
+fn start_report_job(
+    report_worker: &mut ReportComputeWorker,
+    report_status: &mut ReportComputeStatus,
+    coils: &Coils,
+    params: &AppParams,
+    machine_meshes: &MachineMeshes,
+) {
+    let (Some(vessel), Some(shell)) = (&machine_meshes.vessel, &machine_meshes.shell) else {
+        return;
+    };
+
+    let job_id = report_worker.next_job_id;
+    report_worker.next_job_id += 1;
+    report_worker.pending_job_id = Some(job_id);
+    report_status.pending = true;
+
+    let coils = coils.0.clone();
+    let params = params.0.clone();
+    let vessel = vessel.clone();
+    let shell = shell.clone();
+    let cad_coils = machine_meshes.cad_coils.clone();
+    let coil_count = coils.len();
+
+    report_worker.pending_task = Some(AsyncComputeTaskPool::get().spawn(async move {
+        let started_at = Instant::now();
+        let interference = interference(&coils, &params, &vessel, &shell);
+        let cad_deviation = if cad_coils.is_empty() {
+            None
+        } else {
+            Some(cad_surface_deviation(&coils, &cad_coils))
         };
-        interference_report.0 = Some(interference(&coils.0, &params.0, vessel, shell));
-    }
-
-    let cad_pending = cad_deviation.0.is_none();
-    if (coils_dirty || cad_pending) && !machine_meshes.cad_coils.is_empty() {
-        match cad_surface_deviation(&coils.0, &machine_meshes.cad_coils) {
-            Ok(report) => cad_deviation.0 = Some(Ok(report)),
-            Err(err) => {
-                warn!("could not compute CAD overlay deviation: {err}");
-                cad_deviation.0 = Some(Err(err));
-            }
+        ReportComputeResult {
+            job_id,
+            elapsed: started_at.elapsed(),
+            interference,
+            cad_deviation,
         }
-    }
+    }));
+
+    info!("scheduled swept-solid report job {job_id} for {coil_count} coils");
 }
 
 /// Accumulates Bevy mesh primitives into one [`geom::Mesh`], applying each
@@ -351,5 +462,87 @@ impl MeshAccum {
             positions: self.positions,
             indices: self.indices,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::tasks::TaskPoolBuilder;
+    use hbt_clearance_core::{Coil, CoilSet, Params};
+    use std::time::Duration;
+
+    #[test]
+    fn report_recompute_runs_off_main_thread() {
+        AsyncComputeTaskPool::get_or_init(|| {
+            TaskPoolBuilder::default()
+                .num_threads(2)
+                .thread_name("scene-test-async-compute".to_string())
+                .build()
+        });
+
+        let coils = CoilSet::from_coils(vec![Coil {
+            id: "banana_001".to_string(),
+            points: vec![[0.5, 0.5, 0.0], [0.55, 0.5, 0.0], [0.6, 0.5, 0.0]],
+        }]);
+        let params = Params::default();
+        let clearance = compute(&coils, &params);
+
+        let mut app = App::new();
+        app.add_message::<CoilsChanged>()
+            .init_resource::<ReportComputeWorker>()
+            .insert_resource(AppParams(params))
+            .insert_resource(Coils(coils))
+            .insert_resource(Clearance(clearance))
+            .insert_resource(Interference::default())
+            .insert_resource(CadDeviation::default())
+            .insert_resource(ReportComputeStatus::default())
+            .insert_resource(MachineMeshes {
+                vessel: Some(cube_mesh([5.0, 5.0, 5.0], 1.0)),
+                shell: Some(cube_mesh([-5.0, -5.0, -5.0], 1.0)),
+                cad_coils: vec![("banana_coil_1".to_string(), cube_mesh([0.0, 0.0, 0.0], 1.0))],
+            })
+            .add_systems(PreUpdate, recompute_reports);
+
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+
+        assert!(app.world().resource::<ReportComputeStatus>().pending);
+        assert!(app.world().resource::<Interference>().0.is_none());
+        assert!(app.world().resource::<CadDeviation>().0.is_none());
+
+        for _ in 0..100 {
+            if !app.world().resource::<ReportComputeStatus>().pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            app.update();
+        }
+
+        assert!(!app.world().resource::<ReportComputeStatus>().pending);
+        assert!(app.world().resource::<Interference>().0.is_some());
+        assert!(matches!(
+            app.world().resource::<CadDeviation>().0,
+            Some(Ok(_))
+        ));
+    }
+
+    fn cube_mesh(center: [f32; 3], half: f32) -> geom::Mesh {
+        let [cx, cy, cz] = center;
+        let positions = vec![
+            [cx - half, cy - half, cz - half],
+            [cx + half, cy - half, cz - half],
+            [cx + half, cy + half, cz - half],
+            [cx - half, cy + half, cz - half],
+            [cx - half, cy - half, cz + half],
+            [cx + half, cy - half, cz + half],
+            [cx + half, cy + half, cz + half],
+            [cx - half, cy + half, cz + half],
+        ];
+        let indices = vec![
+            0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7,
+            6, 3, 0, 4, 3, 4, 7,
+        ];
+        geom::Mesh { positions, indices }
     }
 }
