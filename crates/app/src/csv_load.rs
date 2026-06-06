@@ -50,8 +50,9 @@ use std::path::{Path, PathBuf};
 use crate::coils::to_bevy_mesh;
 use crate::materials::{clip_material, ClipMaterial};
 use crate::state::{
-    AppParams, Coils, CoilsChanged, DesignLoadSeverity, DesignLoadStatus, Group, GroupTag,
-    LoadedDesignInfo, MachineRoot, PartLabel,
+    AppParams, Coils, CoilsChanged, DesignLoadSeverity, DesignLoadStatus, Group,
+    LoadedDesignEntityTag, LoadedDesignId, LoadedDesignInfo, LoadedJsonDesigns, MachineRoot,
+    PartLabel,
 };
 
 /// Installs design-file ingest: registers the [`OpenDesignDialogRequest`] message,
@@ -93,7 +94,12 @@ pub struct OpenDesignDialogRequest;
 
 #[derive(Resource, Debug, Clone, Default)]
 struct DynamicGeneratedCoils {
-    entities: Vec<Entity>,
+    entities: Vec<DynamicGeneratedMesh>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DynamicGeneratedMesh {
+    entity: Entity,
 }
 
 #[derive(Resource, Debug, Clone, Copy, Default)]
@@ -110,6 +116,7 @@ struct DesignLoadParams<'w, 's> {
     meshes: ResMut<'w, Assets<Mesh>>,
     materials: ResMut<'w, Assets<ClipMaterial>>,
     generated: ResMut<'w, DynamicGeneratedCoils>,
+    loaded_jsons: ResMut<'w, LoadedJsonDesigns>,
     loaded_design: ResMut<'w, LoadedDesignInfo>,
     load_status: ResMut<'w, DesignLoadStatus>,
     coils_changed: MessageWriter<'w, CoilsChanged>,
@@ -369,6 +376,7 @@ fn load_coils(source_name: &str, text: &str, load: &mut DesignLoadParams) {
                 .apply_meta(parsed.meta.iter().map(|(k, v)| (k.as_str(), v.as_str())));
             load.coils.0 = parsed.coils;
             clear_generated_meshes(&mut load.commands, &mut load.generated);
+            *load.loaded_jsons = LoadedJsonDesigns::default();
             *load.loaded_design = LoadedDesignInfo::csv(source_name, load.coils.0.len());
             mark_loaded(
                 &format!(
@@ -437,22 +445,27 @@ fn apply_render_artifact(
     artifact: BoozerRenderArtifact,
     load: &mut DesignLoadParams,
 ) -> Result<(), String> {
-    replace_generated_meshes(
+    let info = loaded_info_from_artifact(source_name, &artifact);
+    let params = artifact.to_params();
+    let coils = artifact.to_coil_set();
+    let design_id = load.loaded_jsons.add(info.clone(), params, coils);
+
+    spawn_generated_meshes(
         &mut load.commands,
         &load.root,
         &mut load.meshes,
         &mut load.materials,
         &mut load.generated,
+        design_id,
         &artifact,
     )?;
-    load.app_params.0 = artifact.to_params();
-    load.coils.0 = artifact.to_coil_set();
-    *load.loaded_design = loaded_info_from_artifact(source_name, &artifact);
+    load.app_params.0 = load.loaded_jsons.active_params();
+    load.coils.0 = load.loaded_jsons.visible_coils();
+    *load.loaded_design = info;
     mark_loaded(
         &format!(
             "loaded {} coils from viewer artifact '{}'",
-            load.coils.0.len(),
-            source_name
+            load.loaded_design.coil_count, source_name
         ),
         &mut load.load_status,
     );
@@ -518,22 +531,21 @@ fn raw_simsopt_rejection_message(source_name: &str) -> String {
     )
 }
 
-fn replace_generated_meshes(
+fn spawn_generated_meshes(
     commands: &mut Commands,
     root: &Query<Entity, With<MachineRoot>>,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<ClipMaterial>,
     generated: &mut DynamicGeneratedCoils,
+    design_id: LoadedDesignId,
     artifact: &BoozerRenderArtifact,
 ) -> Result<(), String> {
     if artifact.generated_meshes.is_empty() {
-        clear_generated_meshes(commands, generated);
         return Ok(());
     }
     let root = root
         .single()
         .map_err(|_| "could not attach generated meshes: MachineRoot missing".to_string())?;
-    clear_generated_meshes(commands, generated);
     for rendered in &artifact.generated_meshes {
         let handle = meshes.add(to_bevy_mesh(rendered.to_geom_mesh()));
         let material = materials.add(clip_material(Group::GeneratedCoil.material()));
@@ -541,20 +553,20 @@ fn replace_generated_meshes(
             .spawn((
                 Mesh3d(handle),
                 MeshMaterial3d(material),
-                GroupTag(Group::GeneratedCoil),
+                LoadedDesignEntityTag { design_id },
                 PartLabel(rendered.id.clone()),
-                Group::GeneratedCoil.default_visibility(),
+                Visibility::Inherited,
                 ChildOf(root),
             ))
             .id();
-        generated.entities.push(entity);
+        generated.entities.push(DynamicGeneratedMesh { entity });
     }
     Ok(())
 }
 
 fn clear_generated_meshes(commands: &mut Commands, generated: &mut DynamicGeneratedCoils) {
-    for entity in generated.entities.drain(..) {
-        commands.entity(entity).despawn();
+    for mesh in generated.entities.drain(..) {
+        commands.entity(mesh.entity).despawn();
     }
 }
 
@@ -617,9 +629,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use hbt_clearance_core::{parse_coil_csv, Params};
+    use hbt_clearance_core::{CoilSet, Params};
 
-    const SAMPLE_CSV: &str = include_str!("../../../assets/sample_coils.csv");
     const BOOZER_ARTIFACT: &str =
         include_str!("../../core/tests/fixtures/boozer_render_artifact.json");
     static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -655,6 +666,7 @@ mod tests {
         );
 
         assert_eq!(app.world().resource::<Coils>().0.len(), 2);
+        assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 1);
         assert_eq!(
             app.world()
                 .resource::<DynamicGeneratedCoils>()
@@ -671,6 +683,35 @@ mod tests {
             .is_some_and(|message| message.contains("viewer artifact")));
 
         std::fs::remove_file(artifact_path).expect("temporary drop fixture should be removable");
+    }
+
+    #[test]
+    fn dropped_viewer_artifacts_accumulate_visible_designs() {
+        let first_path = write_temp_design(BOOZER_ARTIFACT);
+        let second_path = write_temp_design(BOOZER_ARTIFACT);
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        for path in [&first_path, &second_path] {
+            app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+                window,
+                path_buf: path.clone(),
+            });
+            app.update();
+        }
+
+        assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 2);
+        assert_eq!(app.world().resource::<Coils>().0.len(), 4);
+        assert_eq!(
+            app.world()
+                .resource::<DynamicGeneratedCoils>()
+                .entities
+                .len(),
+            2
+        );
+
+        std::fs::remove_file(first_path).expect("first temporary fixture should be removable");
+        std::fs::remove_file(second_path).expect("second temporary fixture should be removable");
     }
 
     #[test]
@@ -703,6 +744,7 @@ mod tests {
         assert_eq!(loaded_design.source_name, "surf_opt_boozer_surface.json");
         assert_eq!(loaded_design.source_kind, "boozer_render_artifact");
         assert_eq!(loaded_design.coil_count, 2);
+        assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 1);
         assert_eq!(
             app.world()
                 .resource::<DynamicGeneratedCoils>()
@@ -745,8 +787,13 @@ mod tests {
         app.update();
 
         let loaded_design = app.world().resource::<LoadedDesignInfo>();
-        assert_eq!(loaded_design.source_name, "sample_coils.csv");
-        assert_eq!(app.world().resource::<Coils>().0.len(), 10);
+        assert_eq!(loaded_design.source_name, "No Boozer JSON loaded");
+        assert_eq!(app.world().resource::<Coils>().0.len(), 0);
+        assert!(app
+            .world()
+            .resource::<LoadedJsonDesigns>()
+            .designs
+            .is_empty());
         assert!(app
             .world()
             .resource::<DynamicGeneratedCoils>()
@@ -764,21 +811,13 @@ mod tests {
     }
 
     fn drop_test_app() -> App {
-        let parsed = parse_coil_csv(SAMPLE_CSV).expect("sample CSV should parse");
-        let mut params = Params::default();
-        params.apply_meta(
-            parsed
-                .meta
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        );
-
         let mut app = App::new();
         app.add_message::<FileDragAndDrop>()
             .add_message::<CoilsChanged>()
-            .insert_resource(AppParams(params))
-            .insert_resource(Coils(parsed.coils))
-            .insert_resource(LoadedDesignInfo::csv("sample_coils.csv", 10))
+            .insert_resource(AppParams(Params::default()))
+            .insert_resource(Coils(CoilSet::default()))
+            .insert_resource(LoadedJsonDesigns::default())
+            .insert_resource(LoadedDesignInfo::none())
             .insert_resource(DesignLoadStatus::default())
             .insert_resource(DynamicGeneratedCoils::default())
             .insert_resource(Assets::<Mesh>::default())

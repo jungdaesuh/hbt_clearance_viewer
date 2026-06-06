@@ -22,8 +22,9 @@ use crate::camera::Orbit;
 use crate::csv_load::OpenDesignDialogRequest;
 use crate::materials::ClipMaterial;
 use crate::state::{
-    AppParams, CadDeviation, CadOverlayInfo, Clearance, ColorMode, CutawayMode, CutawayState,
-    DesignLoadSeverity, DesignLoadStatus, Group, GroupTag, Interference, LoadedDesignInfo,
+    AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils, CoilsChanged, ColorMode,
+    CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus, Group, GroupTag, Interference,
+    LoadedDesignEntityTag, LoadedDesignId, LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns,
     MachineMeshes, ViewMode,
 };
 
@@ -48,6 +49,7 @@ impl Plugin for UiPlugin {
                     hide_loading_overlay,
                     update_warning_banner,
                     update_design_load_target,
+                    sync_loaded_design_list,
                 ),
             );
     }
@@ -128,6 +130,7 @@ enum Action {
     ToggleSpin,
     ResetCamera,
     LoadDesign,
+    ToggleLoadedDesign(LoadedDesignId),
 }
 
 /// A draggable slider track; the action says which resource the `[0,1]` value drives.
@@ -179,6 +182,10 @@ struct WarningBanner;
 /// Marks the visible design-file drop/load target in the tools panel.
 #[derive(Component, Debug, Clone, Copy)]
 struct DesignLoadTargetText;
+
+/// Container whose children are rebuilt from [`LoadedJsonDesigns`].
+#[derive(Component, Debug, Clone, Copy)]
+struct LoadedDesignList;
 
 // --- Spawn -------------------------------------------------------------------
 
@@ -284,7 +291,6 @@ fn spawn_legend(commands: &mut Commands) {
     }
     add_caption(commands, panel, "CAD overlay");
     add_checkbox(commands, panel, Group::CadCoil);
-    add_checkbox(commands, panel, Group::GeneratedCoil);
 
     add_slider(
         commands,
@@ -424,6 +430,7 @@ fn spawn_tools(commands: &mut Commands) {
         .id();
 
     add_design_load_target(commands, panel);
+    add_loaded_design_list(commands, panel);
 
     let bar = commands
         .spawn(Node {
@@ -827,6 +834,22 @@ fn add_design_load_target(commands: &mut Commands, parent: Entity) {
         });
 }
 
+fn add_loaded_design_list(commands: &mut Commands, parent: Entity) {
+    add_caption(commands, parent, "Loaded JSON");
+    commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(3.0),
+                margin: UiRect::bottom(px(5.0)),
+                ..default()
+            },
+            LoadedDesignList,
+        ))
+        .insert(ChildOf(parent));
+}
+
 /// `Display::Flex` when the check glyph should be shown, `Display::None` otherwise.
 fn glyph_display(checked: bool) -> Display {
     if checked {
@@ -851,8 +874,19 @@ struct ClickCtx<'w, 's> {
     color: ResMut<'w, ColorMode>,
     cutaway: ResMut<'w, CutawayState>,
     orbit: ResMut<'w, Orbit>,
+    app_params: ResMut<'w, AppParams>,
+    coils: ResMut<'w, Coils>,
+    loaded_jsons: ResMut<'w, LoadedJsonDesigns>,
     design_load: MessageWriter<'w, OpenDesignDialogRequest>,
-    groups: Query<'w, 's, (&'static GroupTag, &'static mut Visibility)>,
+    coils_changed: MessageWriter<'w, CoilsChanged>,
+    visibility: ParamSet<
+        'w,
+        's,
+        (
+            Query<'w, 's, (&'static GroupTag, &'static mut Visibility)>,
+            Query<'w, 's, (&'static LoadedDesignEntityTag, &'static mut Visibility)>,
+        ),
+    >,
 }
 
 /// Build a click observer that applies `action`. A factory keeps every clickable
@@ -873,7 +907,7 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
         Action::SetColor(c) => *ctx.color = c,
         Action::SetCutaway(mode) => ctx.cutaway.mode = mode,
         Action::ToggleGroup(group) => {
-            for (tag, mut vis) in ctx.groups.iter_mut() {
+            for (tag, mut vis) in ctx.visibility.p0().iter_mut() {
                 if tag.0 == group {
                     *vis = match *vis {
                         Visibility::Hidden => Visibility::Inherited,
@@ -889,6 +923,23 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
         Action::ResetCamera => *ctx.orbit = Orbit::default(),
         Action::LoadDesign => {
             ctx.design_load.write(OpenDesignDialogRequest);
+        }
+        Action::ToggleLoadedDesign(id) => {
+            let Some(visible) = ctx.loaded_jsons.toggle_visible(id) else {
+                return;
+            };
+            for (tag, mut visibility) in ctx.visibility.p1().iter_mut() {
+                if tag.design_id == id {
+                    *visibility = if visible {
+                        Visibility::Inherited
+                    } else {
+                        Visibility::Hidden
+                    };
+                }
+            }
+            ctx.app_params.0 = ctx.loaded_jsons.active_params();
+            ctx.coils.0 = ctx.loaded_jsons.visible_coils();
+            ctx.coils_changed.write(CoilsChanged);
         }
     }
 }
@@ -1143,6 +1194,102 @@ fn update_design_load_target(
     }
 }
 
+fn sync_loaded_design_list(
+    mut commands: Commands,
+    loaded_jsons: Res<LoadedJsonDesigns>,
+    lists: Query<Entity, With<LoadedDesignList>>,
+) {
+    if !loaded_jsons.is_changed() {
+        return;
+    }
+    let Ok(list) = lists.single() else {
+        return;
+    };
+
+    commands.entity(list).despawn_related::<Children>();
+    if loaded_jsons.is_empty() {
+        commands
+            .spawn((
+                Text::new("No JSON loaded"),
+                TextFont {
+                    font_size: 11.0,
+                    ..default()
+                },
+                TextColor(DIM),
+            ))
+            .insert(ChildOf(list));
+        return;
+    }
+
+    for design in &loaded_jsons.designs {
+        add_loaded_design_row(&mut commands, list, design);
+    }
+}
+
+fn add_loaded_design_row(commands: &mut Commands, parent: Entity, design: &LoadedJsonDesign) {
+    let checked = design.visible;
+    let label = loaded_design_row_label(design);
+    commands
+        .spawn((
+            Button,
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(7.0),
+                padding: UiRect::all(px(3.0)),
+                border_radius: BorderRadius::all(px(6.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+        ))
+        .insert(ChildOf(parent))
+        .observe(on_action_click(Action::ToggleLoadedDesign(design.id)))
+        .with_children(|p| {
+            p.spawn((
+                Node {
+                    width: px(13.0),
+                    height: px(13.0),
+                    border: UiRect::all(px(1.0)),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(px(3.0)),
+                    ..default()
+                },
+                BorderColor::all(LINE),
+                BackgroundColor(CONTROL_BG),
+            ))
+            .with_children(|b| {
+                b.spawn((
+                    Text::new("x"),
+                    TextFont {
+                        font_size: 10.0,
+                        ..default()
+                    },
+                    TextColor(ACCENT),
+                    Node {
+                        display: glyph_display(checked),
+                        ..default()
+                    },
+                ));
+            });
+            p.spawn((
+                Text::new(label),
+                TextFont {
+                    font_size: 11.0,
+                    ..default()
+                },
+                TextColor(TXT),
+            ));
+        });
+}
+
+fn loaded_design_row_label(design: &LoadedJsonDesign) -> String {
+    format!(
+        "{}  {} coils",
+        design.info.source_name, design.info.coil_count
+    )
+}
+
 fn design_load_target_text(
     loaded_design: &LoadedDesignInfo,
     load_status: &DesignLoadStatus,
@@ -1211,6 +1358,7 @@ struct HudParams<'w, 's> {
     interference: Res<'w, Interference>,
     cad_deviation: Res<'w, CadDeviation>,
     cad_info: Res<'w, CadOverlayInfo>,
+    coils: Res<'w, Coils>,
     loaded_design: Res<'w, LoadedDesignInfo>,
     load_status: Res<'w, DesignLoadStatus>,
     params: Res<'w, AppParams>,
@@ -1223,6 +1371,22 @@ struct HudParams<'w, 's> {
 /// and the dot bands, and the swept-solid `Interference` (when present) appends a
 /// "TRUE interference" block with the real coil-coil / vessel / shell gaps.
 fn update_hud(mut hud_params: HudParams) {
+    if hud_params.coils.0.is_empty() {
+        let mut body = "No visible Boozer JSON design".to_string();
+        append_loaded_design(
+            &mut body,
+            &hud_params.loaded_design,
+            &hud_params.load_status,
+        );
+        if let Ok(mut text) = hud_params.hud.single_mut() {
+            text.0 = body;
+        }
+        for (_, mut bg) in hud_params.dots.iter_mut() {
+            bg.0 = DIM;
+        }
+        return;
+    }
+
     let c = &hud_params.clearance.0;
 
     let wall_suffix = if c.outboard_fits {

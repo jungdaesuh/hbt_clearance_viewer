@@ -7,8 +7,10 @@
 //! per-group in code (the asset carries no materials). Colours are sRGB hex.
 
 use bevy::prelude::*;
+#[cfg(test)]
+use hbt_clearance_core::parse_coil_csv;
 use hbt_clearance_core::{
-    compute, geom, parse_coil_csv, CadDeviationError, CadDeviationReport, ClearanceReport, CoilSet,
+    compute, geom, CadDeviationError, CadDeviationReport, ClearanceReport, Coil, CoilSet,
     InterferenceReport, Params,
 };
 use serde::Deserialize;
@@ -19,8 +21,9 @@ pub struct StatePlugin;
 
 impl Plugin for StatePlugin {
     fn build(&self, app: &mut App) {
-        let (params, coils, clearance) = default_dataset().into_resources();
-        let loaded_design = LoadedDesignInfo::csv("sample_coils.csv", coils.0.len());
+        let params = AppParams(Params::default());
+        let coils = Coils(CoilSet::default());
+        let clearance = Clearance(compute(&coils.0, &params.0));
         app.add_message::<CoilsChanged>()
             .init_resource::<ViewMode>()
             .init_resource::<ColorMode>()
@@ -28,9 +31,10 @@ impl Plugin for StatePlugin {
             .init_resource::<MachineMeshes>()
             .init_resource::<Interference>()
             .init_resource::<CadDeviation>()
+            .init_resource::<LoadedJsonDesigns>()
             .insert_resource(CadOverlayInfo::from_contract())
             .insert_resource(DesignLoadStatus::default())
-            .insert_resource(loaded_design)
+            .insert_resource(LoadedDesignInfo::none())
             .insert_resource(params)
             .insert_resource(coils)
             .insert_resource(clearance);
@@ -40,30 +44,20 @@ impl Plugin for StatePlugin {
 /// Bundled `sample_coils.csv`, parsed + its metadata overlaid onto `Params`, with
 /// the analytic clearance precomputed. Inlined at compile time so the default
 /// dataset is always available without a runtime asset round-trip.
+#[cfg(test)]
 const SAMPLE_CSV: &str = include_str!("../../../assets/sample_coils.csv");
 const FRAME_CONTRACT: &str = include_str!("../assets/frame_contract.json");
 
 /// Parse the bundled CSV, overlay its metadata, and compute the analytic report.
 /// A malformed bundle is a build-time invariant (the file ships with the crate),
 /// so a parse failure here is a programmer error and `expect` is the honest signal.
-fn default_dataset() -> DatasetBundle {
+#[cfg(test)]
+fn default_dataset() -> (Params, CoilSet, ClearanceReport) {
     let parsed = parse_coil_csv(SAMPLE_CSV).expect("bundled sample_coils.csv must parse");
     let mut params = Params::default();
     params.apply_meta(parsed.meta.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let report = compute(&parsed.coils, &params);
-    DatasetBundle {
-        params,
-        coils: parsed.coils,
-        report,
-    }
-}
-
-/// The three pieces of state that travel together so a CSV reload can swap them
-/// as a unit. `StatePlugin` unpacks this into the individual resources at startup.
-struct DatasetBundle {
-    params: Params,
-    coils: CoilSet,
-    report: ClearanceReport,
+    (params, parsed.coils, report)
 }
 
 // --- Components -------------------------------------------------------------
@@ -172,6 +166,24 @@ pub struct LoadedDesignInfo {
 }
 
 impl LoadedDesignInfo {
+    pub fn none() -> Self {
+        Self {
+            source_name: "No Boozer JSON loaded".to_string(),
+            source_kind: "none".to_string(),
+            coil_count: 0,
+            mesh_triangle_count: 0,
+            contract_family: None,
+            source_object_class: None,
+            conversion_mode: None,
+            source_sha256: None,
+            vacuum_lineage_ok: None,
+            finite_current_lineage_ok: None,
+            promotion_eligible: None,
+            validation_mean_mm: None,
+            validation_max_mm: None,
+        }
+    }
+
     pub fn csv(source_name: impl Into<String>, coil_count: usize) -> Self {
         Self {
             source_name: source_name.into(),
@@ -189,6 +201,94 @@ impl LoadedDesignInfo {
             validation_max_mm: None,
         }
     }
+}
+
+pub type LoadedDesignId = u64;
+
+/// A loaded Boozer render artifact kept independently so several JSON designs can
+/// be shown at once. `Coils` is rebuilt from the visible subset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedJsonDesign {
+    pub id: LoadedDesignId,
+    pub visible: bool,
+    pub info: LoadedDesignInfo,
+    pub params: Params,
+    pub coils: CoilSet,
+}
+
+/// Ordered list of Boozer JSON/viewer-sidecar designs available in the scene.
+#[derive(Resource, Debug, Clone, Default, PartialEq)]
+pub struct LoadedJsonDesigns {
+    next_id: LoadedDesignId,
+    pub designs: Vec<LoadedJsonDesign>,
+}
+
+impl LoadedJsonDesigns {
+    pub fn add(
+        &mut self,
+        info: LoadedDesignInfo,
+        params: Params,
+        coils: CoilSet,
+    ) -> LoadedDesignId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.designs.push(LoadedJsonDesign {
+            id,
+            visible: true,
+            info,
+            params,
+            coils,
+        });
+        id
+    }
+
+    pub fn set_visible(&mut self, id: LoadedDesignId, visible: bool) -> bool {
+        let Some(design) = self.designs.iter_mut().find(|design| design.id == id) else {
+            return false;
+        };
+        design.visible = visible;
+        true
+    }
+
+    pub fn toggle_visible(&mut self, id: LoadedDesignId) -> Option<bool> {
+        let design = self.designs.iter_mut().find(|design| design.id == id)?;
+        design.visible = !design.visible;
+        Some(design.visible)
+    }
+
+    pub fn active_params(&self) -> Params {
+        self.designs
+            .iter()
+            .rev()
+            .find(|design| design.visible)
+            .map(|design| design.params.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn visible_coils(&self) -> CoilSet {
+        let coils = self
+            .designs
+            .iter()
+            .filter(|design| design.visible)
+            .flat_map(|design| {
+                design.coils.iter().map(|coil| Coil {
+                    id: format!("json{}:{}", design.id + 1, coil.id),
+                    points: coil.points.clone(),
+                })
+            })
+            .collect();
+        CoilSet::from_coils(coils)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.designs.is_empty()
+    }
+}
+
+/// Tags render-artifact-generated meshes so per-design toggles can hide them.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadedDesignEntityTag {
+    pub design_id: LoadedDesignId,
 }
 
 /// Visible status for the most recent load attempt.
@@ -350,9 +450,13 @@ impl Group {
     }
 
     /// Whether the group is shown by default (HTML `on` flag; `false` for
-    /// `frame_pieces`, `sample`, and the new `banana_*` reference nodes).
+    /// `frame_pieces`, `sample`, the new `banana_*` reference nodes, and the
+    /// static generated overlay that is superseded by loaded Boozer JSON designs).
     pub fn default_visible(&self) -> bool {
-        !matches!(self, Group::FramePieces | Group::Sample | Group::Banana)
+        !matches!(
+            self,
+            Group::FramePieces | Group::Sample | Group::Banana | Group::GeneratedCoil
+        )
     }
 
     /// Convenience: the default `Visibility` for this group.
@@ -506,19 +610,6 @@ fn title_case(name: &str) -> String {
         .join(" ")
 }
 
-/// Helper used by `StatePlugin` to unpack the bundled dataset into the three
-/// individual resources at startup. Kept here so the field plumbing stays beside
-/// the resource definitions (SSOT).
-impl DatasetBundle {
-    fn into_resources(self) -> (AppParams, Coils, Clearance) {
-        (
-            AppParams(self.params),
-            Coils(self.coils),
-            Clearance(self.report),
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,9 +692,9 @@ mod tests {
 
     #[test]
     fn bundled_dataset_parses_and_computes() {
-        let bundle = default_dataset();
-        assert!(!bundle.coils.is_empty(), "sample CSV must yield coils");
-        assert!(bundle.report.cc_min.is_finite());
+        let (_, coils, report) = default_dataset();
+        assert!(!coils.is_empty(), "sample CSV must yield coils");
+        assert!(report.cc_min.is_finite());
     }
 
     #[test]
