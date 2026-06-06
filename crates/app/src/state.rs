@@ -11,7 +11,7 @@ use bevy::prelude::*;
 use hbt_clearance_core::parse_coil_csv;
 use hbt_clearance_core::{
     compute, geom, CadDeviationError, CadDeviationReport, ClearanceReport, Coil, CoilSet,
-    InterferenceReport, Params,
+    HardwareContact, InterferenceReport, Params,
 };
 use serde::Deserialize;
 
@@ -30,6 +30,7 @@ impl Plugin for StatePlugin {
             .init_resource::<CutawayState>()
             .init_resource::<MachineMeshes>()
             .init_resource::<Interference>()
+            .init_resource::<HardwareContacts>()
             .init_resource::<CadDeviation>()
             .init_resource::<ReportComputeStatus>()
             .init_resource::<LoadedJsonDesigns>()
@@ -119,6 +120,12 @@ pub struct MachineMeshes {
     pub shell: Option<geom::Mesh>,
     /// `banana_coil_1..10`, as separate named CAD STEP surfaces.
     pub cad_coils: Vec<(String, geom::Mesh)>,
+    /// Every static-hardware group (`Group::is_static_hardware`) merged into one
+    /// collision surface for the boolean coil↔hardware contact check. `None` until
+    /// the GLBs load. Distinct from `vessel`/`shell` (kept for the existing
+    /// interference report); this is the combined target the contact-coloring pass
+    /// tests loaded coils against.
+    pub hardware: Option<geom::Mesh>,
 }
 
 impl MachineMeshes {
@@ -133,6 +140,14 @@ impl MachineMeshes {
 /// the first recompute runs.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct Interference(pub Option<InterferenceReport>);
+
+/// Per-coil boolean coil↔hardware overlap for the current coils, recomputed on the
+/// async report path. `None` until the first report runs and reset to `None` while a
+/// recompute is pending, mirroring `Interference`/`CadDeviation`. Each entry's
+/// `coil` is a scene coil id (`json{N}:…` for loaded designs); the contact-coloring
+/// pass reds any coil with `overlapping == true`.
+#[derive(Resource, Debug, Clone, Default)]
+pub struct HardwareContacts(pub Option<Vec<HardwareContact>>);
 
 /// Centerline-to-CAD STEP surface deviation for the current coils. `None` until
 /// the CAD banana GLB is loaded and harvested for the current coil set.
@@ -280,7 +295,7 @@ impl LoadedJsonDesigns {
             .filter(|design| design.visible)
             .flat_map(|design| {
                 design.coils.iter().map(|coil| Coil {
-                    id: format!("json{}:{}", design.id + 1, coil.id),
+                    id: scene_coil_id(design.id, &coil.id),
                     points: coil.points.clone(),
                 })
             })
@@ -291,6 +306,22 @@ impl LoadedJsonDesigns {
     pub fn is_empty(&self) -> bool {
         self.designs.is_empty()
     }
+}
+
+/// Scene-unique coil id for a loaded design's coil: `json{design_id + 1}:{coil_id}`.
+/// The `+1` keeps designs human-1-indexed in the visible id. SSOT for the id scheme
+/// that `visible_coils` emits and [`design_id_of_scene_coil`] parses back, so the
+/// hardware-contact rollup and the coil-coloring pass agree on the format.
+pub fn scene_coil_id(design_id: LoadedDesignId, coil_id: &str) -> String {
+    format!("json{}:{}", design_id + 1, coil_id)
+}
+
+/// Recover the `LoadedDesignId` from a scene coil id produced by [`scene_coil_id`].
+/// Returns `None` for ids not in that scheme (e.g. raw CSV coil ids), so callers
+/// naturally skip non-design coils.
+pub fn design_id_of_scene_coil(id: &str) -> Option<LoadedDesignId> {
+    let n: LoadedDesignId = id.strip_prefix("json")?.split_once(':')?.0.parse().ok()?;
+    n.checked_sub(1)
 }
 
 /// Tags render-artifact-generated meshes so per-design toggles can hide them.
@@ -474,6 +505,14 @@ impl Group {
         } else {
             Visibility::Hidden
         }
+    }
+
+    /// Whether this group is static machine hardware that loaded coils must not
+    /// collide with — every group except the two coil-overlay layers (`CadCoil`,
+    /// the yellow CAD reference, and `GeneratedCoil`, the sim overlay). SSOT for the
+    /// harvest inclusion set the contact check builds its target surface from.
+    pub fn is_static_hardware(&self) -> bool {
+        !matches!(self, Group::CadCoil | Group::GeneratedCoil)
     }
 
     /// Per-group `StandardMaterial`, ported from the HTML `GROUPS` table. Defaults
@@ -696,6 +735,34 @@ mod tests {
         assert_eq!(nice_label("remc_mid_chamber"), "REMC mid-chamber");
         assert_eq!(nice_label("frame_piece_body1"), "Frame piece - body 1");
         assert_eq!(nice_label("some_new_part"), "Some New Part");
+    }
+
+    #[test]
+    fn is_static_hardware_excludes_only_coil_overlay_layers() {
+        // Every group is a hardware target except the two coil-overlay layers.
+        for group in Group::ALL {
+            let expected = !matches!(group, Group::CadCoil | Group::GeneratedCoil);
+            assert_eq!(
+                group.is_static_hardware(),
+                expected,
+                "{group:?} hardware classification"
+            );
+        }
+        assert!(!Group::CadCoil.is_static_hardware());
+        assert!(!Group::GeneratedCoil.is_static_hardware());
+        assert!(Group::Banana.is_static_hardware());
+    }
+
+    #[test]
+    fn scene_coil_id_round_trips_to_design_id() {
+        // `visible_coils` emits json{design_id+1}:{coil}; the rollup recovers it.
+        assert_eq!(scene_coil_id(0, "banana_001"), "json1:banana_001");
+        assert_eq!(scene_coil_id(4, "c"), "json5:c");
+        assert_eq!(design_id_of_scene_coil("json1:banana_001"), Some(0));
+        assert_eq!(design_id_of_scene_coil("json5:c"), Some(4));
+        // Raw CSV ids carry no design prefix, so the rollup skips them.
+        assert_eq!(design_id_of_scene_coil("banana_001"), None);
+        assert_eq!(design_id_of_scene_coil("json:notanumber"), None);
     }
 
     #[test]

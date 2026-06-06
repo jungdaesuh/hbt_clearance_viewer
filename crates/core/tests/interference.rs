@@ -13,7 +13,9 @@
 //!    new capability), so these bands are generous but meaningful; the actual
 //!    values are printed with `eprintln!` (visible under `--nocapture`).
 
-use hbt_clearance_core::{interference, CadDeviationError, Coil, CoilSet, Mesh, Params};
+use hbt_clearance_core::{
+    hardware_contacts, interference, CadDeviationError, Coil, CoilSet, Mesh, Params,
+};
 
 // ---------------------------------------------------------------------------
 // Asset-free unit fixtures.
@@ -137,6 +139,77 @@ mod parry_probe {
     }
 }
 
+/// `hardware_contacts` is the boolean contact-coloring query: each coil's as-built
+/// U-channel vs one merged hardware surface. These asset-free fixtures pin the
+/// per-coil overlap verdict (a U-channel crossing a cube face overlaps; one far
+/// away does not) without an external GLB.
+mod hardware_contact_probe {
+    use hbt_clearance_core::{hardware_contacts, Coil, CoilSet, Params};
+
+    use super::cube;
+
+    /// A short straight coil centerline along x, centered at `cx` (y = z = 0.5).
+    fn coil_along_x(id: &str, cx: f64) -> Coil {
+        Coil {
+            id: id.to_string(),
+            points: vec![[cx - 0.1, 0.5, 0.5], [cx, 0.5, 0.5], [cx + 0.1, 0.5, 0.5]],
+        }
+    }
+
+    #[test]
+    fn coil_crossing_hardware_face_overlaps() {
+        // Unit cube spanning [0,1]^3; the coil centerline crosses its +x face (x=1).
+        let hardware = cube([0.0, 0.0, 0.0], 1.0);
+        let coils = CoilSet::from_coils(vec![coil_along_x("json1:binder", 1.0)]);
+
+        let report = hardware_contacts(&coils, &Params::default(), &hardware);
+
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].coil, "json1:binder");
+        assert!(
+            report[0].overlapping,
+            "a U-channel crossing the cube face must overlap"
+        );
+    }
+
+    #[test]
+    fn coil_clear_of_hardware_does_not_overlap() {
+        let hardware = cube([0.0, 0.0, 0.0], 1.0);
+        // 10 m away on +x: the U-channel cannot reach the cube.
+        let coils = CoilSet::from_coils(vec![coil_along_x("json1:clear", 11.0)]);
+
+        let report = hardware_contacts(&coils, &Params::default(), &hardware);
+
+        assert_eq!(report.len(), 1);
+        assert!(
+            !report[0].overlapping,
+            "a coil 10 m clear of the cube must not overlap"
+        );
+    }
+
+    #[test]
+    fn per_coil_verdicts_are_independent() {
+        let hardware = cube([0.0, 0.0, 0.0], 1.0);
+        let coils = CoilSet::from_coils(vec![
+            coil_along_x("json1:binder", 1.0),
+            coil_along_x("json2:clear", 11.0),
+        ]);
+
+        let report = hardware_contacts(&coils, &Params::default(), &hardware);
+
+        let binder = report
+            .iter()
+            .find(|c| c.coil == "json1:binder")
+            .expect("binder present");
+        let clear = report
+            .iter()
+            .find(|c| c.coil == "json2:clear")
+            .expect("clear coil present");
+        assert!(binder.overlapping, "binder must overlap");
+        assert!(!clear.overlapping, "clear coil must not overlap");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GLB integration sanity (uses the `gltf` dev-dependency).
 // ---------------------------------------------------------------------------
@@ -190,6 +263,23 @@ fn append_node_meshes(
     for child in node.children() {
         append_node_meshes(&child, world, buffers, out);
     }
+}
+
+/// Merge *every* mesh in the document into one surface (world frame). For the
+/// assembly GLB this reproduces the app's combined static-hardware surface: all 23
+/// assembly nodes map to hardware groups (no `CadCoil`/`GeneratedCoil` ship here),
+/// so `Group::is_static_hardware` would accept every one.
+fn extract_all_meshes(document: &gltf::Document, buffers: &[gltf::buffer::Data]) -> Mesh {
+    let mut out = Mesh {
+        positions: Vec::new(),
+        indices: Vec::new(),
+    };
+    let scene = document.default_scene().expect("default scene");
+    for node in scene.nodes() {
+        append_node_meshes(&node, glam::Mat4::IDENTITY, buffers, &mut out);
+    }
+    assert!(!out.positions.is_empty(), "no hardware vertices extracted");
+    out
 }
 
 /// Extract and merge the named meshes into a single [`Mesh`] (world frame).
@@ -562,4 +652,30 @@ fn interference_on_designed_set_is_clear_and_physical() {
             );
         }
     }
+}
+
+#[test]
+fn hardware_contacts_flag_vessel_binding_coils() {
+    // The boolean contact-coloring query against the *combined* static-hardware
+    // surface (the whole assembly), on the golden coils. The as-built U-channels
+    // bind the tight vessel inner wall (see `interference_on_designed_set_*`'s
+    // vessel binders), so the merged hardware — which includes the vessel — must
+    // flag at least one coil as touching, with exactly one verdict per coil.
+    let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
+    let hardware = extract_all_meshes(&document, &buffers);
+    let coils: CoilSet = serde_json::from_str(COILS_JSON).expect("golden coils.json");
+    assert_eq!(coils.len(), 10, "golden set has 10 coils");
+
+    let contacts = hardware_contacts(&coils, &Params::default(), &hardware);
+
+    assert_eq!(contacts.len(), 10, "one verdict per golden coil");
+    for (coil, contact) in coils.iter().zip(&contacts) {
+        assert_eq!(contact.coil, coil.id, "verdicts stay in coil order");
+    }
+    let hits = contacts.iter().filter(|c| c.overlapping).count();
+    eprintln!("hardware_contacts: {hits}/10 golden coils touch static hardware");
+    assert!(
+        hits > 0,
+        "as-built brackets binding the vessel inner wall must report hardware contact"
+    );
 }

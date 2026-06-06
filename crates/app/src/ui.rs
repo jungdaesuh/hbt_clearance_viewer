@@ -22,10 +22,11 @@ use crate::camera::Orbit;
 use crate::csv_load::OpenDesignDialogRequest;
 use crate::materials::ClipMaterial;
 use crate::state::{
-    AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils, CoilsChanged, ColorMode,
-    CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus, Group, GroupTag, Interference,
-    LoadedDesignEntityTag, LoadedDesignId, LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns,
-    MachineMeshes, ReportComputeStatus, ViewMode,
+    design_id_of_scene_coil, AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils,
+    CoilsChanged, ColorMode, CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus,
+    Group, GroupTag, HardwareContacts, Interference, LoadedDesignEntityTag, LoadedDesignId,
+    LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns, MachineMeshes, ReportComputeStatus,
+    ViewMode,
 };
 
 /// Installs the UI: one startup spawn of the whole tree, plus the per-frame
@@ -1203,9 +1204,12 @@ fn update_design_load_target(
 fn sync_loaded_design_list(
     mut commands: Commands,
     loaded_jsons: Res<LoadedJsonDesigns>,
+    hardware: Res<HardwareContacts>,
     lists: Query<Entity, With<LoadedDesignList>>,
 ) {
-    if !loaded_jsons.is_changed() {
+    // Rebuild on design changes and when the contact report lands/clears, so each
+    // row's hardware-contact badge stays live with the async check.
+    if !loaded_jsons.is_changed() && !hardware.is_changed() {
         return;
     }
     let Ok(list) = lists.single() else {
@@ -1228,11 +1232,33 @@ fn sync_loaded_design_list(
     }
 
     for design in &loaded_jsons.designs {
-        add_loaded_design_row(&mut commands, list, design);
+        add_loaded_design_row(
+            &mut commands,
+            list,
+            design,
+            design_contact_count(&hardware, design.id),
+        );
     }
 }
 
-fn add_loaded_design_row(commands: &mut Commands, parent: Entity, design: &LoadedJsonDesign) {
+/// Number of this design's coils touching static hardware in the latest report, or
+/// `None` while no report has been computed (so the row shows no badge yet rather
+/// than a misleading "clear").
+fn design_contact_count(hardware: &HardwareContacts, design_id: LoadedDesignId) -> Option<usize> {
+    hardware.0.as_ref().map(|contacts| {
+        contacts
+            .iter()
+            .filter(|c| c.overlapping && design_id_of_scene_coil(&c.coil) == Some(design_id))
+            .count()
+    })
+}
+
+fn add_loaded_design_row(
+    commands: &mut Commands,
+    parent: Entity,
+    design: &LoadedJsonDesign,
+    contact: Option<usize>,
+) {
     let checked = design.visible;
     let label = loaded_design_row_label(design);
     commands
@@ -1286,6 +1312,24 @@ fn add_loaded_design_row(commands: &mut Commands, parent: Entity, design: &Loade
                 },
                 TextColor(TXT),
             ));
+            // Hardware-contact badge: red `● N hit` when any of this design's coils
+            // touch hardware, dim `clear` once a report exists with no contact, and
+            // nothing while the first report is still computing.
+            if let Some(count) = contact {
+                let (text, color) = if count > 0 {
+                    (format!("● {count} hit"), BAD)
+                } else {
+                    ("clear".to_string(), DIM)
+                };
+                p.spawn((
+                    Text::new(text),
+                    TextFont {
+                        font_size: 11.0,
+                        ..default()
+                    },
+                    TextColor(color),
+                ));
+            }
         });
 }
 
@@ -1557,6 +1601,31 @@ fn pass_fail(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hbt_clearance_core::HardwareContact;
+
+    #[test]
+    fn design_contact_count_rolls_up_overlapping_coils_per_design() {
+        let contact = |coil: &str, overlapping| HardwareContact {
+            coil: coil.to_string(),
+            overlapping,
+        };
+        // design 0 -> json1:, design 1 -> json2: (scene_coil_id is design.id + 1).
+        let report = HardwareContacts(Some(vec![
+            contact("json1:a", true),    // design 0, hit
+            contact("json1:b", false),   // design 0, clear (must not count)
+            contact("json1:c", true),    // design 0, hit
+            contact("json2:a", true),    // design 1, hit (must not bleed into design 0)
+            contact("plaincsvid", true), // no design prefix → ignored
+        ]));
+
+        // Only this design's overlapping coils are counted.
+        assert_eq!(design_contact_count(&report, 0), Some(2));
+        assert_eq!(design_contact_count(&report, 1), Some(1));
+        // A design with no entries reports a computed-but-clear zero, not None.
+        assert_eq!(design_contact_count(&report, 7), Some(0));
+        // No report computed yet → None (row shows no badge, not a false "clear").
+        assert_eq!(design_contact_count(&HardwareContacts(None), 0), None);
+    }
 
     #[test]
     fn design_load_target_default_names_supported_inputs() {

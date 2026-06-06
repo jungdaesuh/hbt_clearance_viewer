@@ -98,6 +98,17 @@ pub struct StructureContact {
     pub contact: Contact,
 }
 
+/// Per-coil boolean overlap of one coil's as-built U-channel against the combined
+/// static-hardware surface. Boolean only — the cheap "does it touch?" signal for
+/// hardware-contact coloring; carries no `gap_mm`/witness (see [`hardware_contacts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwareContact {
+    /// Scene coil id (matches the coil id the app renders and tags).
+    pub coil: String,
+    /// `true` iff this coil's U-channel intersects the hardware surface.
+    pub overlapping: bool,
+}
+
 /// Full surface-to-surface interference report; every distance in **mm**.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InterferenceReport {
@@ -266,6 +277,25 @@ fn contact_between(a: &TriMesh, b: &TriMesh) -> Contact {
     }
 }
 
+/// Build one as-built U-channel [`TriMesh`] per coil (via [`u_channel_from_params`]),
+/// tagged with the coil id. Shared by [`interference`] and [`hardware_contacts`] so
+/// both check the exact same swept-solid geometry.
+///
+/// # Panics
+/// If a coil U-channel fails [`TriMesh`] construction. The U-channels come from the
+/// golden-pinned [`u_channel_from_params`], which always emits a closed manifold, so
+/// this only fires on a genuinely degenerate coil.
+fn coil_trimeshes(coils: &CoilSet, params: &Params) -> Vec<(String, TriMesh)> {
+    coils
+        .iter()
+        .map(|c| {
+            let tm = trimesh_from_mesh(&u_channel_from_params(&c.points, params))
+                .unwrap_or_else(|e| panic!("U-channel TriMesh for coil {}: {e:?}", c.id));
+            (c.id.clone(), tm)
+        })
+        .collect()
+}
+
 /// True surface-to-surface interference for `coils` against the supplied machine
 /// structures, all in **millimetres** out / **metres** in.
 ///
@@ -287,14 +317,7 @@ pub fn interference(
     vessel: &geom::Mesh,
     shell: &geom::Mesh,
 ) -> InterferenceReport {
-    let coil_meshes: Vec<(String, TriMesh)> = coils
-        .iter()
-        .map(|c| {
-            let tm = trimesh_from_mesh(&u_channel_from_params(&c.points, params))
-                .unwrap_or_else(|e| panic!("U-channel TriMesh for coil {}: {e:?}", c.id));
-            (c.id.clone(), tm)
-        })
-        .collect();
+    let coil_meshes = coil_trimeshes(coils, params);
 
     let vessel_tm = trimesh_from_mesh(vessel).unwrap_or_else(|e| panic!("vessel TriMesh: {e:?}"));
     let shell_tm = trimesh_from_mesh(shell).unwrap_or_else(|e| panic!("shell TriMesh: {e:?}"));
@@ -350,6 +373,35 @@ pub fn interference(
         vessel_min_mm,
         shell_min_mm,
     }
+}
+
+/// Per-coil boolean overlap of each coil against the combined static-hardware
+/// surface, all in the shared metre frame. Boolean only: it asks parry for an
+/// intersection test (no distance, no closest-points), so it is markedly cheaper
+/// than [`interference`] over the large merged hardware mesh and answers exactly the
+/// contact-coloring question "does this coil touch hardware?".
+///
+/// The `coils` + `params` are the same inputs [`interference`] uses, so the checked
+/// U-channels match what the app renders.
+///
+/// # Panics
+/// If a coil U-channel or the `hardware` mesh fails [`TriMesh`] construction.
+pub fn hardware_contacts(
+    coils: &CoilSet,
+    params: &Params,
+    hardware: &geom::Mesh,
+) -> Vec<HardwareContact> {
+    let id = Pose::IDENTITY;
+    let hardware_tm =
+        trimesh_from_mesh(hardware).unwrap_or_else(|e| panic!("hardware TriMesh: {e:?}"));
+    coil_trimeshes(coils, params)
+        .into_iter()
+        .map(|(coil, tm)| {
+            let overlapping = query::intersection_test(&id, &tm, &id, &hardware_tm)
+                .expect("trimesh↔trimesh intersection_test is supported by the default dispatcher");
+            HardwareContact { coil, overlapping }
+        })
+        .collect()
 }
 
 /// Centerline-to-surface deviation between the loaded simsopt coil centerlines and
