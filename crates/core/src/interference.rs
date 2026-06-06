@@ -451,6 +451,7 @@ pub fn cad_surface_deviation(
 }
 
 fn numeric_coil_id(id: &str) -> Option<u32> {
+    let id = id.rsplit_once(':').map_or(id, |(_, suffix)| suffix);
     id.strip_prefix("banana_coil_")
         .or_else(|| id.strip_prefix("banana_"))
         .unwrap_or(id)
