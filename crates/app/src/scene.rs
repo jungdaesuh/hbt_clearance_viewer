@@ -28,6 +28,7 @@ use hbt_clearance_core::{
     cad_surface_deviation, compute, geom, hardware_contacts, interference, CadDeviationError,
     CadDeviationReport, HardwareContact, InterferenceReport,
 };
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Spawns the Z-up→Y-up `MachineRoot` and kicks off the GLB load at startup, then
@@ -184,12 +185,19 @@ fn spawn_machine_when_loaded(
         vessel,
         shell,
         cad_coils,
-        hardware,
+        mut hardware,
     } = harvested;
     machine_meshes.vessel = vessel.into_mesh();
     machine_meshes.shell = shell.into_mesh();
     machine_meshes.cad_coils = cad_coils;
-    machine_meshes.hardware = hardware.into_mesh();
+    // Per-group contact targets in `Group::ALL` order (deterministic labels).
+    machine_meshes.hardware = Group::ALL
+        .into_iter()
+        .filter_map(|group| {
+            let mesh = hardware.remove(&group)?.into_mesh()?;
+            Some((group.label().to_string(), mesh))
+        })
+        .collect();
 
     machine.spawned = true;
     info!(
@@ -237,13 +245,17 @@ fn spawn_gltf_nodes(
 
         for primitive in &gltf_mesh.primitives {
             // Harvest triangles in the physical frame (node transform only). The
-            // combined `hardware` surface takes every static-hardware group by
+            // per-group `hardware` surfaces take every static-hardware group by
             // membership (not `HarvestKind`), so `Group::Banana` is captured from
             // whichever GLB carries it; `vessel`/`shell` keep their own surfaces for
             // the existing interference report.
             if group.is_static_hardware() {
                 if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
-                    harvested.hardware.add(mesh, &node.transform);
+                    harvested
+                        .hardware
+                        .entry(group)
+                        .or_default()
+                        .add(mesh, &node.transform);
                 }
             }
             match group {
@@ -295,10 +307,11 @@ struct MeshHarvest {
     vessel: MeshAccum,
     shell: MeshAccum,
     cad_coils: Vec<(String, geom::Mesh)>,
-    /// Every static-hardware node merged into one surface, the coil↔hardware
-    /// contact target. Accumulated across all GLBs by group membership, so
-    /// `Group::Banana` is captured wherever it ships.
-    hardware: MeshAccum,
+    /// One surface per static-hardware group — the coil↔hardware contact targets.
+    /// Accumulated across all GLBs by group membership, so `Group::Banana` is
+    /// captured wherever it ships; the per-group split lets the contact report
+    /// name which hardware a coil touches.
+    hardware: HashMap<Group, MeshAccum>,
 }
 
 /// Recompute the clearance + interference reports. Runs the analytic clearance
@@ -394,6 +407,20 @@ fn drain_report_worker(
         result.job_id,
         result.elapsed.as_secs_f64()
     );
+    if let Some(contacts) = &hardware_contacts.0 {
+        let hits = contacts.iter().filter(|c| c.overlapping()).count();
+        info!(
+            "hardware contacts: {hits}/{} coils touch static hardware",
+            contacts.len()
+        );
+        for contact in contacts.iter().filter(|c| c.overlapping()) {
+            info!(
+                "  {} touches: {}",
+                contact.coil,
+                contact.touching.join(", ")
+            );
+        }
+    }
 }
 
 fn start_report_job(
@@ -428,9 +455,11 @@ fn start_report_job(
         } else {
             Some(cad_surface_deviation(&coils, &cad_coils))
         };
-        let hw_contacts = hardware
-            .as_ref()
-            .map(|hw| hardware_contacts(&coils, &params, hw));
+        let hw_contacts = if hardware.is_empty() {
+            None
+        } else {
+            Some(hardware_contacts(&coils, &params, &hardware))
+        };
         ReportComputeResult {
             job_id,
             elapsed: started_at.elapsed(),
@@ -532,7 +561,10 @@ mod tests {
                 cad_coils: vec![("banana_coil_1".to_string(), cube_mesh([0.0, 0.0, 0.0], 1.0))],
                 // Hardware face at x=0.55 cuts across the coil's [0.5,0.6] span, so
                 // the as-built U-channel crosses it → a real `overlapping` verdict.
-                hardware: Some(cube_mesh([0.75, 0.5, 0.0], 0.2)),
+                hardware: vec![(
+                    "test hardware".to_string(),
+                    cube_mesh([0.75, 0.5, 0.0], 0.2),
+                )],
             })
             .add_systems(PreUpdate, recompute_reports);
 
@@ -560,15 +592,17 @@ mod tests {
         ));
 
         // The contact pass ran on the async path and produced a per-coil verdict:
-        // this coil's U-channel crosses the hardware face, so it reports overlap.
+        // this coil's U-channel crosses the hardware face, so it reports overlap
+        // and names the touched target.
         let contacts = app.world().resource::<HardwareContacts>();
         let contacts = contacts.0.as_ref().expect("hardware contacts computed");
         assert_eq!(contacts.len(), 1);
         assert_eq!(contacts[0].coil, "banana_001");
         assert!(
-            contacts[0].overlapping,
+            contacts[0].overlapping(),
             "coil crossing the hardware face must report contact"
         );
+        assert_eq!(contacts[0].touching, vec!["test hardware".to_string()]);
     }
 
     fn cube_mesh(center: [f32; 3], half: f32) -> geom::Mesh {

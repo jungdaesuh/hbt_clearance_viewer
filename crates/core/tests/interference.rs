@@ -159,7 +159,7 @@ mod hardware_contact_probe {
     #[test]
     fn coil_crossing_hardware_face_overlaps() {
         // Unit cube spanning [0,1]^3; the coil centerline crosses its +x face (x=1).
-        let hardware = cube([0.0, 0.0, 0.0], 1.0);
+        let hardware = vec![("cube".to_string(), cube([0.0, 0.0, 0.0], 1.0))];
         let coils = CoilSet::from_coils(vec![coil_along_x("json1:binder", 1.0)]);
 
         let report = hardware_contacts(&coils, &Params::default(), &hardware);
@@ -167,14 +167,19 @@ mod hardware_contact_probe {
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].coil, "json1:binder");
         assert!(
-            report[0].overlapping,
+            report[0].overlapping(),
             "a U-channel crossing the cube face must overlap"
+        );
+        assert_eq!(
+            report[0].touching,
+            vec!["cube".to_string()],
+            "the touched target is named"
         );
     }
 
     #[test]
     fn coil_clear_of_hardware_does_not_overlap() {
-        let hardware = cube([0.0, 0.0, 0.0], 1.0);
+        let hardware = vec![("cube".to_string(), cube([0.0, 0.0, 0.0], 1.0))];
         // 10 m away on +x: the U-channel cannot reach the cube.
         let coils = CoilSet::from_coils(vec![coil_along_x("json1:clear", 11.0)]);
 
@@ -182,14 +187,20 @@ mod hardware_contact_probe {
 
         assert_eq!(report.len(), 1);
         assert!(
-            !report[0].overlapping,
+            !report[0].overlapping(),
             "a coil 10 m clear of the cube must not overlap"
         );
+        assert!(report[0].touching.is_empty(), "no target is named");
     }
 
     #[test]
-    fn per_coil_verdicts_are_independent() {
-        let hardware = cube([0.0, 0.0, 0.0], 1.0);
+    fn per_coil_verdicts_name_the_touched_target() {
+        // Two named targets: the coil crosses cube_a's face only, so exactly one
+        // target is named — proving the per-target breakdown, not just the boolean.
+        let hardware = vec![
+            ("cube_a".to_string(), cube([0.0, 0.0, 0.0], 1.0)),
+            ("cube_b".to_string(), cube([20.0, 0.0, 0.0], 1.0)),
+        ];
         let coils = CoilSet::from_coils(vec![
             coil_along_x("json1:binder", 1.0),
             coil_along_x("json2:clear", 11.0),
@@ -205,8 +216,12 @@ mod hardware_contact_probe {
             .iter()
             .find(|c| c.coil == "json2:clear")
             .expect("clear coil present");
-        assert!(binder.overlapping, "binder must overlap");
-        assert!(!clear.overlapping, "clear coil must not overlap");
+        assert_eq!(
+            binder.touching,
+            vec!["cube_a".to_string()],
+            "binder touches exactly cube_a"
+        );
+        assert!(!clear.overlapping(), "clear coil must not overlap");
     }
 }
 
@@ -656,13 +671,22 @@ fn interference_on_designed_set_is_clear_and_physical() {
 
 #[test]
 fn hardware_contacts_flag_vessel_binding_coils() {
-    // The boolean contact-coloring query against the *combined* static-hardware
-    // surface (the whole assembly), on the golden coils. The as-built U-channels
-    // bind the tight vessel inner wall (see `interference_on_designed_set_*`'s
-    // vessel binders), so the merged hardware — which includes the vessel — must
-    // flag at least one coil as touching, with exactly one verdict per coil.
+    // The boolean contact-triage query against the assembly's static hardware on
+    // the golden coils, split into the vessel target vs everything else. The
+    // as-built U-channels bind the tight vessel inner wall (see
+    // `interference_on_designed_set_*`'s vessel binders), so the vessel target must
+    // be named for at least one coil, with exactly one verdict per coil.
     let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
-    let hardware = extract_all_meshes(&document, &buffers);
+    let vessel = extract_meshes(
+        &document,
+        &buffers,
+        &["vessel_large_ports", "vessel_small_ports"],
+    );
+    let rest = extract_all_meshes(&document, &buffers);
+    let hardware = vec![
+        ("vessel".to_string(), vessel),
+        ("assembly".to_string(), rest),
+    ];
     let coils: CoilSet = serde_json::from_str(COILS_JSON).expect("golden coils.json");
     assert_eq!(coils.len(), 10, "golden set has 10 coils");
 
@@ -672,10 +696,16 @@ fn hardware_contacts_flag_vessel_binding_coils() {
     for (coil, contact) in coils.iter().zip(&contacts) {
         assert_eq!(contact.coil, coil.id, "verdicts stay in coil order");
     }
-    let hits = contacts.iter().filter(|c| c.overlapping).count();
-    eprintln!("hardware_contacts: {hits}/10 golden coils touch static hardware");
+    let hits = contacts.iter().filter(|c| c.overlapping()).count();
+    let vessel_hits = contacts
+        .iter()
+        .filter(|c| c.touching.iter().any(|t| t == "vessel"))
+        .count();
+    eprintln!(
+        "hardware_contacts: {hits}/10 golden coils touch static hardware ({vessel_hits} touch the vessel)"
+    );
     assert!(
-        hits > 0,
-        "as-built brackets binding the vessel inner wall must report hardware contact"
+        vessel_hits > 0,
+        "as-built brackets binding the vessel inner wall must name the vessel target"
     );
 }

@@ -20,8 +20,8 @@ use hbt_clearance_core::{Coil, Status};
 
 use crate::materials::{clip_material, ClipMaterial};
 use crate::state::{
-    AppParams, Clearance, CoilKind, CoilTag, Coils, CoilsChanged, ColorMode, HardwareContacts,
-    MachineRoot, ViewMode,
+    hardware_contact_emissive, hardware_contact_red, AppParams, Clearance, CoilKind, CoilTag,
+    Coils, CoilsChanged, ColorMode, HardwareContacts, MachineRoot, ViewMode,
 };
 
 /// Spawns the coil tubes + frames under `MachineRoot`, keeps their visibility and
@@ -207,8 +207,9 @@ fn apply_view(mode: Res<ViewMode>, mut coils: Query<(&CoilTag, &mut Visibility)>
 /// Recolour every coil's tube + frame material in place (HTML `applyColor`):
 /// `Pair` colours tubes by ±pair group and frames neutral grey; `Clearance`
 /// colours both tube and frame by the coil's red/amber/green status. A coil
-/// touching static hardware overrides both modes to red (see
-/// [`coil_contacts_hardware`]).
+/// touching static hardware overrides both modes with the emissive alarm red
+/// (see [`coil_contacts_hardware`]) — the glow is what distinguishes contact
+/// from the non-emissive pair-palette red and clearance red.
 fn apply_color(
     mode: Res<ColorMode>,
     coils: Res<Coils>,
@@ -223,20 +224,24 @@ fn apply_color(
         let Some(material) = materials.get_mut(&handle.0) else {
             continue;
         };
-        // Hardware contact is the top-priority signal: a coil whose as-built
-        // U-channel touches static hardware is red regardless of colour mode.
-        let hex = if coil_contacts_hardware(&hardware, &tag.id) {
-            STATUS_RED
+        // Hardware contact is the top-priority signal, regardless of colour mode.
+        let contacting = coil_contacts_hardware(&hardware, &tag.id);
+        material.base.base_color = if contacting {
+            hardware_contact_red()
         } else {
-            match *mode {
+            srgb_hex(match *mode {
                 ColorMode::Pair => match tag.kind {
                     CoilKind::Tube => pair_color(&pair, &tag.id),
                     CoilKind::Frame => FRAME_GREY,
                 },
                 ColorMode::Clearance => status_color(status_of(&clearance, &tag.id)),
-            }
+            })
         };
-        material.base.base_color = srgb_hex(hex);
+        material.base.emissive = if contacting {
+            hardware_contact_emissive()
+        } else {
+            LinearRgba::BLACK
+        };
     }
 }
 
@@ -247,7 +252,7 @@ fn coil_contacts_hardware(hardware: &HardwareContacts, id: &str) -> bool {
     hardware
         .0
         .as_ref()
-        .is_some_and(|contacts| contacts.iter().any(|c| c.overlapping && c.coil == id))
+        .is_some_and(|contacts| contacts.iter().any(|c| c.overlapping() && c.coil == id))
 }
 
 /// The HTML `pairColors`: group coils by |circular-mean φ| (φ = atan2(y, x)),
@@ -429,17 +434,17 @@ mod tests {
     fn coil_contacts_hardware_gates_the_red_override() {
         use hbt_clearance_core::HardwareContact;
 
-        let contact = |coil: &str, overlapping| HardwareContact {
+        let contact = |coil: &str, touching: &[&str]| HardwareContact {
             coil: coil.to_string(),
-            overlapping,
+            touching: touching.iter().map(|t| t.to_string()).collect(),
         };
 
         // Not computed yet (or reset while a recompute is pending) → no override.
         assert!(!coil_contacts_hardware(&HardwareContacts(None), "json1:c1"));
 
         let report = HardwareContacts(Some(vec![
-            contact("json1:c1", true),
-            contact("json1:c2", false),
+            contact("json1:c1", &["Vacuum vessel"]),
+            contact("json1:c2", &[]),
         ]));
         // Only an overlapping entry whose id matches reds the coil.
         assert!(coil_contacts_hardware(&report, "json1:c1"));

@@ -98,15 +98,24 @@ pub struct StructureContact {
     pub contact: Contact,
 }
 
-/// Per-coil boolean overlap of one coil's as-built U-channel against the combined
-/// static-hardware surface. Boolean only — the cheap "does it touch?" signal for
-/// hardware-contact coloring; carries no `gap_mm`/witness (see [`hardware_contacts`]).
+/// Per-coil boolean overlap of one coil's as-built U-channel against the static
+/// hardware, broken down by named target surface. Boolean only — the cheap "does
+/// it touch, and what?" signal for hardware-contact coloring and triage logs;
+/// carries no `gap_mm`/witness (see [`hardware_contacts`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareContact {
     /// Scene coil id (matches the coil id the app renders and tags).
     pub coil: String,
-    /// `true` iff this coil's U-channel intersects the hardware surface.
-    pub overlapping: bool,
+    /// Labels of the hardware targets this coil's U-channel intersects, in the
+    /// caller-supplied target order; empty when the coil is clear of everything.
+    pub touching: Vec<String>,
+}
+
+impl HardwareContact {
+    /// Whether this coil touches any static hardware at all.
+    pub fn overlapping(&self) -> bool {
+        !self.touching.is_empty()
+    }
 }
 
 /// Full surface-to-surface interference report; every distance in **mm**.
@@ -375,31 +384,44 @@ pub fn interference(
     }
 }
 
-/// Per-coil boolean overlap of each coil against the combined static-hardware
-/// surface, all in the shared metre frame. Boolean only: it asks parry for an
-/// intersection test (no distance, no closest-points), so it is markedly cheaper
-/// than [`interference`] over the large merged hardware mesh and answers exactly the
-/// contact-coloring question "does this coil touch hardware?".
+/// Per-coil boolean overlap of each coil against the named static-hardware target
+/// surfaces, all in the shared metre frame. Boolean only: it asks parry for an
+/// intersection test per target (no distance, no closest-points), so it is markedly
+/// cheaper than [`interference`] over large hardware meshes and answers exactly the
+/// contact-triage question "does this coil touch hardware — and which?".
 ///
 /// The `coils` + `params` are the same inputs [`interference`] uses, so the checked
 /// U-channels match what the app renders.
 ///
 /// # Panics
-/// If a coil U-channel or the `hardware` mesh fails [`TriMesh`] construction.
+/// If a coil U-channel or a `hardware` target mesh fails [`TriMesh`] construction.
 pub fn hardware_contacts(
     coils: &CoilSet,
     params: &Params,
-    hardware: &geom::Mesh,
+    hardware: &[(String, geom::Mesh)],
 ) -> Vec<HardwareContact> {
     let id = Pose::IDENTITY;
-    let hardware_tm =
-        trimesh_from_mesh(hardware).unwrap_or_else(|e| panic!("hardware TriMesh: {e:?}"));
+    let targets: Vec<(&String, TriMesh)> = hardware
+        .iter()
+        .map(|(label, mesh)| {
+            let tm = trimesh_from_mesh(mesh)
+                .unwrap_or_else(|e| panic!("hardware TriMesh for '{label}': {e:?}"));
+            (label, tm)
+        })
+        .collect();
     coil_trimeshes(coils, params)
         .into_iter()
         .map(|(coil, tm)| {
-            let overlapping = query::intersection_test(&id, &tm, &id, &hardware_tm)
-                .expect("trimesh↔trimesh intersection_test is supported by the default dispatcher");
-            HardwareContact { coil, overlapping }
+            let touching = targets
+                .iter()
+                .filter(|(_, hw)| {
+                    query::intersection_test(&id, &tm, &id, hw).expect(
+                        "trimesh↔trimesh intersection_test is supported by the default dispatcher",
+                    )
+                })
+                .map(|(label, _)| (*label).clone())
+                .collect();
+            HardwareContact { coil, touching }
         })
         .collect()
 }

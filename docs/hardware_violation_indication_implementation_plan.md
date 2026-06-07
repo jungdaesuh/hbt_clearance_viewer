@@ -150,15 +150,30 @@ hardware overlap is recomputed.
      surface "computing…" via the existing `ReportComputeStatus.pending`.
 
 3. Store the contact result and recolor.
-   - [ ] Add `HardwareContacts` to `state.rs` keyed by `LoadedDesignId`
-     (per-design contact flag), initialized in `StatePlugin`.
-   - [ ] Add a system that, when `HardwareContacts` changes, sets the
-     `ClipMaterial` base color of each contacting design's coil entities to red,
-     and restores the design's normal color when it is no longer in contact.
-   - [ ] Resolve each coil entity to its `LoadedDesignId` by parsing the
+   - [x] Add `HardwareContacts` to `state.rs` (per-coil verdicts, `Option` like
+     `Interference`/`CadDeviation`), initialized in `StatePlugin`.
+   - [x] When `HardwareContacts` changes, set each contacting coil's
+     `ClipMaterial` base color to the alarm red and restore the colour-mode hue
+     when it is no longer in contact (`apply_color` top-priority branch).
+   - [x] Tint the **solid artifact meshes** (`LoadedDesignEntityTag` entities)
+     the same translucent alarm red — those chunky solids, not the 6 mm tube,
+     are the geometry the user actually looks at, so the tube-only signal is
+     invisible in practice. The tint is **per-solid**: each mesh shows its own
+     coil's verdict via the trailing-number correspondence
+     (`generated_coil_006` ↔ `json1:banana_006`, the same numeric-assignment
+     rule `cad_surface_deviation` uses), so a 5/10 contact report reds exactly
+     5 solids; a mesh with no numeric identity falls back to design-level alarm.
+   - [x] Make the contact style **emissive** (`hardware_contact_red` +
+     `hardware_contact_emissive` in `state.rs`, the SSOT): contact surfaces are
+     the only glowing surfaces in the scene, so the alarm cannot be confused
+     with the non-emissive ±pair palette red or the clearance-status red.
+   - [x] Resolve each coil entity to its `LoadedDesignId` by parsing the
      `CoilTag.id` `json{N}:` prefix (`N = design.id + 1`; see Current Context) so
-     only the contacting design recolors.
-   - [ ] Leave `CadCoil` (yellow) and `GeneratedCoil` untouched.
+     only the contacting design recolors (`design_contact_count` in `state.rs`).
+   - [x] Leave `CadCoil` (yellow) and the static GLB `GeneratedCoil` layer
+     untouched (the tint keys on `LoadedDesignEntityTag`, not `GroupTag`).
+   - [x] Log `hardware contacts: N/M coils` when a report lands so the pipeline
+     is diagnosable from the console as well as the panel badge.
 
 4. Surface contact in the panel.
    - [ ] In `crates/app/src/ui.rs`, add a compact contact indicator to each
