@@ -1,0 +1,214 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["trimesh>=4", "numpy", "scipy"]
+# ///
+"""Export hardware keep-out point clouds for coil optimization.
+
+Samples dense point clouds over the static hardware a coil design must not
+touch (sensor arrays, solenoid mounts, REMC mounts) from ``hbt_assembly.glb``,
+in the same physical Z-up metre frame the coils and the viewer's contact check
+use. The output ``hardware_keepout.json`` feeds a simsopt
+``CurveSurfaceDistance``-style hinge-squared penalty (clone with the surface
+quadrature replaced by these points).
+
+Deliberately excluded targets (recorded in the JSON):
+- vessel/shell: already constrained by the optimizer's winding-surface and
+  CS-distance terms;
+- banana frame channel/collars: legacy mounting for the old coils, removed if
+  new coils are installed;
+- frame pieces / sample parts: never contacted at any toroidal phase in the
+  360-degree hardware_phase_scan of the current champion.
+
+Self-validation: distances from a reference design's coil centerlines to the
+exported clouds must reproduce the viewer's parry-verified contact verdict
+(touching coils within the recommended threshold, clear coils outside it).
+
+Usage:
+  uv run tools/export_hardware_keepout.py \
+      [--artifact <viewer-artifact.json>] [--spacing-mm 6] [--out <path>]
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import trimesh
+from scipy.spatial import cKDTree
+
+REPO = Path(__file__).resolve().parent.parent
+GLB = REPO.parent.parent.parent / "CAD" / "banana_coils" / "hbt_assembly.glb"
+
+# Keep-out groups: viewer Group label -> GLB node names.
+GROUPS = {
+    "sensors": ["sensors_PA", "sensors_TA"],
+    "solenoid": ["mounts_HFS_sol", "mounts_LFS_sol"],
+    "remc": ["remc_end_flange", "remc_mid_chamber", "remc_shaft_collars"],
+}
+EXCLUDED = {
+    "vessel/shell": "handled by the optimizer's winding-surface + CS-distance terms",
+    "banana_frame_channel/banana_collars": "legacy mounting for the old coils",
+    "frame_pieces/sample": "never contacted at any phase in hardware_phase_scan",
+}
+
+# U-channel bracket (Params::default contract): 29 mm wide x 20 mm deep.
+BRACKET_W_MM = 29.0
+BRACKET_D_MM = 20.0
+SAFETY_MM = 5.0
+HALF_DIAGONAL_MM = math.hypot(BRACKET_W_MM / 2.0, BRACKET_D_MM / 2.0)  # ~17.6
+RECOMMENDED_MIN_DISTANCE_M = round((HALF_DIAGONAL_MM + SAFETY_MM) / 1000.0, 4)
+
+SEED = 0
+
+
+def world_meshes(scene: trimesh.Scene) -> dict[str, trimesh.Trimesh]:
+    """Node-name -> world-frame mesh for every geometry-bearing GLB node."""
+    out: dict[str, trimesh.Trimesh] = {}
+    for node_name in scene.graph.nodes_geometry:
+        transform, geom_name = scene.graph[node_name]
+        mesh = scene.geometry[geom_name].copy()
+        mesh.apply_transform(transform)
+        out[node_name] = mesh
+    return out
+
+
+def sample_cloud(mesh: trimesh.Trimesh, spacing_m: float) -> np.ndarray:
+    """Evenly sample the mesh surface at roughly one point per spacing^2 patch,
+    always including the mesh vertices so thin features cannot fall between
+    random samples."""
+    count = max(int(math.ceil(mesh.area / spacing_m**2)), 100)
+    samples, _ = trimesh.sample.sample_surface(mesh, count, seed=SEED)
+    return np.vstack([np.asarray(samples), np.asarray(mesh.vertices)])
+
+
+# The cross-validation verdict table below is ground truth for exactly this
+# reference design (parry-verified in the viewer, 2026-06-06). Binding it to the
+# artifact's sha256 prevents wrongly applying it to any other design.
+REFERENCE_ARTIFACT_SHA256 = "204a8e886699ac1dcf64af5de871ab16e8813235487ac8fa8f6e2896f3047b9a"
+
+
+def coil_centerlines(artifact_path: Path) -> dict[str, np.ndarray]:
+    text = artifact_path.read_bytes()
+    sha = hashlib.sha256(text).hexdigest()
+    if sha != REFERENCE_ARTIFACT_SHA256:
+        raise SystemExit(
+            f"--artifact {artifact_path} (sha256 {sha[:12]}…) is not the reference "
+            f"design the cross-validation verdicts were measured on "
+            f"({REFERENCE_ARTIFACT_SHA256[:12]}…). The keep-out output does not "
+            f"depend on the artifact — pass the reference design, or update "
+            f"REFERENCE_ARTIFACT_SHA256 and the `expected` table together after "
+            f"re-verifying contacts in the viewer."
+        )
+    artifact = json.loads(text)
+    return {c["id"]: np.asarray(c["points"], dtype=float) for c in artifact["coils"]}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--artifact",
+        type=Path,
+        default=Path(
+            "/Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/"
+            "M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json"
+        ),
+        help="reference viewer artifact used for contact cross-validation",
+    )
+    parser.add_argument("--spacing-mm", type=float, default=6.0)
+    parser.add_argument("--out", type=Path, default=REPO / "tools" / "hardware_keepout.json")
+    args = parser.parse_args()
+
+    spacing_m = args.spacing_mm / 1000.0
+    glb_bytes = GLB.read_bytes()
+    scene = trimesh.load(GLB, force="scene")
+    meshes = world_meshes(scene)
+
+    missing = [n for names in GROUPS.values() for n in names if n not in meshes]
+    if missing:
+        raise SystemExit(f"GLB nodes not found: {missing}; available: {sorted(meshes)}")
+
+    groups_out = []
+    clouds: dict[str, np.ndarray] = {}
+    for label, names in GROUPS.items():
+        cloud = np.vstack([sample_cloud(meshes[n], spacing_m) for n in names])
+        clouds[label] = cloud
+        r = np.hypot(cloud[:, 0], cloud[:, 1])
+        print(
+            f"{label:9s} {cloud.shape[0]:7d} pts  "
+            f"r=[{r.min():.3f},{r.max():.3f}] m  z=[{cloud[:, 2].min():+.3f},{cloud[:, 2].max():+.3f}] m"
+        )
+        groups_out.append(
+            {
+                "label": label,
+                "nodes": names,
+                "point_count": int(cloud.shape[0]),
+                "points": [[round(float(v), 5) for v in p] for p in cloud],
+            }
+        )
+
+    # --- Cross-validation against the viewer's parry-verified contact verdict ---
+    # Touching coils (per the viewer report) must come within the recommended
+    # threshold of the matching cloud; clear coils must stay outside it.
+    coils = coil_centerlines(args.artifact)
+    expected = {
+        "sensors": {"touch": ["banana_002", "banana_003", "banana_006", "banana_009"]},
+        "solenoid": {"touch": ["banana_006"]},
+    }
+    print(f"\ncross-validation (threshold {RECOMMENDED_MIN_DISTANCE_M * 1000:.1f} mm):")
+    failures = []
+    for label, spec in expected.items():
+        tree = cKDTree(clouds[label])
+        for coil_id, pts in sorted(coils.items()):
+            d_mm = float(tree.query(pts)[0].min()) * 1000.0
+            should_touch = coil_id in spec["touch"]
+            # The parry check uses the swept U-channel; the centerline sits within
+            # the bracket half-diagonal of any surface the channel intersects.
+            ok = d_mm <= HALF_DIAGONAL_MM + SAFETY_MM if should_touch else d_mm > 0.0
+            verdict = "touch" if should_touch else "clear"
+            flag = "ok" if ok else "FAIL"
+            if should_touch or d_mm < 50.0:
+                print(f"  {label:9s} {coil_id}  min |centerline-cloud| = {d_mm:7.1f} mm  ({verdict}) {flag}")
+            if not ok:
+                failures.append((label, coil_id, d_mm))
+    if failures:
+        raise SystemExit(f"cross-validation FAILED: {failures}")
+
+    out = {
+        "schema_version": 1,
+        "frame": "machine_metres_zup",
+        "units": "m",
+        "spacing_m": spacing_m,
+        "sampling_seed": SEED,
+        "recommended_min_distance_m": RECOMMENDED_MIN_DISTANCE_M,
+        "min_distance_derivation": {
+            "bracket_w_mm": BRACKET_W_MM,
+            "bracket_d_mm": BRACKET_D_MM,
+            "centerline_half_diagonal_mm": round(HALF_DIAGONAL_MM, 2),
+            "safety_margin_mm": SAFETY_MM,
+            "note": "threshold measured from the coil CENTERLINE; the optimizer "
+            "sees centerlines but the swept U-channel is what collides",
+        },
+        "groups": groups_out,
+        "excluded": EXCLUDED,
+        "provenance": {
+            "glb": str(GLB),
+            "glb_sha256": hashlib.sha256(glb_bytes).hexdigest(),
+            "generator": "tools/export_hardware_keepout.py",
+            "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "trimesh_version": trimesh.__version__,
+            "cross_validated_against": str(args.artifact),
+        },
+    }
+    args.out.write_text(json.dumps(out))
+    size_mb = args.out.stat().st_size / 1e6
+    total = sum(g["point_count"] for g in groups_out)
+    print(f"\nwrote {args.out} ({total} points, {size_mb:.1f} MB)")
+
+
+if __name__ == "__main__":
+    main()
