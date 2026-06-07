@@ -120,12 +120,13 @@ pub struct MachineMeshes {
     pub shell: Option<geom::Mesh>,
     /// `banana_coil_1..10`, as separate named CAD STEP surfaces.
     pub cad_coils: Vec<(String, geom::Mesh)>,
-    /// Every static-hardware group (`Group::is_static_hardware`) merged into one
-    /// collision surface for the boolean coil↔hardware contact check. `None` until
-    /// the GLBs load. Distinct from `vessel`/`shell` (kept for the existing
-    /// interference report); this is the combined target the contact-coloring pass
-    /// tests loaded coils against.
-    pub hardware: Option<geom::Mesh>,
+    /// One collision surface per static-hardware group
+    /// (`Group::is_static_hardware`), labelled with the group's legend name, for
+    /// the boolean coil↔hardware contact check. Empty until the GLBs load.
+    /// Distinct from `vessel`/`shell` (kept for the existing interference report);
+    /// the per-group split lets the contact log name *which* hardware a coil
+    /// touches — including groups that are visually hidden by default.
+    pub hardware: Vec<(String, geom::Mesh)>,
 }
 
 impl MachineMeshes {
@@ -148,6 +149,20 @@ pub struct Interference(pub Option<InterferenceReport>);
 /// pass reds any coil with `overlapping == true`.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct HardwareContacts(pub Option<Vec<HardwareContact>>);
+
+/// Alarm red for anything flagged as touching static hardware — the coil tube,
+/// its U-channel frame, and the design's solid artifact meshes all use this one
+/// colour (SSOT) so the contact signal reads identically across representations.
+pub fn hardware_contact_red() -> Color {
+    Color::srgb_u8(0xef, 0x5b, 0x5b)
+}
+
+/// Emissive glow paired with [`hardware_contact_red`]. Contact surfaces are the
+/// only emissive surfaces in the scene, so the alarm cannot be confused with the
+/// non-emissive ±pair palette red or the clearance-status red.
+pub fn hardware_contact_emissive() -> LinearRgba {
+    LinearRgba::rgb(0.85, 0.05, 0.05)
+}
 
 /// Centerline-to-CAD STEP surface deviation for the current coils. `None` until
 /// the CAD banana GLB is loaded and harvested for the current coil set.
@@ -322,6 +337,35 @@ pub fn scene_coil_id(design_id: LoadedDesignId, coil_id: &str) -> String {
 pub fn design_id_of_scene_coil(id: &str) -> Option<LoadedDesignId> {
     let n: LoadedDesignId = id.strip_prefix("json")?.split_once(':')?.0.parse().ok()?;
     n.checked_sub(1)
+}
+
+/// Trailing numeric suffix of a coil or mesh id (`banana_006` → 6,
+/// `generated_coil_006` → 6, `json1:banana_006` → 6), or `None` when the id ends
+/// without digits. This is the project's cross-artifact correspondence rule — the
+/// same numeric-assignment convention `cad_surface_deviation` uses to pair STEP
+/// surfaces with coils — used to pair a design's solid display meshes with the
+/// coil whose contact verdict they should show.
+pub fn trailing_number(id: &str) -> Option<u64> {
+    let digits = id.chars().rev().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    id[id.len() - digits..].parse().ok()
+}
+
+/// Number of this design's coils touching static hardware in the latest report, or
+/// `None` while no report has been computed (so consumers show nothing rather than
+/// a misleading "clear"). Shared by the panel badge and the solid-mesh tint pass.
+pub fn design_contact_count(
+    hardware: &HardwareContacts,
+    design_id: LoadedDesignId,
+) -> Option<usize> {
+    hardware.0.as_ref().map(|contacts| {
+        contacts
+            .iter()
+            .filter(|c| c.overlapping() && design_id_of_scene_coil(&c.coil) == Some(design_id))
+            .count()
+    })
 }
 
 /// Tags render-artifact-generated meshes so per-design toggles can hide them.
@@ -763,6 +807,45 @@ mod tests {
         // Raw CSV ids carry no design prefix, so the rollup skips them.
         assert_eq!(design_id_of_scene_coil("banana_001"), None);
         assert_eq!(design_id_of_scene_coil("json:notanumber"), None);
+    }
+
+    #[test]
+    fn trailing_number_pairs_meshes_with_coils() {
+        // The numeric-correspondence rule: solid `generated_coil_006` shows the
+        // verdict of coil `json1:banana_006`.
+        assert_eq!(trailing_number("banana_006"), Some(6));
+        assert_eq!(trailing_number("generated_coil_006"), Some(6));
+        assert_eq!(trailing_number("json1:banana_006"), Some(6));
+        assert_eq!(trailing_number("frame_piece_body1"), Some(1));
+        assert_eq!(trailing_number("001"), Some(1));
+        // No trailing digits → no per-coil identity.
+        assert_eq!(trailing_number("shells"), None);
+        assert_eq!(trailing_number(""), None);
+    }
+
+    #[test]
+    fn design_contact_count_rolls_up_overlapping_coils_per_design() {
+        let contact = |coil: &str, touching: &[&str]| HardwareContact {
+            coil: coil.to_string(),
+            touching: touching.iter().map(|t| t.to_string()).collect(),
+        };
+        // design 0 -> json1:, design 1 -> json2: (scene_coil_id is design.id + 1).
+        let report = HardwareContacts(Some(vec![
+            contact("json1:a", &["Vacuum vessel"]),    // design 0, hit
+            contact("json1:b", &[]),                   // design 0, clear (must not count)
+            contact("json1:c", &["Sensor arrays"]),    // design 0, hit
+            contact("json2:a", &["Vacuum vessel"]),    // design 1, hit (no bleed into 0)
+            contact("plaincsvid", &["Vacuum vessel"]), // no design prefix → ignored
+        ]));
+
+        // Only this design's overlapping coils are counted.
+        assert_eq!(design_contact_count(&report, 0), Some(2));
+        assert_eq!(design_contact_count(&report, 1), Some(1));
+        // A design with no entries reports a computed-but-clear zero, not None.
+        assert_eq!(design_contact_count(&report, 7), Some(0));
+        // No report computed yet → None (consumers show no badge/tint change, not
+        // a false "clear").
+        assert_eq!(design_contact_count(&HardwareContacts(None), 0), None);
     }
 
     #[test]
