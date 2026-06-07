@@ -336,13 +336,7 @@ fn recompute_reports(
     machine_meshes: Res<MachineMeshes>,
     mut report: ReportCtx,
 ) {
-    drain_report_worker(
-        report.worker.as_mut(),
-        report.status.as_mut(),
-        report.interference.as_mut(),
-        report.hardware.as_mut(),
-        report.cad_deviation.as_mut(),
-    );
+    drain_report_worker(&mut report);
 
     let coils_dirty = coils_changed.read().count() > 0;
 
@@ -373,33 +367,36 @@ fn recompute_reports(
     }
 }
 
-fn drain_report_worker(
-    report_worker: &mut ReportComputeWorker,
-    report_status: &mut ReportComputeStatus,
-    interference_report: &mut Interference,
-    hardware_contacts: &mut HardwareContacts,
-    cad_deviation: &mut CadDeviation,
-) {
-    let Some(task) = &mut report_worker.pending_task else {
+/// Poll the async report worker and, only when a fresh result lands, write it into
+/// the report resources. The early-exit paths (no pending task, task not finished,
+/// stale job) touch only the `worker` resource, so a steady-state frame never
+/// marks `interference`/`hardware`/`cad_deviation`/`status` changed. That
+/// idempotence matters: a false per-frame change on `HardwareContacts` would make
+/// `ui::sync_loaded_design_list` rebuild every loaded-design row each frame,
+/// destroying the Press→Release entity pairing a `Pointer<Click>` needs and so
+/// breaking the per-design visibility toggle. Hence the result resources are
+/// deref-mutated lazily, after a result is confirmed.
+fn drain_report_worker(report: &mut ReportCtx) {
+    let Some(task) = &mut report.worker.pending_task else {
         return;
     };
     let Some(result) = block_on(future::poll_once(task)) else {
         return;
     };
-    report_worker.pending_task = None;
+    report.worker.pending_task = None;
 
-    if report_worker.pending_job_id != Some(result.job_id) {
+    if report.worker.pending_job_id != Some(result.job_id) {
         info!("ignored stale swept-solid report job {}", result.job_id);
         return;
     }
 
-    interference_report.0 = Some(result.interference);
-    hardware_contacts.0 = result.hardware_contacts;
-    cad_deviation.0 = result.cad_deviation;
-    report_worker.pending_job_id = None;
-    report_status.pending = false;
+    report.interference.0 = Some(result.interference);
+    report.hardware.0 = result.hardware_contacts;
+    report.cad_deviation.0 = result.cad_deviation;
+    report.worker.pending_job_id = None;
+    report.status.pending = false;
 
-    if let Some(Err(err)) = &cad_deviation.0 {
+    if let Some(Err(err)) = &report.cad_deviation.0 {
         warn!("could not compute CAD overlay deviation: {err}");
     }
     info!(
@@ -407,7 +404,7 @@ fn drain_report_worker(
         result.job_id,
         result.elapsed.as_secs_f64()
     );
-    if let Some(contacts) = &hardware_contacts.0 {
+    if let Some(contacts) = &report.hardware.0 {
         let hits = contacts.iter().filter(|c| c.overlapping()).count();
         info!(
             "hardware contacts: {hits}/{} coils touch static hardware",
@@ -603,6 +600,47 @@ mod tests {
             "coil crossing the hardware face must report contact"
         );
         assert_eq!(contacts[0].touching, vec!["test hardware".to_string()]);
+    }
+
+    /// `recompute_reports` must be idempotent on a steady-state frame: with no
+    /// pending task and no `CoilsChanged`, it must not mark the report resources
+    /// changed. A false per-frame change on `HardwareContacts` makes
+    /// `sync_loaded_design_list` despawn+respawn the loaded-design rows every frame,
+    /// which destroys the Press→Release entity pairing a `Pointer<Click>` needs — so
+    /// the per-design visibility toggle never fires.
+    #[test]
+    fn steady_state_recompute_does_not_mark_reports_changed() {
+        /// A change-detector that records whether the watched resource reported
+        /// `is_changed()` this run; deferred so it observes the prior system's writes.
+        fn watch_hardware(hardware: Res<HardwareContacts>, mut seen: ResMut<SawChange>) {
+            seen.0 = hardware.is_changed();
+        }
+
+        #[derive(Resource, Default)]
+        struct SawChange(bool);
+
+        let mut app = App::new();
+        app.add_message::<CoilsChanged>()
+            .init_resource::<ReportComputeWorker>()
+            .init_resource::<SawChange>()
+            .insert_resource(AppParams(Params::default()))
+            .insert_resource(Coils(CoilSet::default()))
+            .insert_resource(Clearance(compute(&CoilSet::default(), &Params::default())))
+            .insert_resource(Interference::default())
+            .insert_resource(HardwareContacts::default())
+            .insert_resource(CadDeviation::default())
+            .insert_resource(ReportComputeStatus::default())
+            .insert_resource(MachineMeshes::default())
+            .add_systems(PreUpdate, recompute_reports)
+            .add_systems(Update, watch_hardware);
+
+        // Two updates to clear the initial added/changed ticks, then assert steady state.
+        app.update();
+        app.update();
+        assert!(
+            !app.world().resource::<SawChange>().0,
+            "HardwareContacts must not be marked changed on a steady-state frame"
+        );
     }
 
     fn cube_mesh(center: [f32; 3], half: f32) -> geom::Mesh {

@@ -798,6 +798,65 @@ mod tests {
     }
 
     #[test]
+    fn toggle_visible_drives_visible_coils_and_active_params() {
+        // The state machine behind the per-design "x" toggle: flipping `visible`
+        // adds/removes exactly that design's coils from `visible_coils` (scene-id
+        // namespaced) and re-points `active_params` at the last still-visible design.
+        let design = |coil_id: &str| {
+            CoilSet::from_coils(vec![Coil {
+                id: coil_id.to_string(),
+                points: vec![[0.0, 0.0, 0.0]],
+            }])
+        };
+        let mut designs = LoadedJsonDesigns::default();
+        let a = designs.add(
+            LoadedDesignInfo::csv("a", 1),
+            Params::default(),
+            design("ca"),
+        );
+        let b = designs.add(
+            LoadedDesignInfo::csv("b", 1),
+            Params::default(),
+            design("cb"),
+        );
+
+        // Both visible on load: both designs' coils present under their scene ids.
+        let ids: Vec<String> = designs
+            .visible_coils()
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["json1:ca".to_string(), "json2:cb".to_string()]);
+
+        // Toggle design `a` off → only `b`'s coil remains; `active_params` follows the
+        // last visible design (`b`).
+        assert_eq!(designs.toggle_visible(a), Some(false));
+        let ids: Vec<String> = designs
+            .visible_coils()
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["json2:cb".to_string()]);
+
+        // Toggle `b` off too → no coils visible; `active_params` falls back to default.
+        assert_eq!(designs.toggle_visible(b), Some(false));
+        assert!(designs.visible_coils().is_empty());
+        assert_eq!(designs.active_params(), Params::default());
+
+        // Toggling `a` back on restores exactly its coil (idempotent, no duplication).
+        assert_eq!(designs.toggle_visible(a), Some(true));
+        let ids: Vec<String> = designs
+            .visible_coils()
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["json1:ca".to_string()]);
+
+        // An unknown id never mutates state.
+        assert_eq!(designs.toggle_visible(99), None);
+    }
+
+    #[test]
     fn scene_coil_id_round_trips_to_design_id() {
         // `visible_coils` emits json{design_id+1}:{coil}; the rollup recovers it.
         assert_eq!(scene_coil_id(0, "banana_001"), "json1:banana_001");
