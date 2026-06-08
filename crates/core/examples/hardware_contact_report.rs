@@ -9,7 +9,10 @@
 //!
 //! Usage:
 //!   cargo run --release -p hbt-clearance-core --example hardware_contact_report -- \
-//!     <viewer-artifact.json>
+//!     <viewer-artifact.json> [bracket-width-mm] [bracket-depth-mm]
+//!
+//! Optional bracket-size arguments override the artifact/default winding-pack
+//! cross-section for investigation runs without re-optimizing the coil geometry.
 //!
 //! Output (exactly one JSON object on stdout):
 //!   {"schema_version":1,"design":"<name>","total_coils":N,"hits":M,

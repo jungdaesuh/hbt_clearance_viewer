@@ -1,277 +1,328 @@
-# Hardware Contact Indication Implementation Plan
+# Hardware Contact and Violation UX Implementation Plan
 
 ## Purpose
 
-Plan how the HBT clearance viewer should indicate when a loaded Boozer viewer
-JSON banana-coil design touches existing machine hardware. This is a planning
-artifact only; it does not implement the feature.
+Track the implementation path for hardware-contact and violation indication in
+the HBT clearance viewer. The first implementation already provides binary
+loaded-coil contact coloring; this plan now covers the remaining richer UX:
+hardware tinting, localized hit indication, markers, panel triage, click-to-focus,
+near-clearance severity, and "show violations only" filtering.
 
-Scope is deliberately minimal: **if a loaded JSON coil contacts the static
-STEP/CAD hardware, color that coil red.** Binary, zero-config — no thresholds,
-no near-miss tuning, no policy file.
+This file distinguishes confirmed current behavior from planned work. It should
+be updated as code lands, not treated as a static design note.
 
 ## Goals
 
-- Color a loaded JSON coil design red when it overlaps/touches static machine
-  hardware; leave it its normal color otherwise.
-- Run the contact check on the existing async report path so JSON loading stays
-  responsive.
-- Support multiple loaded JSON designs, each evaluated independently.
-- Exclude yellow CAD banana solids and generated/reference banana overlays from
-  the hardware set.
-- Add no new Rust runtime dependency; extend the existing parry3d-backed path.
+- Preserve the current fast binary contact signal: a loaded Boozer viewer JSON
+  coil that touches static hardware is visibly alarmed.
+- Make the violation source inspectable: users can tell which loaded design,
+  coil, and hardware target are involved.
+- Add operator-facing triage affordances without flooding the 3D view.
+- Keep yellow CAD banana reference coils and generated/reference overlays out of
+  the hardware target set and out of alarm recoloring.
+- Keep report computation off the main render path and keep wasm compiling.
+- Add no new Rust runtime dependency unless a later signed-distance requirement
+  explicitly justifies one.
 
 ## Non-Goals
 
-- No thresholds, near-miss/amber severity, or "too close" distance in v1. Contact
-  is binary: overlap/touch (`overlapping = true`) → red; otherwise → not red.
-- No per-part impacted-hardware naming, hardware tinting, markers, overlay
-  geometry, or click-to-focus in v1. (Possible later polish, listed in Open
-  Questions.)
-- No config file or per-`Group` threshold table. Nothing to tune.
-- Do not change solver, Simsopt, Boozer-surface conversion, or promotion logic.
+- Do not claim signed penetration depth from open/non-watertight CAD/GLB meshes.
+  A binary overlap can be reported; a numeric negative depth is not trustworthy
+  without a separately validated solid model.
+- Do not make hidden hardware groups opt out of contact checks. Visibility is
+  visual only; static hardware still constrains the loaded coil.
 - Do not treat `Group::CadCoil` (yellow CAD bananas) or `Group::GeneratedCoil`
   as collision targets.
-- Do not claim a signed penetration depth. Contact is reported as a boolean.
+- Do not make amber/near-clearance thresholds appear configurable until the
+  threshold owner and units are explicit.
+- Do not implement per-hit-region coil coloring by mutating one shared coil
+  material; localized coloring needs segment-level render ownership.
 
 ## Current Context
 
 - The viewer app lives at
   `/Users/suhjungdae/code/columbia/CAD/banana_coils/hbt_clearance_viewer`.
-- Static hardware is invariant: it comes from STEP files exported to GLB and
-  only changes when those STEP/GLB files are re-exported. So hardware target
-  geometry can be harvested once at load and cached for the session.
-- `crates/app/src/state.rs` stores `MachineMeshes` with a combined `vessel`,
-  combined `shell`, and named `cad_coils`. It does not yet store the remaining
-  static hardware (sensors/solenoid/REMC/frame/sample/banana) as a collision
-  surface.
-- `Group` (`crates/app/src/state.rs`) has `Vessel`, `Shells`, `Sensors`,
-  `Solenoid`, `Remc`, `FramePieces`, `Sample`, `Banana` (static hardware), plus
-  `CadCoil` (yellow CAD banana solids) and `GeneratedCoil` (sim-generated coil
-  solids). `CadCoil`/`GeneratedCoil` are excluded from the hardware set;
-  `Group::Banana` maps to `banana_frame_channel`/`banana_collars` and is real
-  hardware, distinct from the yellow `CadCoil` layer.
-- `crates/app/src/scene.rs::spawn_gltf_nodes` already iterates every named GLB
-  node, resolves its `Group`, and harvests vessel/shell/cad-coil surfaces into
-  `MachineMeshes` via the `MeshAccum` accumulator. The same loop can accumulate
-  all static hardware into one combined surface.
-- `crates/app/src/scene.rs` already computes expensive reports through
-  `ReportComputeWorker` on `AsyncComputeTaskPool` (`recompute_reports`), then
-  writes `Interference` and `CadDeviation` back to Bevy resources.
-- `crates/core/src/interference.rs` has the parry3d contact primitives:
-  `Contact { gap_mm, witness, overlapping }`, `Witness`, and `interference(...)`.
-  Overlap uses parry `query::intersection_test`; a touching/interpenetrating
-  pair reports `overlapping = true` (with `gap_mm = 0.0`).
-- `crates/core/src/geom.rs` builds coil U-channel solids via
-  `u_channel_from_params(coil, params)` and stores triangle meshes as `geom::Mesh`.
-- `LoadedJsonDesigns` / `LoadedJsonDesign { id, visible, info, params, coils }`
-  in `state.rs` track multiple loaded designs; `Coils` is rebuilt from the
-  visible subset (`visible_coils()`), and `AppParams` follows the latest visible
-  design (`active_params()`). The contact result must stay keyed per design, not
-  collapsed into the aggregate `Coils`.
-- `crates/app/src/coils.rs::rebuild_coils` spawns each loaded coil's tube and
-  frame with **its own `ClipMaterial` handle**, each tagged `CoilTag { id, kind }`
-  (defined in `state.rs`). The `id` is the aggregate-`Coils` id, which
-  `visible_coils()` formats as `json{design.id + 1}:{coil.id}`, so a coil entity
-  maps back to its `LoadedDesignId` by parsing that prefix. Recoloring one
-  design's coils red is therefore isolated — no shared-material mutation and no
-  overlay geometry needed. Note `rebuild_coils` builds the drawn U-channel frame
-  from the aggregate `AppParams`, not per-design params.
-- `crates/app/src/ui.rs` already renders the `Loaded JSON` list with per-design
-  rows; a contact indicator can attach to those rows.
+- `crates/app/src/state.rs::MachineMeshes` now stores `hardware:
+  Vec<(String, geom::Mesh)>`, one static-hardware target mesh per `Group` label.
+- `crates/app/src/state.rs::Group::is_static_hardware()` includes every group
+  except `CadCoil` and `GeneratedCoil`; `Group::Banana` is real hardware
+  (`banana_frame_channel` / `banana_collars`) and is included.
+- `crates/core/src/interference.rs::hardware_contacts(...)` computes per-coil
+  boolean overlap against named hardware targets using parry
+  `query::intersection_test`.
+- `crates/core/src/interference.rs::contact_between(...)` already computes
+  `Contact { gap_mm, witness, overlapping }` for full swept-solid interference,
+  but `HardwareContact` intentionally carries only boolean target labels today.
+- `crates/app/src/scene.rs` runs interference, CAD deviation, and hardware
+  contacts through the existing `AsyncComputeTaskPool` report worker.
+- `crates/app/src/coils.rs` overrides contacting coil tube/frame materials with
+  `hardware_contact_red()` and `hardware_contact_emissive()`.
+- `crates/app/src/csv_load.rs::tint_design_solids_on_contact` also tints loaded
+  design artifact solids red by trailing numeric coil correspondence.
+- `crates/app/src/ui.rs::sync_loaded_design_list` shows a per-design contact
+  badge from `design_contact_count(...)`.
+- `crates/app/src/scene.rs::spawn_gltf_nodes` already attaches `GroupTag` and
+  `PartLabel` to static hardware render entities, but there is no target-key to
+  render-entity index yet for hardware tinting or click-to-focus.
+- `crates/core/examples/hardware_contact_report.rs` is the machine-readable
+  contact oracle. On
+  `/Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json`,
+  it returns `schema_version=1`, `hits=5`, and `total_coils=10`.
+- Known bug: when a loaded design is hidden, the recomputed report excludes its
+  coils but the row can still show `clear` because zero current contacts are
+  treated as a clear result instead of "not evaluated".
+- The current v1 contact check uses the aggregate `AppParams` that the scene
+  renders. This keeps the red verdict consistent with drawn geometry, but it is
+  not yet a per-design conductor-dimension report when multiple visible designs
+  have different `Params`.
 
 ## Rationale
 
-Contact is the one signal that needs no policy: parry already reports
-`overlapping` as a boolean, so "does this coil hit hardware?" is answerable today
-with zero configuration. Every threshold/near-miss decision was about the
-*proximity* boundary; dropping proximity removes the only thing that required a
-device-team number or a settings surface.
+The richer UX should be built on a stable contact-record layer, not directly on
+the current `Vec<HardwareContact>`. The current type answers only "which coil
+touches which hardware group?" That is enough for red/clear coloring, but not
+enough for impacted hardware tinting, click-to-focus, marker placement, severity
+labels, or filtering.
 
-Recoloring the contacting design's own `ClipMaterial` is the least-invasive
-rendering: each loaded coil already owns its material, so the change is local,
-reversible, and needs no new entities. The cutaway clip plane keeps working
-because it is carried by every `ClipMaterial`.
+The next useful abstraction is a viewer-facing contact record that separates:
 
-Static hardware never moves within a session, so its collision surface is built
-once and reused; only the loaded coil geometry changes, so only the coil-vs-
-hardware overlap is recomputed.
+- source identity: loaded design id, scene coil id, coil-local id;
+- target identity: hardware group, and later hardware part label/entity;
+- severity: `contact`, `near_clearance`, or `clear`;
+- evidence: optional `gap_mm`, optional witness/marker point, and whether the
+  result came from exact overlap or distance;
+- visibility state: whether the design was evaluated in the current report.
+
+With that layer in place, the panel, scene coloring, hardware tint, markers, and
+camera focus can share one truth source. Without it, each feature would need its
+own parsing of coil ids, hardware labels, and report timing, increasing the risk
+of contradictory UI.
 
 ## Assumptions
 
 - Loaded JSON coil designs are the moving/test geometry. STEP/CAD hardware is a
-  static target, fixed until the source STEP/GLB files are re-exported.
-- Contact checks consider all static hardware even when a hardware group is
-  hidden in the UI; visibility is visual only and must not change the result.
-- `Group::Banana` is real hardware (frame channel + collars), included in the
-  static target; the yellow `Group::CadCoil` layer is reference, excluded.
-- "Contact" means parry `overlapping = true` (surfaces intersect or touch).
-  Anything with a positive gap is not colored in v1.
-- Native desktop async compute is the responsiveness target. The wasm build
-  should keep compiling; web stays nonblocking only insofar as the existing
-  async path already is.
+  static target for the current viewer session.
+- All GLB hardware meshes, generated coil meshes, and loaded coil centerlines are
+  in the same metre frame.
+- Contact checks should include static hardware even if that hardware group is
+  visually hidden.
+- `Group::Banana` is hardware, not a yellow CAD reference coil.
+- Red means actual binary contact/overlap. Amber, if added, means positive
+  clearance below an explicit threshold.
+- A visible "penetration" number is out of scope until the geometry backend can
+  prove signed depth for the relevant mesh class.
 
 ## Implementation Plan
 
-1. Harvest one combined static-hardware surface.
-   - [ ] Add `hardware: Option<geom::Mesh>` to `MachineMeshes` in
-     `crates/app/src/state.rs` (the merged collision surface of all static
-     hardware groups).
-   - [ ] In `crates/app/src/scene.rs::spawn_gltf_nodes`, accumulate every node
-     whose `Group` is static hardware into one `MeshAccum`, reusing the existing
-     vessel/shell harvest pattern. Drive inclusion off group membership, not
-     `HarvestKind`, so `Group::Banana` nodes are captured regardless of which GLB
-     carries them.
-   - [ ] Include `Vessel`, `Shells`, `Sensors`, `Solenoid`, `Remc`,
-     `FramePieces`, `Sample`, `Banana`. Exclude `CadCoil` and `GeneratedCoil`.
-   - [ ] Keep the existing combined `vessel`/`shell`/`cad_coils` fields for the
-     current `InterferenceReport` and CAD deviation; this adds the hardware
-     surface alongside them.
+1. Close v1 correctness and documentation gaps.
+   - [x] Harvest static hardware and exclude `CadCoil` / `GeneratedCoil`.
+   - [x] Compute boolean coil-to-hardware overlap on the async report path.
+   - [x] Color contacting loaded coil tubes/frames red and emissive.
+   - [x] Tint contacting loaded design solid artifacts red and emissive.
+   - [x] Show per-design `Loaded JSON` contact/clear badges.
+   - [x] Add machine-readable `hardware_contact_report` for promotion-gate use.
+   - [x] Document the `hardware_contact_report` optional bracket-width /
+     bracket-depth override in the example usage and related handoff.
+   - [ ] Fix hidden-design row semantics: a hidden design must not show `clear`;
+     show no badge or an explicit `hidden`/`not evaluated` state.
+   - [ ] Add a regression test for toggling a contacting design off and verifying
+     the row does not report clear.
+   - [ ] Update this checklist as v1 closure items land; do not leave completed
+     work unchecked.
 
-2. Compute per-design contact on the async report path.
-   - [ ] Add a core helper that returns whether a coil set overlaps a target
-     mesh, reusing parry `query::intersection_test` (the same primitive
-     `interference(...)` already uses). Boolean only — no `gap_mm`, no witness.
-   - [x] For each visible coil, build its U-channel with
-     `geom::u_channel_from_params` from the same `Coils` + `AppParams` that
-     `rebuild_coils` draws, so the contact verdict always matches the rendered
-     coil. **Decided (v1): check the drawn geometry** (the aggregate `AppParams`);
-     per-design conductor dimensions are deferred — adopt per-design `params` only
-     by also threading them into `rebuild_coils`, or the red verdict would diverge
-     from what is shown (see Risks).
-   - [x] Reuse the existing worker input (the already-cloned `Coils` + `AppParams`);
-     per-design identity rides the `json{N}:` coil-id prefix, so no separate
-     per-design param snapshot is needed in v1. The combined hardware `geom::Mesh`
-     is cloned into the job and built into a `TriMesh` there.
-   - [ ] Produce a per-design contact flag (and optionally the count of
-     contacting coils). Continue computing the existing aggregate
-     `InterferenceReport`/CAD deviation unchanged.
-   - [ ] Clear stale contact results on `CoilsChanged` and on design toggle;
-     surface "computing…" via the existing `ReportComputeStatus.pending`.
+2. Introduce a viewer contact-record layer.
+   - [ ] Add a viewer-side contact record type in `crates/app/src/state.rs` or a
+     small app module, derived from `HardwareContacts` plus `LoadedJsonDesigns`.
+   - [ ] Include `design_id: Option<LoadedDesignId>`, `scene_coil_id`,
+     `coil_local_id`, `hardware_group`, optional `hardware_part`, `severity`,
+     optional `gap_mm`, optional marker point, and evaluated/visible state.
+   - [ ] Make `sync_loaded_design_list`, coil coloring, and solid tinting consume
+     the contact-record layer instead of independently parsing `HardwareContacts`.
+   - [ ] Preserve the current `HardwareContacts` core type as the cheap boolean
+     engine output until distance/part evidence is implemented.
+   - [ ] Add a per-design `Params` decision gate: either keep checking the
+     aggregate `AppParams` that is rendered, or thread per-design `Params` into
+     both rendering and contact records in the same change.
+   - [ ] Add tests for raw CSV coils, visible loaded designs, hidden loaded
+     designs, and multiple visible JSON designs.
 
-3. Store the contact result and recolor.
-   - [x] Add `HardwareContacts` to `state.rs` (per-coil verdicts, `Option` like
-     `Interference`/`CadDeviation`), initialized in `StatePlugin`.
-   - [x] When `HardwareContacts` changes, set each contacting coil's
-     `ClipMaterial` base color to the alarm red and restore the colour-mode hue
-     when it is no longer in contact (`apply_color` top-priority branch).
-   - [x] Tint the **solid artifact meshes** (`LoadedDesignEntityTag` entities)
-     the same translucent alarm red — those chunky solids, not the 6 mm tube,
-     are the geometry the user actually looks at, so the tube-only signal is
-     invisible in practice. The tint is **per-solid**: each mesh shows its own
-     coil's verdict via the trailing-number correspondence
-     (`generated_coil_006` ↔ `json1:banana_006`, the same numeric-assignment
-     rule `cad_surface_deviation` uses), so a 5/10 contact report reds exactly
-     5 solids; a mesh with no numeric identity falls back to design-level alarm.
-   - [x] Make the contact style **emissive** (`hardware_contact_red` +
-     `hardware_contact_emissive` in `state.rs`, the SSOT): contact surfaces are
-     the only glowing surfaces in the scene, so the alarm cannot be confused
-     with the non-emissive ±pair palette red or the clearance-status red.
-   - [x] Resolve each coil entity to its `LoadedDesignId` by parsing the
-     `CoilTag.id` `json{N}:` prefix (`N = design.id + 1`; see Current Context) so
-     only the contacting design recolors (`design_contact_count` in `state.rs`).
-   - [x] Leave `CadCoil` (yellow) and the static GLB `GeneratedCoil` layer
-     untouched (the tint keys on `LoadedDesignEntityTag`, not `GroupTag`).
-   - [x] Log `hardware contacts: N/M coils` when a report lands so the pipeline
-     is diagnosable from the console as well as the panel badge.
+3. Split hardware targets from group-level to part-level evidence.
+   - [ ] Replace or augment `MachineMeshes.hardware: Vec<(String, geom::Mesh)>`
+     with a target type carrying `Group`, group label, `PartLabel`, and mesh.
+   - [ ] Keep a grouped aggregate only if needed for performance, but keep the
+     part-level labels available for UI and tinting.
+   - [ ] Update `scene.rs::spawn_gltf_nodes` so the same node label that drives
+     `PartLabel` also identifies the collision target.
+   - [ ] Keep the `CadCoil` / `GeneratedCoil` exclusion at the `Group` predicate,
+     not scattered through UI or material code.
+   - [ ] Add tests proving sensors, solenoid, REMC, vessel/shell, frame, sample,
+     and `Group::Banana` produce hardware targets, while CAD/generated coil
+     overlays do not.
 
-4. Surface contact in the panel.
-   - [ ] In `crates/app/src/ui.rs`, add a compact contact indicator to each
-     `Loaded JSON` row: e.g. `● contact` (red) vs `✓ clear`, optionally with the
-     contacting-coil count.
-   - [ ] When a design is hidden or removed from the list, drop its contact flag
-     and clear any red coloring.
-   - [ ] Ensure a CSV load clears JSON contact state the same way it clears
-     loaded JSON design state today.
+4. Add impacted hardware tint/outline.
+   - [ ] Track spawned static hardware render entities by hardware target key
+     (`Group` plus `PartLabel` or node name).
+   - [ ] Add an alarm material override or overlay state for impacted hardware
+     targets; restore the original group material when the contact clears.
+   - [ ] Start with tint/emissive highlight using existing `ClipMaterial`.
+     Screen-space outlines are a later rendering feature unless Bevy support is
+     already present locally.
+   - [ ] Ensure hardware tint respects cutaway and does not change hardware
+     visibility toggles.
+   - [ ] Add a test that yellow CAD banana solids never receive the hardware
+     target alarm state.
+
+5. Add violation panel triage.
+   - [ ] Add a `Hardware violations` panel section grouped by loaded design.
+   - [ ] For each visible design, show contact count, worst known severity, and
+     impacted hardware group/part names.
+   - [ ] For hidden designs, show hidden/not evaluated rather than clear.
+   - [ ] Keep text explicit: `hit`, `near`, `clear`, `hidden`.
+   - [ ] Add an isolate action that toggles one design visible without changing
+     the loaded list.
+
+6. Add click-to-focus and markers.
+   - [ ] Add a selected violation state keyed by design, coil, and hardware target.
+   - [ ] For binary overlap records without witness points, focus the camera on a
+     conservative point: coil centerline segment nearest the target, target
+     bounds center, or later a segment-level hit point. Label the source of the
+     marker so it is not mistaken for exact penetration evidence.
+   - [ ] For positive-clearance records, use `Contact.witness` when available and
+     place the marker at the midpoint of the witness pair.
+   - [ ] Render markers only for selected rows by default; provide a toggle to
+     show all markers after performance and visual-noise QA.
+   - [ ] Add a pure test for focus target selection from a contact record.
+
+7. Add hit-region-only coil coloring.
+   - [ ] Define a coil render segmentation strategy, such as centerline-span
+     chunks aligned to generated U-channel rings.
+   - [ ] Emit per-segment material ownership or a shader attribute path so a hit
+     span can turn red without recoloring the whole coil.
+   - [ ] Compute segment-level contacts only for coils that already have a
+     group/part contact in the coarse pass.
+   - [ ] Keep whole-coil red as the fallback when segment evidence is unavailable
+     or too expensive.
+   - [ ] Add tests that segment hit ranges map back to the expected scene coil id
+     and do not recolor other designs.
+
+8. Add near-clearance and amber severity.
+   - [ ] Decide the owner and value of the amber threshold: hardware-team global
+     margin, solver contract margin, or a viewer-only inspection margin.
+   - [ ] Extend the core report to compute positive minimum `gap_mm` for hardware
+     targets using the existing `contact_between(...)` pattern.
+   - [ ] Treat `overlapping = true` as red hit, `0 < gap_mm <= threshold` as amber
+     near, and `gap_mm > threshold` as clear.
+   - [ ] Do not display negative penetration values. For overlaps, display `hit`
+     or `contact`; for near misses, display positive `gap_mm`.
+   - [ ] Add regression tests for red contact, amber near-clearance, and green
+     clear cases.
+
+9. Add "show violations only".
+   - [ ] Define the filter scope explicitly: loaded designs, loaded coil meshes,
+     hardware targets, panel rows, or all of them.
+   - [ ] Implement as a viewer state toggle that filters from contact records,
+     not by recomputing geometry.
+   - [ ] Keep yellow CAD reference coils excluded from violation filtering unless
+     the user explicitly enables reference overlays.
+   - [ ] Add a manual QA checklist for multi-design scenes where one design is
+     clear and another hits hardware.
 
 ## Validation Plan
 
-- [ ] `cargo fmt --check`
-- [ ] `cargo clippy -p hbt-clearance-app -- -D warnings`
-- [ ] `cargo clippy -p hbt-clearance-core -- -D warnings`
-- [ ] `cargo test -p hbt-clearance-core interference -- --nocapture`
-- [ ] After adding the core overlap helper: a unit test with a coil U-channel
-  intersecting a cube target asserting `true`, and a disjoint coil asserting
-  `false`.
-- [ ] A multi-design test with different `Params` values asserting each design's
-  contact flag uses its own conductor dimensions.
-- [ ] `cargo test -p hbt-clearance-app`
-- [ ] An app test that the harvested combined hardware surface includes
-  vessel/shell/frame hardware and excludes `Group::CadCoil`/`Group::GeneratedCoil`.
-- [ ] An app/UI test that a contacting loaded design shows the contact indicator
-  and a clear design does not.
-- [ ] `cargo check -p hbt-clearance-app --target wasm32-unknown-unknown`
-- [ ] `HBT_SMOKE=1 HBT_SMOKE_FRAMES=180 cargo run -p hbt-clearance-app`
-- [ ] Manual native: load a real viewer artifact JSON; verify the panel and
-  coloring compute asynchronously and the scene stays responsive.
-- [ ] Manual native: use a deliberately shifted JSON that intersects hardware;
-  verify the coil turns red and the row shows contact.
-- [ ] Manual native: toggle that design off; verify the red coloring and contact
-  row disappear.
-- [ ] Manual visual QA: yellow CAD banana solids stay yellow/reference-only and
-  never trigger contact coloring.
+- [x] `cargo fmt --check`
+- [x] `cargo clippy -p hbt-clearance-core -- -D warnings`
+- [x] `cargo clippy -p hbt-clearance-app -- -D warnings`
+- [x] `cargo check -p hbt-clearance-app --target wasm32-unknown-unknown`
+- [x] `cargo test -p hbt-clearance-core`
+- [x] `cargo test -p hbt-clearance-app`
+- [x] Exact reporter check:
+  ```sh
+  cargo run -p hbt-clearance-core --example hardware_contact_report -- /Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json
+  ```
+  returned `schema_version=1`, `hits=5`, and `total_coils=10`.
+- [ ] Release-mode promotion-gate check:
+  ```sh
+  cargo run --release -p hbt-clearance-core --example hardware_contact_report -- <viewer-artifact.json>
+  ```
+- [ ] Regression: toggling a contacting loaded design off removes red coloring and
+  does not show `clear` for that hidden row.
+- [ ] Regression: a visible clear loaded design shows clear only after an
+  evaluated report exists.
+- [ ] Regression: hardware target harvest includes all static hardware groups and
+  excludes `CadCoil` / `GeneratedCoil`.
+- [ ] Regression: impacted hardware tint restores original material after the
+  contact clears.
+- [ ] Regression: panel rows, markers, and scene colors all derive from the same
+  contact record for a multi-design load.
+- [ ] Manual native QA: drag/drop at least two viewer JSON artifacts, toggle them
+  independently, and verify contact badges, scene alarms, and report latency.
+- [ ] Manual native QA after each rendering-path change:
+  ```sh
+  HBT_SMOKE=1 HBT_SMOKE_FRAMES=180 cargo run -p hbt-clearance-app
+  ```
+- [ ] Visual QA with Computer Use or equivalent: verify red/amber/clear signals
+  are legible over vessel transparency and do not occlude loaded-design controls.
 
 ## Risks and Mitigations
 
-- Risk: Binary contact misses a near-miss — a coil 0.1 mm from hardware reads as
-  clear (not red).
-  Mitigation: This is by design for v1. A single global "too close" distance can
-  be added later (one number, not a per-group table) if assembly reality needs it.
+- Risk: Hidden designs can be misreported as clear.
+  Mitigation: Make evaluated visibility explicit in the contact-record layer and
+  block clear badges for hidden designs.
 
-- Risk: Recoloring a design's coils red hides its normal identity color while in
-  contact.
-  Mitigation: Restore the design's color as soon as it clears; coloring is
-  local to that design's own `ClipMaterial`. A "keep identity color" toggle is a
-  later option.
+- Risk: Hardware tinting at group level over-highlights too much geometry.
+  Mitigation: split targets by part/node label before using hardware tint as an
+  operator-facing signal; use group-level tint only as an explicitly labeled
+  fallback.
 
-- Risk: The drawn coil frame uses the aggregate `AppParams` (`rebuild_coils`),
-  but a per-design contact check would use each design's own `params`. With
-  multiple designs of differing conductor dimensions, a coil could be colored red
-  on a verdict computed from geometry different from what is drawn.
-  Mitigation: For v1 use one param source for both render and check. Thread
-  per-design `params` into `rebuild_coils` only if per-design conductor
-  dimensions matter; otherwise check the same aggregate geometry that is drawn.
+- Risk: Hit markers imply exact penetration evidence when only boolean overlap
+  is known.
+  Mitigation: label overlap markers as hit markers, not penetration witnesses;
+  show numeric labels only for positive clearances with witness evidence.
 
-- Risk: Hidden hardware groups are skipped, creating false clearance confidence.
-  Mitigation: Harvest all static hardware regardless of UI visibility; treat
-  visibility as visual only.
+- Risk: Segment-level coil coloring creates too many entities/materials and
+  slows loading.
+  Mitigation: keep the coarse whole-coil alarm as the default, compute segments
+  only for already-contacting coils, and measure before enabling all markers or
+  all segments by default.
 
-- Risk: Open or non-watertight hardware meshes make inside/outside tests
-  unreliable.
-  Mitigation: Use parry surface intersection (`intersection_test`) as the
-  binding truth; never derive penetration from inside/outside.
+- Risk: Amber threshold becomes a hidden policy decision.
+  Mitigation: require one documented global threshold with units and owner before
+  rendering amber or "near" labels.
 
-- Risk: Hardware harvest accidentally includes the yellow CAD banana solids.
-  Mitigation: Drive harvest off `Group` membership and add explicit tests for the
-  `CadCoil`/`GeneratedCoil` exclusions.
-
-- Risk: Per-design contact checks are slower than the current report.
-  Mitigation: Keep the work in `AsyncComputeTaskPool`, cache the combined static
-  hardware surface once, and use the cheap overlap query (not distance).
+- Risk: Per-design conductor dimensions diverge from rendered geometry.
+  Mitigation: either keep checking the aggregate `AppParams` that is drawn, or
+  thread per-design `Params` into both render mesh generation and contact checks
+  in the same change.
 
 ## Completion Criteria
 
-- [ ] A visible loaded JSON coil that overlaps/touches static hardware renders
-  red in the scene.
-- [ ] A loaded JSON coil with no hardware contact keeps its normal color.
-- [x] Each visible coil is evaluated against the drawn geometry and its contact
-  rolls up per design via the `json{N}:` id prefix. (v1 checks the aggregate
-  `AppParams` that is rendered, so the red verdict always matches what is shown;
-  per-design conductor dimensions are the deferred option — see Risks.)
-- [ ] The `Loaded JSON` panel shows a per-design contact / clear indicator.
-- [ ] Yellow CAD banana solids and generated/reference banana overlays are never
-  treated as hardware targets and never recolored.
-- [ ] The contact check runs async and does not reintroduce the post-load freeze.
-- [ ] Validation commands and manual QA items above pass.
+- [ ] Hidden loaded designs never show `clear`; they show hidden/not evaluated or
+  no badge.
+- [ ] Every violation indicator in the scene and UI derives from one contact
+  record source.
+- [ ] Impacted static hardware targets can be highlighted and restored without
+  affecting yellow CAD banana references.
+- [ ] The panel lists loaded designs, hit counts, severity, and impacted
+  hardware names for visible evaluated designs.
+- [ ] Click-to-focus centers the camera on a selected violation using documented
+  marker evidence.
+- [ ] Near-clearance/amber labels use positive `gap_mm` only and have a documented
+  threshold.
+- [ ] "Show violations only" filters visible designs/geometry/panel rows according
+  to documented semantics.
+- [ ] All validation items required for the implemented phase pass.
 
 ## Open Questions
 
-- Add a single global "too close" distance later (one number) for near-miss
-  warning, or keep contact strictly binary?
-- Resolved (v1, de facto): CSV-loaded coils get contact coloring too — the check
-  runs on the `Coils` resource, which carries CSV coils after a CSV load. They
-  get no panel badge (CSV loads clear `LoadedJsonDesigns`, so there is no design
-  row), only the red scene coloring. Revisit only if CSV coils should be exempt.
-- Color the whole coil red, or only the contacting segment?
-- Also tint the impacted hardware part, or color the coil only? (Tinting would
-  require the per-part harvest dropped from v1.)
+- Who owns the amber near-clearance threshold, and what exact value/units should
+  the viewer use?
+- Should vessel/shell contacts appear in the same `Hardware violations` panel as
+  sensors/solenoid/REMC/frame/sample/banana, or should vessel/shell keep their
+  existing interference-report presentation?
+- What is the acceptable default for overlap markers before exact hit-region
+  evidence exists: target bounds center, nearest coil centerline segment, or no
+  marker until segment-level evidence lands?
+- What segment granularity is acceptable for hit-region coloring without making
+  JSON loads visibly slower?
+- Should "show violations only" hide clear hardware groups too, or only filter
+  loaded JSON designs and coils?
