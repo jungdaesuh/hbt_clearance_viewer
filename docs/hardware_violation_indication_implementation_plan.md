@@ -65,9 +65,21 @@ be updated as code lands, not treated as a static design note.
   `PartLabel` to static hardware render entities, but there is no target-key to
   render-entity index yet for hardware tinting or click-to-focus.
 - `crates/core/examples/hardware_contact_report.rs` is the machine-readable
-  contact oracle. On
+  raw contact oracle. Its `hits` count includes every target in its `GROUPS`
+  table: vessel, shells, sensors, solenoid, REMC, frame, sample, and
+  banana-frame. On
   `/Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json`,
-  it returns `schema_version=1`, `hits=5`, and `total_coils=10`.
+  it returns `schema_version=1`, raw `hits=5`, and `total_coils=10`.
+- Downstream solver keep-out handoffs may apply a narrower policy than the raw
+  viewer oracle. The current keep-out handoff treats `banana-frame` as a legacy
+  mount and excludes it from real-cloud hardware counts; applying that policy to
+  the M7 fixture gives 4 real-cloud hit coils, because `banana_001` touches only
+  `banana-frame`.
+- `hardware_contact_report.rs` and `hardware_phase_scan.rs` currently duplicate
+  the static-hardware node table that the viewer derives from `Group::ALL` /
+  `Group::is_static_hardware()`. They are intended to mirror the viewer, but no
+  parity test currently proves that the reporter, phase scan, and viewer harvest
+  stay in sync.
 - Known bug: when a loaded design is hidden, the recomputed report excludes its
   coils but the row can still show `clear` because zero current contacts are
   treated as a clear result instead of "not evaluated".
@@ -123,6 +135,8 @@ of contradictory UI.
    - [x] Add machine-readable `hardware_contact_report` for promotion-gate use.
    - [x] Document the `hardware_contact_report` optional bracket-width /
      bracket-depth override in the example usage and related handoff.
+   - [x] Distinguish raw viewer/reporter hit counts from narrower downstream
+     real-cloud hardware counts used by the solver keep-out handoff.
    - [ ] Fix hidden-design row semantics: a hidden design must not show `clear`;
      show no badge or an explicit `hidden`/`not evaluated` state.
    - [ ] Add a regression test for toggling a contacting design off and verifying
@@ -147,6 +161,9 @@ of contradictory UI.
      designs, and multiple visible JSON designs.
 
 3. Split hardware targets from group-level to part-level evidence.
+   - [ ] Add a reporter/phase-scan/viewer target parity test, or move the static
+     target table to a shared source that the viewer harvest, `hardware_phase_scan`,
+     and `hardware_contact_report` all consume.
    - [ ] Replace or augment `MachineMeshes.hardware: Vec<(String, geom::Mesh)>`
      with a target type carrying `Group`, group label, `PartLabel`, and mesh.
    - [ ] Keep a grouped aggregate only if needed for performance, but keep the
@@ -229,6 +246,10 @@ of contradictory UI.
 
 ## Validation Plan
 
+Run commands from
+`/Users/suhjungdae/code/columbia/CAD/banana_coils/hbt_clearance_viewer` unless a
+command explicitly changes directory.
+
 - [x] `cargo fmt --check`
 - [x] `cargo clippy -p hbt-clearance-core -- -D warnings`
 - [x] `cargo clippy -p hbt-clearance-app -- -D warnings`
@@ -239,29 +260,44 @@ of contradictory UI.
   ```sh
   cargo run -p hbt-clearance-core --example hardware_contact_report -- /Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json
   ```
-  returned `schema_version=1`, `hits=5`, and `total_coils=10`.
-- [ ] Release-mode promotion-gate check:
+  returned `schema_version=1`, raw `hits=5`, and `total_coils=10`.
+- [x] Exact release-mode reporter check:
   ```sh
-  cargo run --release -p hbt-clearance-core --example hardware_contact_report -- <viewer-artifact.json>
+  cargo run --release -q -p hbt-clearance-core --example hardware_contact_report -- /Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json
   ```
+  returned `schema_version=1`, raw `hits=5`, and `total_coils=10`.
 - [ ] Regression: toggling a contacting loaded design off removes red coloring and
   does not show `clear` for that hidden row.
 - [ ] Regression: a visible clear loaded design shows clear only after an
   evaluated report exists.
 - [ ] Regression: hardware target harvest includes all static hardware groups and
   excludes `CadCoil` / `GeneratedCoil`.
+- [ ] Regression: reporter, phase scan, and viewer target mapping stay in sync
+  across group labels and node names.
+- [ ] Regression: hardware-contact frame contract proves loaded coil centerlines,
+  generated solids, and GLB hardware are all in the same metre frame before
+  identity-pose contact queries are trusted.
 - [ ] Regression: impacted hardware tint restores original material after the
   contact clears.
 - [ ] Regression: panel rows, markers, and scene colors all derive from the same
   contact record for a multi-design load.
-- [ ] Manual native QA: drag/drop at least two viewer JSON artifacts, toggle them
-  independently, and verify contact badges, scene alarms, and report latency.
+- [ ] Manual native QA: drag/drop these two viewer JSON artifacts, toggle them
+  independently, and verify contact badges, scene alarms, and report latency:
+  - `/Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json`
+    should show raw `5/10 hit` in the current viewer/reporter semantics; applying
+    the solver keep-out real-cloud subset gives 4 hit coils.
+  - `/Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M17b_keepout_w2e5/mpol=10-ntor=10-b5944e3d/surf_opt_boozer_surface.viewer.json`
+    should show raw `9/10 hit` in the current viewer/reporter semantics.
 - [ ] Manual native QA after each rendering-path change:
   ```sh
   HBT_SMOKE=1 HBT_SMOKE_FRAMES=180 cargo run -p hbt-clearance-app
   ```
-- [ ] Visual QA with Computer Use or equivalent: verify red/amber/clear signals
-  are legible over vessel transparency and do not occlude loaded-design controls.
+- [ ] Current v1 visual QA with Computer Use or equivalent: verify red/clear
+  signals are legible over vessel transparency and do not occlude loaded-design
+  controls.
+- [ ] Future amber visual QA: after the near-clearance threshold is owned and
+  implemented, verify amber is visually distinct from red contact and normal
+  clear geometry.
 
 ## Risks and Mitigations
 
@@ -289,6 +325,21 @@ of contradictory UI.
   Mitigation: require one documented global threshold with units and owner before
   rendering amber or "near" labels.
 
+- Risk: Raw viewer/reporter `hits` are mistaken for solver keep-out real-cloud
+  hardware counts.
+  Mitigation: keep the raw-vs-policy distinction explicit; downstream gating
+  must state which hardware subset it counts.
+
+- Risk: Reporter and phase-scan target tables drift from the viewer's
+  `Group::is_static_hardware()` harvest.
+  Mitigation: add a parity test or shared target table before relying on the
+  reporter as a buildability oracle.
+
+- Risk: Contact checks are run in the wrong frame.
+  Mitigation: add a frame-contract regression for loaded centerlines, generated
+  solids, and GLB hardware before using identity-pose contact results as an
+  acceptance gate.
+
 - Risk: Per-design conductor dimensions diverge from rendered geometry.
   Mitigation: either keep checking the aggregate `AppParams` that is drawn, or
   thread per-design `Params` into both render mesh generation and contact checks
@@ -310,7 +361,9 @@ of contradictory UI.
   threshold.
 - [ ] "Show violations only" filters visible designs/geometry/panel rows according
   to documented semantics.
-- [ ] All validation items required for the implemented phase pass.
+- [ ] Each phase can be marked complete only after the validation items added for
+  that phase pass; the v1 validation suite alone does not close future tint,
+  marker, near-clearance, or filtering phases.
 
 ## Open Questions
 
