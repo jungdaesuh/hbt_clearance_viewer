@@ -71,7 +71,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("read viewer artifact '{artifact_path}': {e}"))?;
     let artifact = parse_boozer_render_artifact(&text)
         .map_err(|e| format!("parse viewer artifact '{artifact_path}': {e}"))?;
-    let params = artifact.to_params();
+    let mut params = artifact.to_params();
+    // Investigation override: optional args 2,3 set the winding-pack cross-section
+    // (mm) so the swept-solid contact can be evaluated at a smaller pack without
+    // re-optimizing the coils. Defaults to the artifact/canonical 29x20.
+    if let Some(w) = std::env::args().nth(2).and_then(|s| s.parse::<f64>().ok()) {
+        params.bracket_w_mm = w;
+    }
+    if let Some(d) = std::env::args().nth(3).and_then(|s| s.parse::<f64>().ok()) {
+        params.bracket_d_mm = d;
+    }
     let coils = artifact.to_coil_set();
 
     let (document, buffers, _images) =
