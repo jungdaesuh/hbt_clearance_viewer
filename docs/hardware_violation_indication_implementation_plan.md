@@ -65,16 +65,17 @@ be updated as code lands, not treated as a static design note.
   `PartLabel` to static hardware render entities, but there is no target-key to
   render-entity index yet for hardware tinting or click-to-focus.
 - `crates/core/examples/hardware_contact_report.rs` is the machine-readable
-  raw contact oracle. Its `hits` count includes every target in its `GROUPS`
+  raw contact reporter. Its `hits` count includes every target in its `GROUPS`
   table: vessel, shells, sensors, solenoid, REMC, frame, sample, and
   banana-frame. On
   `/Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json`,
   it returns `schema_version=1`, raw `hits=5`, and `total_coils=10`.
 - Downstream solver keep-out handoffs may apply a narrower policy than the raw
-  viewer oracle. The current keep-out handoff treats `banana-frame` as a legacy
-  mount and excludes it from real-cloud hardware counts; applying that policy to
-  the M7 fixture gives 4 real-cloud hit coils, because `banana_001` touches only
-  `banana-frame`.
+  viewer reporter. `/Users/suhjungdae/code/columbia/autoresearch/program_cw_poloidal_legacy_fix_signs.md`
+  treats the remaining `banana-frame` contact as legacy-mount noise while the
+  real in-vessel keep-out cloud is Mirnov sensor arrays, solenoid mounts, and
+  REMC mounts; applying that policy to the M7 fixture gives 4 real-cloud hit
+  coils, because `banana_001` touches only `banana-frame`.
 - `hardware_contact_report.rs` and `hardware_phase_scan.rs` currently duplicate
   the static-hardware node table that the viewer derives from `Group::ALL` /
   `Group::is_static_hardware()`. They are intended to mirror the viewer, but no
@@ -114,8 +115,10 @@ of contradictory UI.
 
 - Loaded JSON coil designs are the moving/test geometry. STEP/CAD hardware is a
   static target for the current viewer session.
-- All GLB hardware meshes, generated coil meshes, and loaded coil centerlines are
-  in the same metre frame.
+- Frame assumption to prove: GLB hardware meshes, generated coil meshes, and
+  loaded coil centerlines are expected to be in the same metre frame, but this
+  plan does not treat identity-pose contact checks as promotion evidence until
+  the frame-contract regression below exists.
 - Contact checks should include static hardware even if that hardware group is
   visually hidden.
 - `Group::Banana` is hardware, not a yellow CAD reference coil.
@@ -132,11 +135,15 @@ of contradictory UI.
    - [x] Color contacting loaded coil tubes/frames red and emissive.
    - [x] Tint contacting loaded design solid artifacts red and emissive.
    - [x] Show per-design `Loaded JSON` contact/clear badges.
-   - [x] Add machine-readable `hardware_contact_report` for promotion-gate use.
+   - [x] Add machine-readable `hardware_contact_report` as a raw contact
+     reporter consumed by downstream audit tooling.
    - [x] Document the `hardware_contact_report` optional bracket-width /
-     bracket-depth override in the example usage and related handoff.
+     bracket-depth override in the example usage at
+     `crates/core/examples/hardware_contact_report.rs`.
    - [x] Distinguish raw viewer/reporter hit counts from narrower downstream
      real-cloud hardware counts used by the solver keep-out handoff.
+   - [ ] Promote the reporter to buildability/promotion-gate evidence only after
+     the reporter/viewer target parity and frame-contract regressions pass.
    - [ ] Fix hidden-design row semantics: a hidden design must not show `clear`;
      show no badge or an explicit `hidden`/`not evaluated` state.
    - [ ] Add a regression test for toggling a contacting design off and verifying
@@ -260,12 +267,16 @@ command explicitly changes directory.
   ```sh
   cargo run -p hbt-clearance-core --example hardware_contact_report -- /Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json
   ```
-  returned `schema_version=1`, raw `hits=5`, and `total_coils=10`.
+  returned `schema_version=1`, raw `hits=5`, and `total_coils=10`. This proves
+  the current reporter output for that fixture only; it does not prove promotion
+  readiness before target-parity and frame-contract regressions exist.
 - [x] Exact release-mode reporter check:
   ```sh
   cargo run --release -q -p hbt-clearance-core --example hardware_contact_report -- /Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json
   ```
-  returned `schema_version=1`, raw `hits=5`, and `total_coils=10`.
+  returned `schema_version=1`, raw `hits=5`, and `total_coils=10`. This proves
+  the release binary matches the current raw reporter semantics only; it does
+  not close the target-parity or frame-contract gates.
 - [ ] Regression: toggling a contacting loaded design off removes red coloring and
   does not show `clear` for that hidden row.
 - [ ] Regression: a visible clear loaded design shows clear only after an

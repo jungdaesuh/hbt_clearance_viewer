@@ -1,11 +1,10 @@
-//! Machine-readable hardware-contact reporter — the promotion gate's independent
-//! oracle.
+//! Machine-readable raw hardware-contact reporter.
 //!
 //! Loads a `*.viewer.json` design + the static HBT-EP hardware GLB exactly like
 //! [`hardware_phase_scan`] does (same GLB path, same group construction), but at
 //! Δφ = 0 only (NO rotation): it answers "as built, which coils touch hardware?".
-//! The autoresearch promotion gate (Python) consumes the single JSON object this
-//! prints to stdout; this binary is a pure reporter and never decides buildability.
+//! Downstream audit tooling consumes the single JSON object this prints to stdout;
+//! this binary is a pure reporter and never decides buildability or promotion.
 //!
 //! Usage:
 //!   cargo run --release -p hbt-clearance-core --example hardware_contact_report -- \
