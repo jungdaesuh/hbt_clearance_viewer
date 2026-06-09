@@ -149,7 +149,8 @@ this plan covers Phases 2–9 and keeps Phase 1 as a completed reference.
 1. Geometry generation in core (display-grade).
    - [ ] Add `glam` to core. Port `frames(P, R0)` → per-point `{tangent, radial,
      tangential}`; golden-test against a Node dump of the HTML `frames()`.
-   - [ ] Port `buildUChannel` (8-pt profile, 29×20 mm, 3 mm wall) →
+   - [ ] Port `buildUChannel` (8-pt profile from `Params`; Type KK default
+     46.1772 x 16.256 mm, 3 mm wall) →
      `(Vec<[f32;3]>, Vec<u32>)`; visual golden (vertex/tri counts + spot points).
    - [ ] Tube generation: closed Catmull-Rom (tension 0) through centerline +
      12-gon sweep (r = 6 mm) → mesh. (Display only; clearances never use it.)

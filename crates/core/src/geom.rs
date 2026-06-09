@@ -158,7 +158,8 @@ pub fn u_channel(coil: &[Point], r0: f64, half_w: f64, half_d: f64, wall: f64) -
 
 /// [`u_channel`] with the viewer's parameters: `half_w = bracket_w_mm/2000`,
 /// `half_d = bracket_d_mm/2000`, `wall = 0.003 m`, `r0 = winding_r0` (so the
-/// frame is the canonical 29×20 mm channel with a 3 mm wall).
+/// frame follows the active `Params`; defaults are the Type KK
+/// 46.1772 x 16.256 mm channel with a 3 mm wall).
 pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
     u_channel(
         coil,
