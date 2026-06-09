@@ -29,6 +29,8 @@ pub struct BoozerRenderArtifact {
     pub coordinate_frame: String,
     #[serde(default)]
     pub winding_surface: Option<WindingSurface>,
+    #[serde(default)]
+    pub hardware_contract: Option<RenderHardwareContract>,
     #[serde(rename = "tf_current_kA", default)]
     pub tf_current_ka: Option<f64>,
     pub coils: Vec<RenderedCoil>,
@@ -65,6 +67,10 @@ impl BoozerRenderArtifact {
         if let Some(winding) = &self.winding_surface {
             params.winding_r0 = winding.r0_m;
             params.winding_a = winding.a_m;
+        }
+        if let Some(contract) = &self.hardware_contract {
+            params.bracket_w_mm = contract.bracket_width_mm;
+            params.bracket_d_mm = contract.bracket_depth_mm;
         }
         params.tf_ka = self.tf_current_ka;
         params
@@ -104,6 +110,16 @@ pub struct WindingSurface {
     #[serde(rename = "R0_m")]
     pub r0_m: f64,
     pub a_m: f64,
+}
+
+/// Swept hardware envelope dimensions carried by the converter.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RenderHardwareContract {
+    pub contract_id: String,
+    pub bracket_width_mm: f64,
+    pub bracket_depth_mm: f64,
+    #[serde(default)]
+    pub orientation: Option<String>,
 }
 
 /// One rendered coil centerline.
@@ -159,6 +175,7 @@ pub enum RenderArtifactError {
     NonFinitePoint(String),
     InvalidSource(String),
     InvalidWindingSurface,
+    InvalidHardwareContract,
     InvalidCurrent(String),
     InvalidMesh(String),
 }
@@ -193,6 +210,7 @@ impl fmt::Display for RenderArtifactError {
             }
             Self::InvalidSource(message) => write!(f, "invalid render-artifact source: {message}"),
             Self::InvalidWindingSurface => write!(f, "invalid winding-surface dimensions"),
+            Self::InvalidHardwareContract => write!(f, "invalid hardware-contract dimensions"),
             Self::InvalidCurrent(name) => write!(f, "non-finite current value for '{name}'"),
             Self::InvalidMesh(message) => write!(f, "invalid generated mesh: {message}"),
         }
@@ -278,6 +296,7 @@ fn validate_artifact(artifact: &BoozerRenderArtifact) -> Result<(), RenderArtifa
     }
     validate_source(&artifact.source)?;
     validate_winding(artifact.winding_surface)?;
+    validate_hardware_contract(artifact.hardware_contract.as_ref())?;
     validate_optional_current("tf_current_kA", artifact.tf_current_ka)?;
     validate_coils(&artifact.coils)?;
     validate_meshes(&artifact.generated_meshes)
@@ -327,6 +346,24 @@ fn validate_winding(winding: Option<WindingSurface>) -> Result<(), RenderArtifac
         }
         if winding.r0_m <= 0.0 || winding.a_m <= 0.0 {
             return Err(RenderArtifactError::InvalidWindingSurface);
+        }
+    }
+    Ok(())
+}
+
+fn validate_hardware_contract(
+    contract: Option<&RenderHardwareContract>,
+) -> Result<(), RenderArtifactError> {
+    if let Some(contract) = contract {
+        if contract.contract_id.trim().is_empty() {
+            return Err(RenderArtifactError::InvalidHardwareContract);
+        }
+        if !contract.bracket_width_mm.is_finite()
+            || !contract.bracket_depth_mm.is_finite()
+            || contract.bracket_width_mm <= 0.0
+            || contract.bracket_depth_mm <= 0.0
+        {
+            return Err(RenderArtifactError::InvalidHardwareContract);
         }
     }
     Ok(())

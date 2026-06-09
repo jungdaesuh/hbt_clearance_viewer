@@ -36,12 +36,12 @@ fn sample_metadata_overlays_params() {
     assert_eq!(params.winding_a, 0.21, "winding_surface_a_m -> winding_a");
     assert_eq!(params.vessel_a, 0.222, "vessel_a_m -> vessel_a");
     assert_eq!(
-        params.bracket_w_mm, 29.0,
-        "bracket_width_mm -> bracket_w_mm"
+        params.bracket_w_mm, 46.1772,
+        "missing bracket_width_mm preserves Type KK default"
     );
     assert_eq!(
-        params.bracket_d_mm, 20.0,
-        "bracket_depth_mm -> bracket_d_mm"
+        params.bracket_d_mm, 16.256,
+        "missing bracket_depth_mm preserves Type KK default"
     );
     assert_eq!(params.tf_ka, Some(-80.0), "tf_current_kA -> tf_ka");
     assert_eq!(
@@ -124,7 +124,7 @@ fn sample_clearances_are_physical() {
     // The bundled sample is the box_lever_matrix run emitted by
     // tools/export_sample_coils.py (run_id box_lever_matrix_2026-05-28/...): 10
     // banana coils whose nearest centerline coil-coil approach is ~45.4 mm, and
-    // whose 20 mm frame still cannot sit purely outboard of that gap.
+    // whose Type KK outer channel still cannot sit purely outboard of that gap.
     let parsed = parse_coil_csv(SAMPLE).expect("sample parses");
     let mut params = Params::default();
     params.apply_meta(meta_pairs(&parsed));
@@ -137,7 +137,7 @@ fn sample_clearances_are_physical() {
     );
     assert!(
         !report.outboard_fits,
-        "20 mm frame can't sit outboard of the ~45 mm centerline coil-coil gap"
+        "Type KK outer channel can't sit outboard of the ~45 mm centerline coil-coil gap"
     );
 }
 

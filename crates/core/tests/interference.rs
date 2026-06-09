@@ -584,15 +584,16 @@ fn interference_on_designed_set_is_clear_and_physical() {
     }
 
     // coil↔coil: the as-built surface min must be positive, physically plausible,
-    // and tighter than the centerline 49 mm worst case (the bracket eats into it).
+    // and tighter than the centerline 49 mm worst case. The wider Type KK outer
+    // channel nearly closes the tightest golden-set gap but still stays disjoint.
     assert!(
         report.cc_min_mm > 0.0 && report.cc_min_mm < 49.0,
         "cc_min_mm {} mm should be in (0, 49) — surfaces tighter than centerline",
         report.cc_min_mm
     );
     assert!(
-        (5.0..=35.0).contains(&report.cc_min_mm),
-        "cc_min_mm {} mm outside the expected ~5–35 mm band",
+        (0.5..=35.0).contains(&report.cc_min_mm),
+        "cc_min_mm {} mm outside the expected Type KK ~0.5–35 mm band",
         report.cc_min_mm
     );
     assert_ne!(
@@ -602,7 +603,8 @@ fn interference_on_designed_set_is_clear_and_physical() {
     );
 
     // coil↔shell: the conducting shell sits inboard of the coils, so there is a
-    // real positive, finite gap (this run reports ~9.6 mm) — and a witness for it.
+    // real positive, finite gap (this Type KK default reports a few mm) and a
+    // witness for it.
     assert!(
         report.shell_min_mm.is_finite() && report.shell_min_mm > 0.0,
         "shell_min_mm {} mm must be finite-positive",
@@ -619,12 +621,10 @@ fn interference_on_designed_set_is_clear_and_physical() {
     }
 
     // coil↔vessel: this is the engine's whole reason to exist. The coil winding
-    // surface (minor radius a≈0.215) sits only ~7 mm inside the vacuum-vessel
-    // inner wall (a≈0.222), and the U-channel bracket is 20 mm deep (±10 mm
-    // radial). The analytic engine already reports `outboard_fits = false`
-    // (20 mm frame won't fit the 7 mm wall room); the swept-solid engine confirms
-    // it by surface: the as-built frames bind / cross the vessel inner wall, so
-    // `vessel_min_mm == 0` and at least one coil is flagged `overlapping`. This is
+    // surface leaves little room inside the vacuum-vessel inner wall, and the
+    // Type KK outer-channel radial half-depth is 8.128 mm. The swept-solid engine
+    // confirms it by surface: the as-built frames bind / cross the vessel inner
+    // wall, so `vessel_min_mm == 0` and at least one coil is flagged `overlapping`. This is
     // a true as-built interference, NOT an engine fault — the headline capability
     // detecting what the centerline heuristic could only warn about.
     let vessel_binders = report

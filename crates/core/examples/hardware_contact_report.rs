@@ -15,6 +15,9 @@
 //!
 //! Output (exactly one JSON object on stdout):
 //!   {"schema_version":1,"design":"<name>","total_coils":N,"hits":M,
+//!    "bracket_width_mm":46.1772,"bracket_depth_mm":16.256,
+//!    "hardware_groups":["vessel","shells",...],
+//!    "vessel_shell_included":true,
 //!    "contacts":[{"coil":"<id>","touching":["<group>",...]},...]}
 //!
 //! Exit code: 0 whether or not there are hits (gate logic lives in Python). Only
@@ -74,9 +77,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let artifact = parse_boozer_render_artifact(&text)
         .map_err(|e| format!("parse viewer artifact '{artifact_path}': {e}"))?;
     let mut params = artifact.to_params();
-    // Investigation override: optional args 2,3 set the winding-pack cross-section
-    // (mm) so the swept-solid contact can be evaluated at a smaller pack without
-    // re-optimizing the coils. Defaults to the artifact/canonical 29x20.
+    // Investigation override: optional args 2,3 set the Type KK outer-channel
+    // cross-section (mm) without re-optimizing the coils.
     if let Some(w) = std::env::args().nth(2).and_then(|s| s.parse::<f64>().ok()) {
         params.bracket_w_mm = w;
     }
@@ -99,10 +101,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let contacts = hardware_contacts(&coils, &params, &hardware);
     let hits: Vec<&_> = contacts.iter().filter(|c| c.overlapping()).collect();
+    let hardware_groups: Vec<&str> = GROUPS.iter().map(|(label, _)| *label).collect();
+    let vessel_shell_included = hardware_groups.contains(&"vessel")
+        && hardware_groups.contains(&"shells");
 
     let report = json!({
         "schema_version": 1,
         "design": artifact.source.display_name,
+        "winding_R0_m": params.winding_r0,
+        "winding_a_m": params.winding_a,
+        "bracket_width_mm": params.bracket_w_mm,
+        "bracket_depth_mm": params.bracket_d_mm,
+        "hardware_groups": hardware_groups,
+        "vessel_shell_included": vessel_shell_included,
         "total_coils": contacts.len(),
         "hits": hits.len(),
         "contacts": hits

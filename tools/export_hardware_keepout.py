@@ -12,8 +12,8 @@ use. The output ``hardware_keepout.json`` feeds a simsopt
 quadrature replaced by these points).
 
 Deliberately excluded targets (recorded in the JSON):
-- vessel/shell: already constrained by the optimizer's winding-surface and
-  CS-distance terms;
+- vessel/shell: not included in this point-cloud optimizer proxy; promotion
+  must still run the swept-solid contact oracle that includes vessel/shell;
 - banana frame channel/collars: legacy mounting for the old coils, removed if
   new coils are installed;
 - frame pieces / sample parts: never contacted at any toroidal phase in the
@@ -51,17 +51,20 @@ GROUPS = {
     "remc": ["remc_end_flange", "remc_mid_chamber", "remc_shaft_collars"],
 }
 EXCLUDED = {
-    "vessel/shell": "handled by the optimizer's winding-surface + CS-distance terms",
+    "vessel/shell": (
+        "excluded from this point-cloud optimizer proxy; promotion must run the "
+        "swept-solid contact oracle that includes vessel/shell"
+    ),
     "banana_frame_channel/banana_collars": "legacy mounting for the old coils",
     "frame_pieces/sample": "never contacted at any phase in hardware_phase_scan",
 }
 
-# U-channel bracket (Params::default contract): 29 mm wide x 20 mm deep.
-BRACKET_W_MM = 29.0
-BRACKET_D_MM = 20.0
+# Type KK outer-channel bracket: wide face tangent/binormal, depth normal/radial.
+BRACKET_W_MM = 46.1772
+BRACKET_D_MM = 16.256
 SAFETY_MM = 5.0
-HALF_DIAGONAL_MM = math.hypot(BRACKET_W_MM / 2.0, BRACKET_D_MM / 2.0)  # ~17.6
-RECOMMENDED_MIN_DISTANCE_M = round((HALF_DIAGONAL_MM + SAFETY_MM) / 1000.0, 4)
+HALF_DIAGONAL_MM = math.hypot(BRACKET_W_MM / 2.0, BRACKET_D_MM / 2.0)
+RECOMMENDED_MIN_DISTANCE_M = (HALF_DIAGONAL_MM + SAFETY_MM) / 1000.0
 
 SEED = 0
 
