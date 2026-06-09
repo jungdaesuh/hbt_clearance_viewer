@@ -2,7 +2,7 @@
 """Generate the *as-designed* banana-coil CAD solids directly from the simsopt SSOT.
 
 Reads the 10 banana coils from a simsopt run (``surf_opt_boozer_surface.json`` or
-``biot_savart_opt.json``), sweeps a rounded 29x20 mm bar along each optimized
+``biot_savart_opt.json``), sweeps the Type KK outer channel along each optimized
 centerline, and writes:
 
 - a **STEP** file (10 named B-rep solids, millimetres) the hw team can import, and
@@ -13,8 +13,8 @@ centerline, and writes:
 The conductor frame is the winding-surface-anchored frame from the viewer's
 ``crates/core/src/geom.rs`` (ported here and parity-checked against the same golden),
 so the generated solid sits on the coils exactly as the viewer's as-built envelope
-does. Cross-section per the hardware contract: 29 mm binormal (tangential) x 20 mm
-normal (radial).
+does. Cross-section per the hardware contract: 46.1772 mm binormal (tangential)
+x 16.256 mm normal (radial).
 
 Units: build123d is millimetre-native, so geometry is built in mm and the STEP is
 written in mm (matching the hand-CAD); the GLB is scaled back to metres for the
@@ -35,11 +35,11 @@ from build123d import Compound, Plane, RectangleRounded, Spline, Unit, Vector, e
 
 from banana_coils_io import banana_coils, load_biotsavart, winding_surface_R0_a
 
-# Hardware-contract cross-section (banana_opt/hardware_contracts.py): the conductor
-# winding-pack envelope is 29 mm along the binormal (the frame's `tangential` axis)
-# and 20 mm along the normal/radial axis. mm, build123d-native.
-PACK_WIDTH_BINORMAL_MM = 29.0
-PACK_DEPTH_RADIAL_MM = 20.0
+# Hardware-contract cross-section (banana_opt/hardware_contracts.py): the Type KK
+# outer channel is 46.1772 mm along the binormal (the frame's `tangential` axis)
+# and 16.256 mm along the normal/radial axis. mm, build123d-native.
+PACK_WIDTH_BINORMAL_MM = 46.1772
+PACK_DEPTH_RADIAL_MM = 16.256
 M_TO_MM = 1000.0
 
 
@@ -87,13 +87,13 @@ def frame_parity_max_error(golden_dir: Path) -> float:
 
 
 def build_coil_solid(points_m: np.ndarray, r0: float, fillet_mm: float):
-    """A rounded 29x20 mm bar swept along one closed coil centerline.
+    """A rounded Type KK outer channel swept along one closed coil centerline.
 
     Directions come from the metres-space frame (unit vectors, scale-invariant); the
     geometry is built in mm. The section's orientation is anchored to the radial
     direction via a binormal guide spline (an auxiliary spine offset along radial),
-    reproducing geom.rs's radial-anchored frame so 29 mm lands on the binormal axis
-    and 20 mm on the radial axis.
+    reproducing geom.rs's radial-anchored frame so the wide face lands on the
+    binormal axis and the depth lands on the radial axis.
     """
     tangent, radial, _tangential = frames(points_m, r0)
     p_mm = np.asarray(points_m) * M_TO_MM
@@ -112,7 +112,7 @@ def rounded_rect_ring(half_u: float, half_v: float, r: float, per_corner: int) -
     """Closed CCW boundary of a rounded rectangle, half-extents ``(half_u, half_v)`` and
     corner radius ``r``, as ``(4*per_corner, 2)`` ``(u, v)`` points. ``u`` maps to the
     binormal (tangential) axis, ``v`` to the radial axis -- the same assignment the STEP
-    uses (29 mm binormal x 20 mm radial)."""
+    uses (46.1772 mm binormal x 16.256 mm radial)."""
     cu, cv = half_u - r, half_v - r
     corners = [(cu, cv, 0.0), (-cu, cv, 0.5), (-cu, -cv, 1.0), (cu, -cv, 1.5)]  # CCW
     pts = []
@@ -123,7 +123,7 @@ def rounded_rect_ring(half_u: float, half_v: float, r: float, per_corner: int) -
 
 
 def display_mesh_m(points_m, r0: float, fillet_m: float, per_corner: int):
-    """Faceted rounded-29x20-bar display mesh (metres) for the GLB.
+    """Faceted rounded Type KK outer-channel display mesh (metres) for the GLB.
 
     The dense B-rep tessellates to ~200k tris/coil -- far too heavy for a committed
     viewer asset -- and the bar is too high-aspect to decimate without collapsing. So

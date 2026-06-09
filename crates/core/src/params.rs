@@ -49,9 +49,8 @@ pub struct Params {
 }
 
 impl Default for Params {
-    /// The canonical HBT-EP contract values (R0 = 0.976 m, 29×20 mm bracket,
-    /// 50 mm coil-coil / 15 mm coil-plasma limits). CSV metadata overlays these
-    /// via [`Params::apply_meta`].
+    /// The canonical Type KK HBT-EP banana-coil contract values. CSV metadata
+    /// overlays these via [`Params::apply_meta`].
     fn default() -> Self {
         Self {
             units: "m".to_string(),
@@ -60,13 +59,13 @@ impl Default for Params {
             vessel_a: 0.222,
             shell_r0: 0.92,
             shell_a: 0.15,
-            winding_r0: 0.976,
-            winding_a: 0.215,
-            bracket_w_mm: 29.0,
-            bracket_d_mm: 20.0,
+            winding_r0: 0.903,
+            winding_a: 0.142,
+            bracket_w_mm: 46.1772,
+            bracket_d_mm: 16.256,
             cable_d_mm: 10.0,
-            cc_limit_mm: 50.0,
-            coil_plasma_limit_mm: 15.0,
+            cc_limit_mm: 46.2,
+            coil_plasma_limit_mm: 10.0,
             tf_ka: None,
         }
     }
