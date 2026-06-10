@@ -13,6 +13,7 @@ pub mod clearance;
 pub mod coils;
 pub mod csv;
 pub mod geom;
+pub mod hardware_targets;
 pub mod interference;
 pub mod params;
 pub mod render_artifact;
@@ -21,10 +22,13 @@ pub use clearance::{compute, ClearanceReport, PerCoil, Status};
 pub use coils::{Coil, CoilSet, Point};
 pub use csv::{parse_coil_csv, CsvParseError, ParsedCsv};
 pub use geom::{frames, tube, u_channel, u_channel_from_params, Frame, Mesh};
+pub use hardware_targets::HardwareGroup;
 pub use interference::{
-    cad_surface_deviation, hardware_contacts, interference, trimesh_from_mesh, CadCoilDeviation,
+    cad_surface_deviation, hardware_contacts, hardware_violations,
+    hardware_violations_with_threshold, interference, trimesh_from_mesh, CadCoilDeviation,
     CadDeviationError, CadDeviationReport, Contact, DeviationWitness, HardwareContact,
-    InterferenceReport, MeshToTriMeshError, PairContact, StructureContact, Witness,
+    HardwareSeverity, HardwareTarget, HardwareTargetContact, HardwareViolation, InterferenceReport,
+    MeshToTriMeshError, PairContact, StructureContact, Witness, HARDWARE_NEAR_MISS_MM,
 };
 pub use params::Params;
 pub use render_artifact::{

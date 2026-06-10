@@ -22,11 +22,13 @@ use crate::camera::Orbit;
 use crate::csv_load::OpenDesignDialogRequest;
 use crate::materials::ClipMaterial;
 use crate::state::{
-    design_contact_count, AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils, CoilsChanged,
-    ColorMode, CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus, Group, GroupTag,
-    HardwareContacts, Interference, LoadedDesignEntityTag, LoadedDesignId, LoadedDesignInfo,
-    LoadedJsonDesign, LoadedJsonDesigns, MachineMeshes, ReportComputeStatus, ViewMode,
+    design_violation_summary, AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils,
+    CoilsChanged, ColorMode, CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus,
+    DesignViolationSummary, Group, GroupTag, HardwareContacts, Interference, LoadedDesignEntityTag,
+    LoadedDesignId, LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns, MachineMeshes,
+    ReportComputeStatus, ViewMode,
 };
+use hbt_clearance_core::{HardwareSeverity, HardwareTargetContact};
 
 /// Installs the UI: one startup spawn of the whole tree, plus the per-frame
 /// systems that reflect resource state back into the widgets (segmented
@@ -36,6 +38,7 @@ pub struct UiPlugin;
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VesselAlpha>()
+            .init_resource::<ViolationFilter>()
             .add_systems(Startup, spawn_ui)
             .add_systems(
                 Update,
@@ -49,6 +52,7 @@ impl Plugin for UiPlugin {
                     hide_loading_overlay,
                     update_warning_banner,
                     update_design_load_target,
+                    sync_violation_filter_toggle,
                     sync_loaded_design_list,
                 ),
             );
@@ -131,6 +135,8 @@ enum Action {
     ResetCamera,
     LoadDesign,
     ToggleLoadedDesign(LoadedDesignId),
+    ToggleViolationFilter,
+    FocusDesignViolation(LoadedDesignId),
 }
 
 /// A draggable slider track; the action says which resource the `[0,1]` value drives.
@@ -186,6 +192,16 @@ struct DesignLoadTargetText;
 /// Container whose children are rebuilt from [`LoadedJsonDesigns`].
 #[derive(Component, Debug, Clone, Copy)]
 struct LoadedDesignList;
+
+/// Tools-panel filter for the loaded-design list; scene geometry remains visible
+/// according to each design's own checkbox.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ViolationFilter {
+    show_violations_only: bool,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+struct ViolationOnlyGlyph;
 
 // --- Spawn -------------------------------------------------------------------
 
@@ -430,6 +446,7 @@ fn spawn_tools(commands: &mut Commands) {
         .id();
 
     add_design_load_target(commands, panel);
+    add_violation_filter_toggle(commands, panel);
     add_loaded_design_list(commands, panel);
 
     let bar = commands
@@ -834,8 +851,64 @@ fn add_design_load_target(commands: &mut Commands, parent: Entity) {
         });
 }
 
+fn add_violation_filter_toggle(commands: &mut Commands, parent: Entity) {
+    commands
+        .spawn((
+            Button,
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(8.0),
+                padding: UiRect::all(px(3.0)),
+                border_radius: BorderRadius::all(px(6.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+        ))
+        .insert(ChildOf(parent))
+        .observe(on_action_click(Action::ToggleViolationFilter))
+        .with_children(|p| {
+            p.spawn((
+                Node {
+                    width: px(13.0),
+                    height: px(13.0),
+                    border: UiRect::all(px(1.0)),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(px(3.0)),
+                    ..default()
+                },
+                BorderColor::all(LINE),
+                BackgroundColor(CONTROL_BG),
+            ))
+            .with_children(|b| {
+                b.spawn((
+                    Text::new("x"),
+                    TextFont {
+                        font_size: 10.0,
+                        ..default()
+                    },
+                    TextColor(ACCENT),
+                    Node {
+                        display: Display::None,
+                        ..default()
+                    },
+                    ViolationOnlyGlyph,
+                ));
+            });
+            p.spawn((
+                Text::new("Show violations only"),
+                TextFont {
+                    font_size: BODY_FONT,
+                    ..default()
+                },
+                TextColor(TXT),
+            ));
+        });
+}
+
 fn add_loaded_design_list(commands: &mut Commands, parent: Entity) {
-    add_caption(commands, parent, "Loaded JSON");
+    add_caption(commands, parent, "Hardware violations");
     commands
         .spawn((
             Node {
@@ -890,6 +963,8 @@ struct ClickCtx<'w, 's> {
     app_params: ResMut<'w, AppParams>,
     coils: ResMut<'w, Coils>,
     loaded_jsons: ResMut<'w, LoadedJsonDesigns>,
+    violation_filter: ResMut<'w, ViolationFilter>,
+    hardware: Res<'w, HardwareContacts>,
     design_load: MessageWriter<'w, OpenDesignDialogRequest>,
     coils_changed: MessageWriter<'w, CoilsChanged>,
     visibility: VisibilityQueries<'w, 's>,
@@ -930,6 +1005,17 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
         Action::LoadDesign => {
             ctx.design_load.write(OpenDesignDialogRequest);
         }
+        Action::ToggleViolationFilter => {
+            ctx.violation_filter.show_violations_only = !ctx.violation_filter.show_violations_only;
+        }
+        Action::FocusDesignViolation(id) => {
+            if let Some(target) = focus_point_for_design(&ctx.hardware, id) {
+                ctx.orbit.target = target;
+                ctx.orbit.radius = (ctx.orbit.fit_radius * 0.65)
+                    .clamp(ctx.orbit.fit_radius * 0.15, ctx.orbit.fit_radius * 6.0);
+                ctx.orbit.spin = false;
+            }
+        }
         Action::ToggleLoadedDesign(id) => {
             let Some(visible) = ctx.loaded_jsons.toggle_visible(id) else {
                 return;
@@ -948,6 +1034,46 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
             ctx.coils_changed.write(CoilsChanged);
         }
     }
+}
+
+fn focus_point_for_design(hardware: &HardwareContacts, design_id: LoadedDesignId) -> Option<Vec3> {
+    let target = worst_target_for_design(hardware, design_id)?;
+    let marker = target.marker?;
+    let center = [
+        (marker.on_a[0] + marker.on_b[0]) * 0.5,
+        (marker.on_a[1] + marker.on_b[1]) * 0.5,
+        (marker.on_a[2] + marker.on_b[2]) * 0.5,
+    ];
+    Some(zup_to_render(center))
+}
+
+fn worst_target_for_design(
+    hardware: &HardwareContacts,
+    design_id: LoadedDesignId,
+) -> Option<&HardwareTargetContact> {
+    hardware
+        .0
+        .as_ref()?
+        .iter()
+        .filter(|contact| crate::state::design_id_of_scene_coil(&contact.coil) == Some(design_id))
+        .flat_map(|contact| contact.targets.iter())
+        .max_by(|a, b| {
+            severity_rank(a.severity())
+                .cmp(&severity_rank(b.severity()))
+                .then_with(|| b.contact.gap_mm.total_cmp(&a.contact.gap_mm))
+        })
+}
+
+fn severity_rank(severity: HardwareSeverity) -> u8 {
+    match severity {
+        HardwareSeverity::Clear => 0,
+        HardwareSeverity::Near => 1,
+        HardwareSeverity::Hit => 2,
+    }
+}
+
+fn zup_to_render(point: [f32; 3]) -> Vec3 {
+    Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Vec3::from_array(point)
 }
 
 /// Slider press: jump the value to the click position (HTML range click-to-set).
@@ -1200,15 +1326,33 @@ fn update_design_load_target(
     }
 }
 
+fn sync_violation_filter_toggle(
+    filter: Res<ViolationFilter>,
+    mut glyphs: Query<&mut Node, With<ViolationOnlyGlyph>>,
+) {
+    if !filter.is_changed() {
+        return;
+    }
+    for mut node in glyphs.iter_mut() {
+        node.display = glyph_display(filter.show_violations_only);
+    }
+}
+
 fn sync_loaded_design_list(
     mut commands: Commands,
     loaded_jsons: Res<LoadedJsonDesigns>,
     hardware: Res<HardwareContacts>,
+    status: Res<ReportComputeStatus>,
+    filter: Res<ViolationFilter>,
     lists: Query<Entity, With<LoadedDesignList>>,
 ) {
     // Rebuild on design changes and when the contact report lands/clears, so each
     // row's hardware-contact badge stays live with the async check.
-    if !loaded_jsons.is_changed() && !hardware.is_changed() {
+    if !loaded_jsons.is_changed()
+        && !hardware.is_changed()
+        && !status.is_changed()
+        && !filter.is_changed()
+    {
         return;
     }
     let Ok(list) = lists.single() else {
@@ -1230,13 +1374,87 @@ fn sync_loaded_design_list(
         return;
     }
 
+    let mut visible_rows = 0usize;
     for design in &loaded_jsons.designs {
+        let summary = design
+            .visible
+            .then(|| design_violation_summary(&hardware, design.id))
+            .flatten();
+        if filter.show_violations_only && !keep_in_violation_filter(design.visible, summary) {
+            continue;
+        }
+        visible_rows += 1;
         add_loaded_design_row(
             &mut commands,
             list,
             design,
-            design_contact_count(&hardware, design.id),
+            design_badge(design.visible, summary),
+            design
+                .visible
+                .then(|| design_violation_detail(&hardware, design.id))
+                .flatten(),
         );
+    }
+    if visible_rows == 0 {
+        commands
+            .spawn((
+                Text::new("No visible violations"),
+                TextFont {
+                    font_size: 11.0,
+                    ..default()
+                },
+                TextColor(DIM),
+            ))
+            .insert(ChildOf(list));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesignBadge {
+    Hidden,
+    Checking,
+    Clear,
+    Near { coils: usize },
+    Hit { coils: usize },
+}
+
+fn design_badge(visible: bool, summary: Option<DesignViolationSummary>) -> DesignBadge {
+    if !visible {
+        return DesignBadge::Hidden;
+    }
+    let Some(summary) = summary else {
+        return DesignBadge::Checking;
+    };
+    match summary.severity() {
+        HardwareSeverity::Hit => DesignBadge::Hit {
+            coils: summary.hit_coils,
+        },
+        HardwareSeverity::Near => DesignBadge::Near {
+            coils: summary.near_coils,
+        },
+        HardwareSeverity::Clear => DesignBadge::Clear,
+    }
+}
+
+fn keep_in_violation_filter(visible: bool, summary: Option<DesignViolationSummary>) -> bool {
+    visible
+        && summary
+            .map(|summary| summary.has_violation())
+            .unwrap_or(true)
+}
+
+fn design_violation_detail(
+    hardware: &HardwareContacts,
+    design_id: LoadedDesignId,
+) -> Option<String> {
+    let target = worst_target_for_design(hardware, design_id)?;
+    if target.contact.overlapping {
+        Some(format!("{} hit", target.target_label))
+    } else {
+        Some(format!(
+            "{} {:.1} mm",
+            target.target_label, target.contact.gap_mm
+        ))
     }
 }
 
@@ -1244,13 +1462,13 @@ fn add_loaded_design_row(
     commands: &mut Commands,
     parent: Entity,
     design: &LoadedJsonDesign,
-    contact: Option<usize>,
+    badge: DesignBadge,
+    detail: Option<String>,
 ) {
     let checked = design.visible;
     let label = loaded_design_row_label(design);
     commands
         .spawn((
-            Button,
             Node {
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
@@ -1262,62 +1480,113 @@ fn add_loaded_design_row(
             BackgroundColor(Color::NONE),
         ))
         .insert(ChildOf(parent))
-        .observe(on_action_click(Action::ToggleLoadedDesign(design.id)))
         .with_children(|p| {
             p.spawn((
+                Button,
                 Node {
-                    width: px(13.0),
-                    height: px(13.0),
-                    border: UiRect::all(px(1.0)),
-                    justify_content: JustifyContent::Center,
+                    flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
-                    border_radius: BorderRadius::all(px(3.0)),
+                    column_gap: px(7.0),
+                    flex_grow: 1.0,
+                    padding: UiRect::all(px(1.0)),
                     ..default()
                 },
-                BorderColor::all(LINE),
-                BackgroundColor(CONTROL_BG),
+                BackgroundColor(Color::NONE),
             ))
+            .observe(on_action_click(Action::ToggleLoadedDesign(design.id)))
             .with_children(|b| {
                 b.spawn((
-                    Text::new("x"),
-                    TextFont {
-                        font_size: 10.0,
-                        ..default()
-                    },
-                    TextColor(ACCENT),
                     Node {
-                        display: glyph_display(checked),
+                        width: px(13.0),
+                        height: px(13.0),
+                        border: UiRect::all(px(1.0)),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        border_radius: BorderRadius::all(px(3.0)),
                         ..default()
                     },
-                ));
-            });
-            p.spawn((
-                Text::new(label),
-                TextFont {
-                    font_size: 11.0,
-                    ..default()
-                },
-                TextColor(TXT),
-            ));
-            // Hardware-contact badge: red `● N hit` when any of this design's coils
-            // touch hardware, dim `clear` once a report exists with no contact, and
-            // nothing while the first report is still computing.
-            if let Some(count) = contact {
-                let (text, color) = if count > 0 {
-                    (format!("● {count} hit"), BAD)
-                } else {
-                    ("clear".to_string(), DIM)
-                };
-                p.spawn((
-                    Text::new(text),
+                    BorderColor::all(LINE),
+                    BackgroundColor(CONTROL_BG),
+                ))
+                .with_children(|box_parent| {
+                    box_parent.spawn((
+                        Text::new("x"),
+                        TextFont {
+                            font_size: 10.0,
+                            ..default()
+                        },
+                        TextColor(ACCENT),
+                        Node {
+                            display: glyph_display(checked),
+                            ..default()
+                        },
+                    ));
+                });
+                b.spawn((
+                    Text::new(label),
                     TextFont {
                         font_size: 11.0,
                         ..default()
                     },
-                    TextColor(color),
+                    TextColor(TXT),
+                ));
+            });
+            add_badge_text(p, badge);
+            if let Some(detail) = detail {
+                p.spawn((
+                    Text::new(detail),
+                    TextFont {
+                        font_size: 10.0,
+                        ..default()
+                    },
+                    TextColor(DIM),
+                    Node {
+                        max_width: px(72.0),
+                        ..default()
+                    },
                 ));
             }
+            if matches!(badge, DesignBadge::Hit { .. } | DesignBadge::Near { .. }) {
+                p.spawn((
+                    Button,
+                    Node {
+                        padding: UiRect::axes(px(5.0), px(2.0)),
+                        border: UiRect::all(px(1.0)),
+                        border_radius: BorderRadius::all(px(5.0)),
+                        ..default()
+                    },
+                    BackgroundColor(CONTROL_BG),
+                    BorderColor::all(LINE),
+                    children![(
+                        Text::new("Focus"),
+                        TextFont {
+                            font_size: 10.5,
+                            ..default()
+                        },
+                        TextColor(TXT),
+                    )],
+                ))
+                .observe(on_action_click(Action::FocusDesignViolation(design.id)));
+            }
         });
+}
+
+fn add_badge_text(parent: &mut ChildSpawnerCommands, badge: DesignBadge) {
+    let (text, color) = match badge {
+        DesignBadge::Hidden => ("hidden".to_string(), DIM),
+        DesignBadge::Checking => ("checking".to_string(), DIM),
+        DesignBadge::Clear => ("clear".to_string(), OK),
+        DesignBadge::Near { coils } => (format!("near {coils}"), WARN),
+        DesignBadge::Hit { coils } => (format!("hit {coils}"), BAD),
+    };
+    parent.spawn((
+        Text::new(text),
+        TextFont {
+            font_size: 11.0,
+            ..default()
+        },
+        TextColor(color),
+    ));
 }
 
 fn loaded_design_row_label(design: &LoadedJsonDesign) -> String {
@@ -1626,5 +1895,57 @@ mod tests {
 
         assert!(text.contains("create .viewer.json sidecar"));
         assert!(text.contains("Current: sample_coils.csv"));
+    }
+
+    #[test]
+    fn hidden_design_badge_never_reports_clear() {
+        let summary = Some(DesignViolationSummary {
+            hit_coils: 0,
+            near_coils: 0,
+        });
+
+        assert_eq!(design_badge(false, summary), DesignBadge::Hidden);
+        assert_eq!(design_badge(true, summary), DesignBadge::Clear);
+    }
+
+    #[test]
+    fn violation_badge_distinguishes_hit_and_near() {
+        assert_eq!(
+            design_badge(
+                true,
+                Some(DesignViolationSummary {
+                    hit_coils: 2,
+                    near_coils: 4
+                })
+            ),
+            DesignBadge::Hit { coils: 2 }
+        );
+        assert_eq!(
+            design_badge(
+                true,
+                Some(DesignViolationSummary {
+                    hit_coils: 0,
+                    near_coils: 4
+                })
+            ),
+            DesignBadge::Near { coils: 4 }
+        );
+    }
+
+    #[test]
+    fn violation_filter_keeps_unknown_visible_designs() {
+        let clear = Some(DesignViolationSummary {
+            hit_coils: 0,
+            near_coils: 0,
+        });
+        let hit = Some(DesignViolationSummary {
+            hit_coils: 1,
+            near_coils: 0,
+        });
+
+        assert!(keep_in_violation_filter(true, None));
+        assert!(!keep_in_violation_filter(true, clear));
+        assert!(keep_in_violation_filter(true, hit));
+        assert!(!keep_in_violation_filter(false, hit));
     }
 }

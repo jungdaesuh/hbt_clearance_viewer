@@ -11,7 +11,7 @@ use bevy::prelude::*;
 use hbt_clearance_core::parse_coil_csv;
 use hbt_clearance_core::{
     compute, geom, CadDeviationError, CadDeviationReport, ClearanceReport, Coil, CoilSet,
-    HardwareContact, InterferenceReport, Params,
+    HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation, InterferenceReport, Params,
 };
 use serde::Deserialize;
 
@@ -126,7 +126,7 @@ pub struct MachineMeshes {
     /// Distinct from `vessel`/`shell` (kept for the existing interference report);
     /// the per-group split lets the contact log name *which* hardware a coil
     /// touches — including groups that are visually hidden by default.
-    pub hardware: Vec<(String, geom::Mesh)>,
+    pub hardware: Vec<HardwareTarget>,
 }
 
 impl MachineMeshes {
@@ -142,27 +142,12 @@ impl MachineMeshes {
 #[derive(Resource, Debug, Clone, Default)]
 pub struct Interference(pub Option<InterferenceReport>);
 
-/// Per-coil boolean coil↔hardware overlap for the current coils, recomputed on the
+/// Per-coil coil↔hardware diagnostics for the current coils, recomputed on the
 /// async report path. `None` until the first report runs and reset to `None` while a
 /// recompute is pending, mirroring `Interference`/`CadDeviation`. Each entry's
-/// `coil` is a scene coil id (`json{N}:…` for loaded designs); the contact-coloring
-/// pass reds any coil with `overlapping == true`.
+/// `coil` is a scene coil id (`json{N}:…` for loaded designs).
 #[derive(Resource, Debug, Clone, Default)]
-pub struct HardwareContacts(pub Option<Vec<HardwareContact>>);
-
-/// Alarm red for anything flagged as touching static hardware — the coil tube,
-/// its U-channel frame, and the design's solid artifact meshes all use this one
-/// colour (SSOT) so the contact signal reads identically across representations.
-pub fn hardware_contact_red() -> Color {
-    Color::srgb_u8(0xef, 0x5b, 0x5b)
-}
-
-/// Emissive glow paired with [`hardware_contact_red`]. Contact surfaces are the
-/// only emissive surfaces in the scene, so the alarm cannot be confused with the
-/// non-emissive ±pair palette red or the clearance-status red.
-pub fn hardware_contact_emissive() -> LinearRgba {
-    LinearRgba::rgb(0.85, 0.05, 0.05)
-}
+pub struct HardwareContacts(pub Option<Vec<HardwareViolation>>);
 
 /// Centerline-to-CAD STEP surface deviation for the current coils. `None` until
 /// the CAD banana GLB is loaded and harvested for the current coil set.
@@ -353,18 +338,54 @@ pub fn trailing_number(id: &str) -> Option<u64> {
     id[id.len() - digits..].parse().ok()
 }
 
-/// Number of this design's coils touching static hardware in the latest report, or
-/// `None` while no report has been computed (so consumers show nothing rather than
-/// a misleading "clear"). Shared by the panel badge and the solid-mesh tint pass.
-pub fn design_contact_count(
+/// Rollup of one loaded design's hardware status in the latest report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesignViolationSummary {
+    pub hit_coils: usize,
+    pub near_coils: usize,
+}
+
+impl DesignViolationSummary {
+    pub fn has_violation(&self) -> bool {
+        self.hit_coils > 0 || self.near_coils > 0
+    }
+
+    pub fn severity(&self) -> HardwareSeverity {
+        if self.hit_coils > 0 {
+            HardwareSeverity::Hit
+        } else if self.near_coils > 0 {
+            HardwareSeverity::Near
+        } else {
+            HardwareSeverity::Clear
+        }
+    }
+}
+
+/// This design's hit/near coil counts in the latest report, or `None` while no
+/// report has been computed. Hidden designs are handled by callers so the panel
+/// never reports a hidden design as "clear".
+pub fn design_violation_summary(
     hardware: &HardwareContacts,
     design_id: LoadedDesignId,
-) -> Option<usize> {
+) -> Option<DesignViolationSummary> {
     hardware.0.as_ref().map(|contacts| {
         contacts
             .iter()
-            .filter(|c| c.overlapping() && design_id_of_scene_coil(&c.coil) == Some(design_id))
-            .count()
+            .filter(|contact| design_id_of_scene_coil(&contact.coil) == Some(design_id))
+            .fold(
+                DesignViolationSummary {
+                    hit_coils: 0,
+                    near_coils: 0,
+                },
+                |mut summary, contact| {
+                    match contact.severity() {
+                        HardwareSeverity::Hit => summary.hit_coils += 1,
+                        HardwareSeverity::Near => summary.near_coils += 1,
+                        HardwareSeverity::Clear => {}
+                    }
+                    summary
+                },
+            )
     })
 }
 
@@ -516,20 +537,43 @@ impl Group {
         Group::GeneratedCoil,
     ];
 
+    pub fn from_hardware_group(group: HardwareGroup) -> Self {
+        match group {
+            HardwareGroup::Vessel => Group::Vessel,
+            HardwareGroup::Shells => Group::Shells,
+            HardwareGroup::Sensors => Group::Sensors,
+            HardwareGroup::Solenoid => Group::Solenoid,
+            HardwareGroup::Remc => Group::Remc,
+            HardwareGroup::FramePieces => Group::FramePieces,
+            HardwareGroup::Sample => Group::Sample,
+            HardwareGroup::Banana => Group::Banana,
+            HardwareGroup::CadCoil => Group::CadCoil,
+            HardwareGroup::GeneratedCoil => Group::GeneratedCoil,
+        }
+    }
+
+    pub fn hardware_group(&self) -> HardwareGroup {
+        match self {
+            Group::Vessel => HardwareGroup::Vessel,
+            Group::Shells => HardwareGroup::Shells,
+            Group::Sensors => HardwareGroup::Sensors,
+            Group::Solenoid => HardwareGroup::Solenoid,
+            Group::Remc => HardwareGroup::Remc,
+            Group::FramePieces => HardwareGroup::FramePieces,
+            Group::Sample => HardwareGroup::Sample,
+            Group::Banana => HardwareGroup::Banana,
+            Group::CadCoil => HardwareGroup::CadCoil,
+            Group::GeneratedCoil => HardwareGroup::GeneratedCoil,
+        }
+    }
+
+    pub fn target_key(&self) -> &'static str {
+        self.hardware_group().key()
+    }
+
     /// Legend label for this group (the HTML `GROUPS[g].label`).
     pub fn label(&self) -> &'static str {
-        match self {
-            Group::Vessel => "Vacuum vessel",
-            Group::Shells => "Conducting shells",
-            Group::Sensors => "Sensor arrays",
-            Group::Solenoid => "Solenoid mounts",
-            Group::Remc => "REMC mounts",
-            Group::FramePieces => "Frame pieces (tray)",
-            Group::Sample => "Sample parts",
-            Group::Banana => "Banana coil frame",
-            Group::CadCoil => "CAD banana solids",
-            Group::GeneratedCoil => "Generated coils (from sim)",
-        }
+        self.hardware_group().label()
     }
 
     /// Whether the group is shown by default (HTML `on` flag; `false` for
@@ -556,7 +600,7 @@ impl Group {
     /// the yellow CAD reference, and `GeneratedCoil`, the sim overlay). SSOT for the
     /// harvest inclusion set the contact check builds its target surface from.
     pub fn is_static_hardware(&self) -> bool {
-        !matches!(self, Group::CadCoil | Group::GeneratedCoil)
+        self.hardware_group().is_static_hardware()
     }
 
     /// Per-group `StandardMaterial`, ported from the HTML `GROUPS` table. Defaults
@@ -620,25 +664,7 @@ impl Group {
     /// the two new `banana_*` nodes. Returns `None` for an unrecognised name so
     /// the caller can decide how to handle it (skip + warn).
     pub fn from_node_name(name: &str) -> Option<Group> {
-        if name.starts_with("banana_coil_") {
-            return Some(Group::CadCoil);
-        }
-        if name.starts_with("generated_coil_") {
-            return Some(Group::GeneratedCoil);
-        }
-        match name {
-            "vessel_large_ports" | "vessel_small_ports" => Some(Group::Vessel),
-            "shells" => Some(Group::Shells),
-            "sensors_PA" | "sensors_TA" => Some(Group::Sensors),
-            "mounts_HFS_sol" | "mounts_LFS_sol" => Some(Group::Solenoid),
-            "remc_end_flange" | "remc_mid_chamber" | "remc_shaft_collars" => Some(Group::Remc),
-            "frame_piece_bend" | "frame_piece_body1" | "frame_piece_body2"
-            | "frame_piece_body3" | "frame_piece_body4" | "frame_piece_body5"
-            | "frame_piece_body6" | "frame_piece_end" => Some(Group::FramePieces),
-            "sample_HFS_angled" | "sample_HFS_flat" | "sample_LFS_angled" => Some(Group::Sample),
-            "banana_frame_channel" | "banana_collars" => Some(Group::Banana),
-            _ => None,
-        }
+        HardwareGroup::from_node_name(name).map(Group::from_hardware_group)
     }
 }
 
@@ -798,6 +824,24 @@ mod tests {
     }
 
     #[test]
+    fn app_group_mapping_uses_core_hardware_inventory() {
+        for group in HardwareGroup::ALL {
+            assert_eq!(Group::from_hardware_group(group).hardware_group(), group);
+            for name in group.exact_node_names() {
+                assert_eq!(
+                    Group::from_node_name(name).map(|mapped| mapped.hardware_group()),
+                    Some(group)
+                );
+            }
+        }
+        assert_eq!(Group::from_node_name("banana_coil_1"), Some(Group::CadCoil));
+        assert_eq!(
+            Group::from_node_name("generated_coil_1"),
+            Some(Group::GeneratedCoil)
+        );
+    }
+
+    #[test]
     fn toggle_visible_drives_visible_coils_and_active_params() {
         // The state machine behind the per-design "x" toggle: flipping `visible`
         // adds/removes exactly that design's coils from `visible_coils` (scene-id
@@ -883,28 +927,68 @@ mod tests {
     }
 
     #[test]
-    fn design_contact_count_rolls_up_overlapping_coils_per_design() {
-        let contact = |coil: &str, touching: &[&str]| HardwareContact {
+    fn design_violation_summary_rolls_up_hit_and_near_coils_per_design() {
+        let violation = |coil: &str, severity: HardwareSeverity| HardwareViolation {
             coil: coil.to_string(),
-            touching: touching.iter().map(|t| t.to_string()).collect(),
+            targets: match severity {
+                HardwareSeverity::Clear => Vec::new(),
+                HardwareSeverity::Near => vec![hbt_clearance_core::HardwareTargetContact {
+                    target_key: "sensors".to_string(),
+                    target_label: "Sensor arrays".to_string(),
+                    contact: hbt_clearance_core::Contact {
+                        gap_mm: 2.0,
+                        witness: None,
+                        overlapping: false,
+                    },
+                    severity: HardwareSeverity::Near,
+                    marker: None,
+                }],
+                HardwareSeverity::Hit => vec![hbt_clearance_core::HardwareTargetContact {
+                    target_key: "vessel".to_string(),
+                    target_label: "Vacuum vessel".to_string(),
+                    contact: hbt_clearance_core::Contact {
+                        gap_mm: 0.0,
+                        witness: None,
+                        overlapping: true,
+                    },
+                    severity: HardwareSeverity::Hit,
+                    marker: None,
+                }],
+            },
         };
         // design 0 -> json1:, design 1 -> json2: (scene_coil_id is design.id + 1).
         let report = HardwareContacts(Some(vec![
-            contact("json1:a", &["Vacuum vessel"]),    // design 0, hit
-            contact("json1:b", &[]),                   // design 0, clear (must not count)
-            contact("json1:c", &["Sensor arrays"]),    // design 0, hit
-            contact("json2:a", &["Vacuum vessel"]),    // design 1, hit (no bleed into 0)
-            contact("plaincsvid", &["Vacuum vessel"]), // no design prefix → ignored
+            violation("json1:a", HardwareSeverity::Hit),
+            violation("json1:b", HardwareSeverity::Clear),
+            violation("json1:c", HardwareSeverity::Near),
+            violation("json2:a", HardwareSeverity::Hit),
+            violation("plaincsvid", HardwareSeverity::Hit),
         ]));
 
-        // Only this design's overlapping coils are counted.
-        assert_eq!(design_contact_count(&report, 0), Some(2));
-        assert_eq!(design_contact_count(&report, 1), Some(1));
-        // A design with no entries reports a computed-but-clear zero, not None.
-        assert_eq!(design_contact_count(&report, 7), Some(0));
+        assert_eq!(
+            design_violation_summary(&report, 0),
+            Some(DesignViolationSummary {
+                hit_coils: 1,
+                near_coils: 1
+            })
+        );
+        assert_eq!(
+            design_violation_summary(&report, 1),
+            Some(DesignViolationSummary {
+                hit_coils: 1,
+                near_coils: 0
+            })
+        );
+        assert_eq!(
+            design_violation_summary(&report, 7),
+            Some(DesignViolationSummary {
+                hit_coils: 0,
+                near_coils: 0
+            })
+        );
         // No report computed yet → None (consumers show no badge/tint change, not
         // a false "clear").
-        assert_eq!(design_contact_count(&HardwareContacts(None), 0), None);
+        assert_eq!(design_violation_summary(&HardwareContacts(None), 0), None);
     }
 
     #[test]
@@ -933,6 +1017,42 @@ mod tests {
         assert_eq!(
             sample.source_git_hash,
             meta_value(&parsed.meta, "source_git_hash")
+        );
+    }
+
+    #[test]
+    fn frame_contract_pins_identity_contact_query_units() {
+        let contract: serde_json::Value =
+            serde_json::from_str(FRAME_CONTRACT).expect("frame_contract.json parses");
+
+        assert_eq!(contract["sample_coils"]["units"], "m");
+        assert_eq!(contract["generated_from_sim_overlay"]["glb"]["units"], "m");
+        assert_eq!(
+            contract["generated_from_sim_overlay"]["glb"]["node_prefix"],
+            "generated_coil_"
+        );
+        assert_eq!(
+            contract["frame_transform"]["display_root_transform"],
+            "viewer applies root_transform(): rotate Z-up physical frame to Y-up display at render time"
+        );
+        assert_eq!(
+            contract["frame_transform"]["raw_step_mm_to_viewer_m_4x4_row_major"][0][0],
+            0.001
+        );
+        assert_eq!(
+            contract["frame_transform"]["fusion_api_cm_to_viewer_m_4x4_row_major"][0][0],
+            0.01
+        );
+
+        let generated_node = format!(
+            "{}1",
+            contract["generated_from_sim_overlay"]["glb"]["node_prefix"]
+                .as_str()
+                .expect("node prefix is a string")
+        );
+        assert_eq!(
+            Group::from_node_name(&generated_node),
+            Some(Group::GeneratedCoil)
         );
     }
 }

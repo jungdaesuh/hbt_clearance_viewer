@@ -14,7 +14,9 @@
 //!    values are printed with `eprintln!` (visible under `--nocapture`).
 
 use hbt_clearance_core::{
-    hardware_contacts, interference, CadDeviationError, Coil, CoilSet, Mesh, Params,
+    hardware_contacts, hardware_violations, interference, parse_boozer_render_artifact,
+    trimesh_from_mesh, CadDeviationError, Coil, CoilSet, HardwareGroup, HardwareTarget, Mesh,
+    Params,
 };
 
 // ---------------------------------------------------------------------------
@@ -144,7 +146,10 @@ mod parry_probe {
 /// per-coil overlap verdict (a U-channel crossing a cube face overlaps; one far
 /// away does not) without an external GLB.
 mod hardware_contact_probe {
-    use hbt_clearance_core::{hardware_contacts, Coil, CoilSet, Params};
+    use hbt_clearance_core::{
+        hardware_contacts, hardware_violations, hardware_violations_with_threshold, Coil, CoilSet,
+        HardwareSeverity, HardwareTarget, Params,
+    };
 
     use super::cube;
 
@@ -223,6 +228,49 @@ mod hardware_contact_probe {
         );
         assert!(!clear.overlapping(), "clear coil must not overlap");
     }
+
+    #[test]
+    fn hardware_violations_report_near_miss_gap_and_marker() {
+        let hardware = vec![HardwareTarget::new(
+            "cube",
+            "Cube",
+            cube([0.0, 0.0, 0.0], 1.0),
+        )];
+        let coils = CoilSet::from_coils(vec![coil_along_x("json1:near", 1.5)]);
+
+        let report =
+            hardware_violations_with_threshold(&coils, &Params::default(), &hardware, 1000.0);
+
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].coil, "json1:near");
+        assert_eq!(report[0].severity(), HardwareSeverity::Near);
+        assert_eq!(report[0].targets.len(), 1);
+        assert_eq!(report[0].targets[0].target_key, "cube");
+        assert!(!report[0].targets[0].contact.overlapping);
+        assert!(report[0].targets[0].contact.gap_mm > 0.0);
+        assert!(
+            report[0].targets[0].marker.is_some(),
+            "near misses should carry closest-points marker witnesses"
+        );
+    }
+
+    #[test]
+    fn hardware_violations_reports_hit_marker() {
+        let hardware = vec![HardwareTarget::new(
+            "cube",
+            "Cube",
+            cube([0.0, 0.0, 0.0], 1.0),
+        )];
+        let coils = CoilSet::from_coils(vec![coil_along_x("json1:binder", 1.0)]);
+
+        let report = hardware_violations(&coils, &Params::default(), &hardware);
+
+        assert_eq!(report[0].severity(), HardwareSeverity::Hit);
+        assert!(
+            report[0].targets[0].marker.is_some(),
+            "hits should carry a contact marker witness"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +288,7 @@ const GENERATED_GLB_PATH: &str = concat!(
 );
 const FRAME_CONTRACT_JSON: &str = include_str!("../../app/assets/frame_contract.json");
 const COILS_JSON: &str = include_str!("golden/coils.json");
+const BOOZER_ARTIFACT_JSON: &str = include_str!("fixtures/boozer_render_artifact.json");
 
 /// Combine a `gltf` node's world transform with the primitive vertex/index data
 /// into a [`Mesh`], appending into `out`. World transform is the product of the
@@ -352,6 +401,42 @@ fn cyl_radius_extent(m: &Mesh) -> (f32, f32) {
     (lo, hi)
 }
 
+fn bbox_extent(points: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for point in points {
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(point[axis]);
+            hi[axis] = hi[axis].max(point[axis]);
+        }
+    }
+    (lo, hi)
+}
+
+fn assert_bbox_in_metre_machine_band(label: &str, points: &[[f32; 3]]) {
+    assert!(!points.is_empty(), "{label} has no points");
+    let (lo, hi) = bbox_extent(points);
+    for axis in 0..3 {
+        assert!(
+            lo[axis].is_finite() && hi[axis].is_finite(),
+            "{label} bbox axis {axis} is not finite: {lo:?}..{hi:?}"
+        );
+        assert!(
+            (-2.0..=2.0).contains(&lo[axis]) && (-2.0..=2.0).contains(&hi[axis]),
+            "{label} bbox axis {axis} outside HBT metre frame: {lo:?}..{hi:?}"
+        );
+    }
+    let max_abs_component = points
+        .iter()
+        .flat_map(|point| point.iter().copied())
+        .map(f32::abs)
+        .fold(0.0, f32::max);
+    assert!(
+        (0.05..=2.0).contains(&max_abs_component),
+        "{label} max coordinate {max_abs_component} m should be HBT metre-scale"
+    );
+}
+
 #[test]
 fn banana_step_overlay_asset_has_registered_nodes() {
     let (document, _buffers, _images) =
@@ -429,6 +514,125 @@ fn generated_coil_overlay_asset_has_registered_nodes() {
     assert_eq!(
         triangle_count, 51_200,
         "generated display-mesh density changed (--corner-pts knob)"
+    );
+}
+
+#[test]
+fn shared_static_hardware_targets_cover_assembly_glb() {
+    let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
+    let mesh_nodes: Vec<_> = document
+        .nodes()
+        .filter(|node| node.mesh().is_some())
+        .map(|node| node.name().unwrap_or("<unnamed>").to_string())
+        .collect();
+
+    for name in &mesh_nodes {
+        assert!(
+            HardwareGroup::from_node_name(name).is_some(),
+            "assembly mesh node must be present in shared hardware inventory: {name}"
+        );
+    }
+
+    for group in HardwareGroup::STATIC_HARDWARE {
+        let mesh = extract_meshes(&document, &buffers, group.exact_node_names());
+        assert!(
+            !mesh.indices.is_empty(),
+            "{} target should extract real GLB triangles",
+            group.key()
+        );
+        let (expected_vertices, expected_triangles) = match group {
+            HardwareGroup::Vessel => (85_359, 139_999),
+            HardwareGroup::Shells => (47_768, 89_999),
+            HardwareGroup::Sensors => (18_535, 30_768),
+            HardwareGroup::Solenoid => (37_827, 36_295),
+            HardwareGroup::Remc => (106_540, 92_000),
+            HardwareGroup::FramePieces => (9_868, 12_000),
+            HardwareGroup::Sample => (22_096, 31_512),
+            HardwareGroup::Banana => (2_048, 4_096),
+            HardwareGroup::CadCoil | HardwareGroup::GeneratedCoil => unreachable!(),
+        };
+        assert_eq!(
+            mesh.positions.len(),
+            expected_vertices,
+            "{} vertex count drifted",
+            group.key()
+        );
+        assert_eq!(
+            mesh.indices.len() / 3,
+            expected_triangles,
+            "{} triangle count drifted",
+            group.key()
+        );
+    }
+}
+
+#[test]
+fn viewer_artifact_generated_solids_and_hardware_share_identity_metre_frame() {
+    let artifact =
+        parse_boozer_render_artifact(BOOZER_ARTIFACT_JSON).expect("viewer artifact parses");
+    assert_eq!(artifact.units, "m");
+    assert_eq!(artifact.coordinate_frame, "simsopt_xyz_m");
+
+    let coil_points: Vec<[f32; 3]> = artifact
+        .coils
+        .iter()
+        .flat_map(|coil| {
+            coil.points
+                .iter()
+                .map(|point| [point[0] as f32, point[1] as f32, point[2] as f32])
+        })
+        .collect();
+    assert_bbox_in_metre_machine_band("viewer-artifact coils", &coil_points);
+
+    let generated = artifact
+        .generated_meshes
+        .first()
+        .expect("fixture carries a generated solid mesh");
+    assert_bbox_in_metre_machine_band("viewer-artifact generated solid", &generated.positions);
+
+    let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
+    let vessel = extract_meshes(
+        &document,
+        &buffers,
+        HardwareGroup::Vessel.exact_node_names(),
+    );
+    assert_bbox_in_metre_machine_band("static vessel hardware", &vessel.positions);
+
+    let hardware: Vec<HardwareTarget> = HardwareGroup::STATIC_HARDWARE
+        .iter()
+        .map(|group| {
+            let mesh = extract_meshes(&document, &buffers, group.exact_node_names());
+            assert_bbox_in_metre_machine_band(group.key(), &mesh.positions);
+            HardwareTarget::new(group.key(), group.label(), mesh)
+        })
+        .collect();
+    let violations = hardware_violations(&artifact.to_coil_set(), &artifact.to_params(), &hardware);
+    assert_eq!(
+        violations.len(),
+        artifact.coils.len(),
+        "identity-pose hardware query should produce one verdict per artifact coil"
+    );
+    for violation in &violations {
+        for target in &violation.targets {
+            assert!(
+                target.contact.gap_mm.is_finite(),
+                "{}↔{} gap should be finite in shared metre frame",
+                violation.coil,
+                target.target_key
+            );
+        }
+    }
+
+    let generated_tm =
+        trimesh_from_mesh(&generated.to_geom_mesh()).expect("generated solid fixture trimesh");
+    let vessel_tm = trimesh_from_mesh(&vessel).expect("vessel trimesh");
+    let identity = parry3d::math::Pose::IDENTITY;
+    let generated_to_vessel_m =
+        parry3d::query::distance(&identity, &generated_tm, &identity, &vessel_tm)
+            .expect("generated solid vs vessel identity query is supported");
+    assert!(
+        generated_to_vessel_m.is_finite() && (0.0..=3.0).contains(&generated_to_vessel_m),
+        "generated solid/vessel identity distance {generated_to_vessel_m} m outside machine scale"
     );
 }
 

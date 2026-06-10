@@ -25,8 +25,9 @@ use bevy::gltf::{Gltf, GltfMesh, GltfNode};
 use bevy::prelude::*;
 use bevy::tasks::{block_on, futures_lite::future, AsyncComputeTaskPool, Task};
 use hbt_clearance_core::{
-    cad_surface_deviation, compute, geom, hardware_contacts, interference, CadDeviationError,
-    CadDeviationReport, HardwareContact, InterferenceReport,
+    cad_surface_deviation, compute, geom, hardware_violations, interference, CadDeviationError,
+    CadDeviationReport, HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation,
+    InterferenceReport,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -40,7 +41,14 @@ impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ReportComputeWorker>()
             .add_systems(Startup, setup_root_and_load)
-            .add_systems(Update, spawn_machine_when_loaded)
+            .add_systems(
+                Update,
+                (
+                    spawn_machine_when_loaded,
+                    tint_hardware_on_violations,
+                    draw_hardware_violation_markers,
+                ),
+            )
             .add_systems(PreUpdate, recompute_reports);
     }
 }
@@ -59,7 +67,7 @@ struct ReportComputeResult {
     cad_deviation: Option<Result<CadDeviationReport, CadDeviationError>>,
     /// Per-coil coil↔hardware overlap, or `None` when no hardware surface was
     /// harvested (so the contact pass leaves coils their normal colour).
-    hardware_contacts: Option<Vec<HardwareContact>>,
+    hardware_contacts: Option<Vec<HardwareViolation>>,
 }
 
 /// Handles to the loading GLBs + a one-shot "already spawned" latch.
@@ -191,11 +199,13 @@ fn spawn_machine_when_loaded(
     machine_meshes.shell = shell.into_mesh();
     machine_meshes.cad_coils = cad_coils;
     // Per-group contact targets in `Group::ALL` order (deterministic labels).
-    machine_meshes.hardware = Group::ALL
+    machine_meshes.hardware = HardwareGroup::STATIC_HARDWARE
         .into_iter()
         .filter_map(|group| {
-            let mesh = hardware.remove(&group)?.into_mesh()?;
-            Some((group.label().to_string(), mesh))
+            let mesh = hardware
+                .remove(&Group::from_hardware_group(group))?
+                .into_mesh()?;
+            Some(HardwareTarget::new(group.key(), group.label(), mesh))
         })
         .collect();
 
@@ -406,17 +416,44 @@ fn drain_report_worker(report: &mut ReportCtx) {
     );
     if let Some(contacts) = &report.hardware.0 {
         let hits = contacts.iter().filter(|c| c.overlapping()).count();
+        let near = contacts
+            .iter()
+            .filter(|c| c.severity() == HardwareSeverity::Near)
+            .count();
         info!(
-            "hardware contacts: {hits}/{} coils touch static hardware",
+            "hardware contacts: {hits}/{} coils hit static hardware; {near} near misses",
             contacts.len()
         );
-        for contact in contacts.iter().filter(|c| c.overlapping()) {
+        for contact in contacts
+            .iter()
+            .filter(|c| c.severity() != HardwareSeverity::Clear)
+        {
+            let targets = contact
+                .targets
+                .iter()
+                .map(|target| {
+                    if target.contact.overlapping {
+                        format!("{} hit", target.target_label)
+                    } else {
+                        format!("{} {:.1} mm", target.target_label, target.contact.gap_mm)
+                    }
+                })
+                .collect::<Vec<_>>();
             info!(
-                "  {} touches: {}",
+                "  {} {}: {}",
                 contact.coil,
-                contact.touching.join(", ")
+                severity_name(contact.severity()),
+                targets.join(", ")
             );
         }
+    }
+}
+
+fn severity_name(severity: HardwareSeverity) -> &'static str {
+    match severity {
+        HardwareSeverity::Clear => "clear",
+        HardwareSeverity::Near => "near",
+        HardwareSeverity::Hit => "hit",
     }
 }
 
@@ -455,7 +492,7 @@ fn start_report_job(
         let hw_contacts = if hardware.is_empty() {
             None
         } else {
-            Some(hardware_contacts(&coils, &params, &hardware))
+            Some(hardware_violations(&coils, &params, &hardware))
         };
         ReportComputeResult {
             job_id,
@@ -467,6 +504,150 @@ fn start_report_job(
     }));
 
     info!("scheduled swept-solid report job {job_id} for {coil_count} coils");
+}
+
+fn tint_hardware_on_violations(
+    hardware: Res<HardwareContacts>,
+    coils: Res<Coils>,
+    tags: Query<(&GroupTag, &MeshMaterial3d<ClipMaterial>)>,
+    mut materials: ResMut<Assets<ClipMaterial>>,
+) {
+    if !hardware.is_changed() && !coils.is_changed() {
+        return;
+    }
+    for (tag, handle) in &tags {
+        if !tag.0.is_static_hardware() {
+            continue;
+        }
+        let severity = target_severity(&hardware, &coils, tag.0.target_key());
+        let Some(material) = materials.get_mut(&handle.0) else {
+            continue;
+        };
+        let alpha = material.base.base_color.alpha();
+        let mut base = tag.0.material();
+        base.base_color = match severity {
+            HardwareSeverity::Hit => hardware_hit_color().with_alpha(alpha),
+            HardwareSeverity::Near => hardware_near_color().with_alpha(alpha),
+            HardwareSeverity::Clear => base.base_color.with_alpha(alpha),
+        };
+        base.emissive = match severity {
+            HardwareSeverity::Hit => LinearRgba::rgb(0.85, 0.05, 0.05),
+            HardwareSeverity::Near => LinearRgba::rgb(0.55, 0.32, 0.02),
+            HardwareSeverity::Clear => base.emissive,
+        };
+        material.base = base;
+    }
+}
+
+fn target_severity(
+    hardware: &HardwareContacts,
+    visible_coils: &Coils,
+    target_key: &str,
+) -> HardwareSeverity {
+    let Some(violations) = hardware.0.as_ref() else {
+        return HardwareSeverity::Clear;
+    };
+    let mut severity = HardwareSeverity::Clear;
+    for target in violations
+        .iter()
+        .filter(|violation| visible_coils.0.iter().any(|coil| coil.id == violation.coil))
+        .flat_map(|violation| violation.targets.iter())
+        .filter(|target| target.target_key == target_key)
+    {
+        if target.contact.overlapping {
+            return HardwareSeverity::Hit;
+        }
+        severity = HardwareSeverity::Near;
+    }
+    severity
+}
+
+fn draw_hardware_violation_markers(
+    hardware: Res<HardwareContacts>,
+    coils: Res<Coils>,
+    mut gizmos: Gizmos,
+) {
+    let Some(violations) = hardware.0.as_ref() else {
+        return;
+    };
+    for violation in violations
+        .iter()
+        .filter(|violation| violation.severity() != HardwareSeverity::Clear)
+    {
+        let Some(coil) = coils.0.iter().find(|coil| coil.id == violation.coil) else {
+            continue;
+        };
+        for target in &violation.targets {
+            let Some(marker) = target.marker else {
+                continue;
+            };
+            let color = match target.severity() {
+                HardwareSeverity::Hit => hardware_hit_color(),
+                HardwareSeverity::Near => hardware_near_color(),
+                HardwareSeverity::Clear => continue,
+            };
+            let center = [
+                (marker.on_a[0] + marker.on_b[0]) * 0.5,
+                (marker.on_a[1] + marker.on_b[1]) * 0.5,
+                (marker.on_a[2] + marker.on_b[2]) * 0.5,
+            ];
+            gizmos.sphere(zup_to_render(center), 0.014, color);
+            draw_nearest_coil_region(&mut gizmos, coil, center, color);
+        }
+    }
+}
+
+fn draw_nearest_coil_region(
+    gizmos: &mut Gizmos,
+    coil: &hbt_clearance_core::Coil,
+    marker: [f32; 3],
+    color: Color,
+) {
+    if coil.points.len() < 2 {
+        return;
+    }
+    let marker = Vec3::from_array(marker);
+    let nearest = coil
+        .points
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let da = (point64_to_vec3(**a) - marker).length_squared();
+            let db = (point64_to_vec3(**b) - marker).length_squared();
+            da.total_cmp(&db)
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+
+    let start = nearest.saturating_sub(1);
+    let end = (nearest + 1).min(coil.points.len() - 1);
+    for index in start..end {
+        gizmos.line(
+            zup_to_render64(coil.points[index]),
+            zup_to_render64(coil.points[index + 1]),
+            color,
+        );
+    }
+}
+
+fn zup_to_render(point: [f32; 3]) -> Vec3 {
+    Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Vec3::from_array(point)
+}
+
+fn zup_to_render64(point: [f64; 3]) -> Vec3 {
+    zup_to_render([point[0] as f32, point[1] as f32, point[2] as f32])
+}
+
+fn point64_to_vec3(point: [f64; 3]) -> Vec3 {
+    Vec3::new(point[0] as f32, point[1] as f32, point[2] as f32)
+}
+
+fn hardware_hit_color() -> Color {
+    Color::srgb_u8(0xef, 0x5b, 0x5b)
+}
+
+fn hardware_near_color() -> Color {
+    Color::srgb_u8(0xe8, 0xb1, 0x3a)
 }
 
 /// Accumulates Bevy mesh primitives into one [`geom::Mesh`], applying each
@@ -558,8 +739,9 @@ mod tests {
                 cad_coils: vec![("banana_coil_1".to_string(), cube_mesh([0.0, 0.0, 0.0], 1.0))],
                 // Hardware face at x=0.55 cuts across the coil's [0.5,0.6] span, so
                 // the as-built U-channel crosses it → a real `overlapping` verdict.
-                hardware: vec![(
-                    "test hardware".to_string(),
+                hardware: vec![HardwareTarget::new(
+                    "test",
+                    "test hardware",
                     cube_mesh([0.75, 0.5, 0.0], 0.2),
                 )],
             })
@@ -599,7 +781,10 @@ mod tests {
             contacts[0].overlapping(),
             "coil crossing the hardware face must report contact"
         );
-        assert_eq!(contacts[0].touching, vec!["test hardware".to_string()]);
+        assert_eq!(contacts[0].targets.len(), 1);
+        assert_eq!(contacts[0].targets[0].target_key, "test");
+        assert_eq!(contacts[0].targets[0].target_label, "test hardware");
+        assert!(contacts[0].targets[0].contact.overlapping);
     }
 
     /// `recompute_reports` must be idempotent on a steady-state frame: with no
@@ -640,6 +825,43 @@ mod tests {
         assert!(
             !app.world().resource::<SawChange>().0,
             "HardwareContacts must not be marked changed on a steady-state frame"
+        );
+    }
+
+    #[test]
+    fn hidden_design_contacts_do_not_tint_hardware() {
+        let target = hbt_clearance_core::HardwareTargetContact {
+            target_key: "vessel".to_string(),
+            target_label: "Vacuum vessel".to_string(),
+            contact: hbt_clearance_core::Contact {
+                gap_mm: 0.0,
+                witness: None,
+                overlapping: true,
+            },
+            severity: HardwareSeverity::Hit,
+            marker: None,
+        };
+        let hardware = HardwareContacts(Some(vec![HardwareViolation {
+            coil: "json2:banana_001".to_string(),
+            targets: vec![target],
+        }]));
+        let visible = Coils(CoilSet::from_coils(vec![Coil {
+            id: "json1:banana_001".to_string(),
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        }]));
+
+        assert_eq!(
+            target_severity(&hardware, &visible, "vessel"),
+            HardwareSeverity::Clear
+        );
+
+        let visible = Coils(CoilSet::from_coils(vec![Coil {
+            id: "json2:banana_001".to_string(),
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        }]));
+        assert_eq!(
+            target_severity(&hardware, &visible, "vessel"),
+            HardwareSeverity::Hit
         );
     }
 

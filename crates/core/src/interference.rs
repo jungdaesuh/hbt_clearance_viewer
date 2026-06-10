@@ -60,6 +60,12 @@ use std::fmt;
 /// witness availability: `gap_mm` comes from `query::distance`, which is exact
 /// regardless of the margin. parry's BVH still prunes against the true distance.
 const WITNESS_MARGIN_M: Real = 10.0;
+/// Positive coil↔hardware gap below this threshold is an amber near miss.
+pub const HARDWARE_NEAR_MISS_MM: f32 = 5.0;
+/// Maximum coil-surface vertices sampled when placing a marker for an
+/// intersecting coil↔hardware pair. Classification still uses exact parry
+/// surface queries; this only bounds diagnostic-marker placement cost.
+const MAX_OVERLAP_MARKER_VERTEX_SAMPLES: usize = 256;
 
 /// Two closest surface points of a contact, in **metres** (the input frame).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -115,6 +121,105 @@ impl HardwareContact {
     /// Whether this coil touches any static hardware at all.
     pub fn overlapping(&self) -> bool {
         !self.touching.is_empty()
+    }
+}
+
+/// Static hardware target mesh supplied by the app/reporters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HardwareTarget {
+    /// Stable machine-readable target key (`vessel`, `sensors`, ...).
+    pub key: String,
+    /// Human-readable target label for UI/log display.
+    pub label: String,
+    /// Target surface in the shared physical metre frame.
+    pub mesh: geom::Mesh,
+}
+
+impl HardwareTarget {
+    pub fn new(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        mesh: geom::Mesh,
+    ) -> HardwareTarget {
+        HardwareTarget {
+            key: key.into(),
+            label: label.into(),
+            mesh,
+        }
+    }
+}
+
+/// Severity of a loaded coil's contact with static hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardwareSeverity {
+    Clear,
+    Near,
+    Hit,
+}
+
+/// One coil↔hardware-target record with witness data when parry can provide it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HardwareTargetContact {
+    pub target_key: String,
+    pub target_label: String,
+    pub contact: Contact,
+    pub severity: HardwareSeverity,
+    /// Marker witness for visual callouts. For disjoint near misses this is the
+    /// closest-points witness; for hits it is a bounded coil-surface projection
+    /// marker near the intersecting region.
+    pub marker: Option<Witness>,
+}
+
+impl HardwareTargetContact {
+    pub fn severity(&self) -> HardwareSeverity {
+        self.severity
+    }
+}
+
+/// Rich per-coil hardware result used by the viewer panel, hit-region markers,
+/// hardware tinting, and the legacy boolean reporter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HardwareViolation {
+    /// Scene coil id (matches the coil id the app renders and tags).
+    pub coil: String,
+    /// Hardware targets that are either overlapping or below the near-miss
+    /// threshold. Empty means the coil is clear.
+    pub targets: Vec<HardwareTargetContact>,
+}
+
+impl HardwareViolation {
+    /// Whether this coil intersects any static hardware target.
+    pub fn overlapping(&self) -> bool {
+        self.targets.iter().any(|target| target.contact.overlapping)
+    }
+
+    /// Highest severity over this coil's target records.
+    pub fn severity(&self) -> HardwareSeverity {
+        if self.overlapping() {
+            HardwareSeverity::Hit
+        } else if self.targets.is_empty() {
+            HardwareSeverity::Clear
+        } else {
+            HardwareSeverity::Near
+        }
+    }
+
+    /// Labels of overlapping hardware targets only; used by legacy callers that
+    /// intentionally ignore near misses.
+    pub fn touching_labels(&self) -> Vec<String> {
+        self.targets
+            .iter()
+            .filter(|target| target.contact.overlapping)
+            .map(|target| target.target_label.clone())
+            .collect()
+    }
+
+    /// Smallest target gap in mm, if this coil has any hit/near target record.
+    pub fn worst_gap_mm(&self) -> Option<f32> {
+        self.targets
+            .iter()
+            .map(|target| target.contact.gap_mm)
+            .reduce(f32::min)
     }
 }
 
@@ -286,6 +391,46 @@ fn contact_between(a: &TriMesh, b: &TriMesh) -> Contact {
     }
 }
 
+/// Marker witness for visual diagnostics. Disjoint pairs use the closest-points
+/// witness from [`contact_between`]. Intersecting pairs use a bounded
+/// surface-vertex projection so real HBT assembly meshes do not pay for a second
+/// full trimesh↔trimesh contact query just to place a marker.
+fn contact_marker(a: &TriMesh, b: &TriMesh, contact: Contact) -> Option<Witness> {
+    if let Some(witness) = contact.witness {
+        return Some(witness);
+    }
+    if !contact.overlapping {
+        return None;
+    }
+
+    overlap_marker_by_projection(a, b)
+}
+
+fn overlap_marker_by_projection(a: &TriMesh, b: &TriMesh) -> Option<Witness> {
+    let vertices = a.vertices();
+    let step = vertices
+        .len()
+        .checked_div(MAX_OVERLAP_MARKER_VERTEX_SAMPLES)
+        .unwrap_or(0)
+        .max(1);
+    vertices
+        .iter()
+        .step_by(step)
+        .map(|on_a| {
+            let projected = b.project_local_point(*on_a, false);
+            let distance_squared = (projected.point - *on_a).length_squared();
+            (
+                distance_squared,
+                Witness {
+                    on_a: on_a.to_array(),
+                    on_b: projected.point.to_array(),
+                },
+            )
+        })
+        .min_by(|(a_distance, _), (b_distance, _)| a_distance.total_cmp(b_distance))
+        .map(|(_, witness)| witness)
+}
+
 /// Build one as-built U-channel [`TriMesh`] per coil (via [`u_channel_from_params`]),
 /// tagged with the coil id. Shared by [`interference`] and [`hardware_contacts`] so
 /// both check the exact same swept-solid geometry.
@@ -384,17 +529,67 @@ pub fn interference(
     }
 }
 
-/// Per-coil boolean overlap of each coil against the named static-hardware target
-/// surfaces, all in the shared metre frame. Boolean only: it asks parry for an
-/// intersection test per target (no distance, no closest-points), so it is markedly
-/// cheaper than [`interference`] over large hardware meshes and answers exactly the
-/// contact-triage question "does this coil touch hardware — and which?".
-///
-/// The `coils` + `params` are the same inputs [`interference`] uses, so the checked
-/// U-channels match what the app renders.
+/// Rich coil↔hardware diagnostics for each coil against named static-hardware
+/// target surfaces, all in the shared metre frame. Each coil gets one result;
+/// its `targets` contains only intersections (`Hit`) and positive gaps at or
+/// below [`HARDWARE_NEAR_MISS_MM`] (`Near`).
 ///
 /// # Panics
 /// If a coil U-channel or a `hardware` target mesh fails [`TriMesh`] construction.
+pub fn hardware_violations(
+    coils: &CoilSet,
+    params: &Params,
+    hardware: &[HardwareTarget],
+) -> Vec<HardwareViolation> {
+    hardware_violations_with_threshold(coils, params, hardware, HARDWARE_NEAR_MISS_MM)
+}
+
+/// Same as [`hardware_violations`], with an explicit near-miss threshold for
+/// tests or offline studies.
+pub fn hardware_violations_with_threshold(
+    coils: &CoilSet,
+    params: &Params,
+    hardware: &[HardwareTarget],
+    near_threshold_mm: f32,
+) -> Vec<HardwareViolation> {
+    let targets: Vec<(&HardwareTarget, TriMesh)> = hardware
+        .iter()
+        .map(|target| {
+            let tm = trimesh_from_mesh(&target.mesh)
+                .unwrap_or_else(|e| panic!("hardware TriMesh for '{}': {e:?}", target.label));
+            (target, tm)
+        })
+        .collect();
+    coil_trimeshes(coils, params)
+        .into_iter()
+        .map(|(coil, tm)| {
+            let targets = targets
+                .iter()
+                .filter_map(|(target, hw)| {
+                    let contact = contact_between(&tm, hw);
+                    if !contact.overlapping && contact.gap_mm > near_threshold_mm {
+                        return None;
+                    }
+                    Some(HardwareTargetContact {
+                        target_key: target.key.clone(),
+                        target_label: target.label.clone(),
+                        contact,
+                        severity: if contact.overlapping {
+                            HardwareSeverity::Hit
+                        } else {
+                            HardwareSeverity::Near
+                        },
+                        marker: contact_marker(&tm, hw, contact),
+                    })
+                })
+                .collect();
+            HardwareViolation { coil, targets }
+        })
+        .collect()
+}
+
+/// Legacy per-coil boolean overlap query. Kept for existing callers that only
+/// need the original "does this coil touch hardware, and which targets?" signal.
 pub fn hardware_contacts(
     coils: &CoilSet,
     params: &Params,
@@ -409,6 +604,7 @@ pub fn hardware_contacts(
             (label, tm)
         })
         .collect();
+
     coil_trimeshes(coils, params)
         .into_iter()
         .map(|(coil, tm)| {
