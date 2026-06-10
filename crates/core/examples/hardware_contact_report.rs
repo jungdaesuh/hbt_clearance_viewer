@@ -9,9 +9,14 @@
 //! Usage:
 //!   cargo run --release -p hbt-clearance-core --example hardware_contact_report -- \
 //!     <viewer-artifact.json> [bracket-width-mm] [bracket-depth-mm]
+//!   cargo run --release -p hbt-clearance-core --example hardware_contact_report -- \
+//!     <viewer-artifact.json> [bracket-width-mm] [bracket-depth-mm] \
+//!     --probe-coil all --probe-side inboard --probe-r-le-m 0.765 \
+//!     --probe-half-depth-relief-mm 1.25
 //!
 //! Optional bracket-size arguments override the artifact/default winding-pack
 //! cross-section for investigation runs without re-optimizing the coil geometry.
+//! Probe flags run a non-promotable, report-only asymmetric inboard relief study.
 //!
 //! Output (exactly one JSON object on stdout):
 //!   {"schema_version":1,"design":"<name>","total_coils":N,"hits":M,
@@ -28,8 +33,25 @@
 mod hardware_example_support;
 
 use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
-use hbt_clearance_core::{hardware_violations, parse_boozer_render_artifact, HardwareSeverity};
+use hbt_clearance_core::{
+    hardware_violations, hardware_violations_with_coil_meshes, parse_boozer_render_artifact,
+    u_channel_from_params, u_channel_inboard_relief_from_params, HardwareSeverity,
+    HARDWARE_NEAR_MISS_MM,
+};
 use serde_json::json;
+
+struct Cli {
+    artifact_path: String,
+    bracket_width_mm: Option<f64>,
+    bracket_depth_mm: Option<f64>,
+    relief_probe: Option<ReliefProbe>,
+}
+
+struct ReliefProbe {
+    coil: String,
+    cylindrical_radius_le_m: f64,
+    half_depth_relief_mm: f64,
+}
 
 fn main() {
     if let Err(error) = run() {
@@ -39,35 +61,88 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let artifact_path = std::env::args()
-        .nth(1)
-        .ok_or("missing argument: <viewer-artifact.json> path")?;
+    let cli = parse_cli(std::env::args().skip(1).collect())?;
 
-    let text = std::fs::read_to_string(&artifact_path)
-        .map_err(|e| format!("read viewer artifact '{artifact_path}': {e}"))?;
+    let text = std::fs::read_to_string(&cli.artifact_path)
+        .map_err(|e| format!("read viewer artifact '{}': {e}", cli.artifact_path))?;
     let artifact = parse_boozer_render_artifact(&text)
-        .map_err(|e| format!("parse viewer artifact '{artifact_path}': {e}"))?;
+        .map_err(|e| format!("parse viewer artifact '{}': {e}", cli.artifact_path))?;
     let mut params = artifact.to_params();
     // Investigation override: optional args 2,3 set the Type KK outer-channel
     // cross-section (mm) without re-optimizing the coils.
-    if let Some(w) = std::env::args().nth(2).and_then(|s| s.parse::<f64>().ok()) {
-        params.bracket_w_mm = w;
+    if let Some(width_mm) = cli.bracket_width_mm {
+        params.bracket_w_mm = width_mm;
     }
-    if let Some(d) = std::env::args().nth(3).and_then(|s| s.parse::<f64>().ok()) {
-        params.bracket_d_mm = d;
+    if let Some(depth_mm) = cli.bracket_depth_mm {
+        params.bracket_d_mm = depth_mm;
     }
     let coils = artifact.to_coil_set();
 
     let hardware = load_static_hardware(HARDWARE_GLB_PATH)
         .map_err(|e| format!("import hardware GLB '{HARDWARE_GLB_PATH}': {e}"))?;
 
-    let contacts = hardware_violations(&coils, &params, &hardware);
+    let (contacts, probe_payload) = if let Some(probe) = &cli.relief_probe {
+        let nominal_half_depth_mm = params.bracket_d_mm / 2.0;
+        if probe.half_depth_relief_mm <= 0.0 {
+            return Err("--probe-half-depth-relief-mm must be positive".into());
+        }
+        let inboard_half_depth_mm = nominal_half_depth_mm - probe.half_depth_relief_mm;
+        if inboard_half_depth_mm <= 3.0 {
+            return Err(format!(
+                "probe leaves {inboard_half_depth_mm:.3} mm inboard half-depth; must exceed 3.000 mm wall"
+            )
+            .into());
+        }
+
+        let mut applied_coils = Vec::new();
+        let coil_meshes = coils
+            .iter()
+            .map(|coil| {
+                let mesh = if probe.coil == "all" || coil.id == probe.coil {
+                    applied_coils.push(coil.id.clone());
+                    u_channel_inboard_relief_from_params(
+                        &coil.points,
+                        &params,
+                        inboard_half_depth_mm,
+                        Some(probe.cylindrical_radius_le_m),
+                    )
+                } else {
+                    u_channel_from_params(&coil.points, &params)
+                };
+                (coil.id.clone(), mesh)
+            })
+            .collect::<Vec<_>>();
+        if applied_coils.is_empty() {
+            return Err(format!(
+                "--probe-coil '{}' was not found in the artifact",
+                probe.coil
+            )
+            .into());
+        }
+
+        let contacts =
+            hardware_violations_with_coil_meshes(&coil_meshes, &hardware, HARDWARE_NEAR_MISS_MM);
+        let probe_payload = json!({
+            "coil_selector": probe.coil,
+            "applied_coils": applied_coils,
+            "side": "inboard",
+            "ring_selector": "cylindrical_radius_le_m",
+            "cylindrical_radius_le_m": probe.cylindrical_radius_le_m,
+            "base_bracket_depth_mm": params.bracket_d_mm,
+            "base_half_depth_mm": nominal_half_depth_mm,
+            "inboard_half_depth_relief_mm": probe.half_depth_relief_mm,
+            "inboard_half_depth_mm": inboard_half_depth_mm,
+        });
+        (contacts, Some(probe_payload))
+    } else {
+        (hardware_violations(&coils, &params, &hardware), None)
+    };
     let hits: Vec<&_> = contacts.iter().filter(|c| c.overlapping()).collect();
     let hardware_groups: Vec<&str> = hardware.iter().map(|target| target.key.as_str()).collect();
     let vessel_shell_included =
         hardware_groups.contains(&"vessel") && hardware_groups.contains(&"shells");
 
-    let report = json!({
+    let mut report = json!({
         "schema_version": 1,
         "design": artifact.source.display_name,
         "winding_R0_m": params.winding_r0,
@@ -99,8 +174,114 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }))
             .collect::<Vec<_>>(),
     });
+    if let Some(probe_payload) = probe_payload {
+        let object = report
+            .as_object_mut()
+            .expect("hardware contact report is a JSON object");
+        object.insert("schema_version".to_string(), json!(2));
+        object.insert("report_kind".to_string(), json!("relief_probe"));
+        object.insert("promotion_eligible".to_string(), json!(false));
+        object.insert("probe".to_string(), probe_payload);
+    }
     println!("{report}");
     Ok(())
+}
+
+fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
+    if args.is_empty() {
+        return Err("missing argument: <viewer-artifact.json> path".to_string());
+    }
+
+    let artifact_path = args[0].clone();
+    let mut positional = Vec::new();
+    let mut probe_coil = None;
+    let mut probe_side = None;
+    let mut probe_r_le_m = None;
+    let mut probe_half_depth_relief_mm = None;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "--probe-coil" => {
+                index += 1;
+                probe_coil = Some(flag_value(&args, index, "--probe-coil")?.to_string());
+            }
+            "--probe-side" => {
+                index += 1;
+                probe_side = Some(flag_value(&args, index, "--probe-side")?.to_string());
+            }
+            "--probe-r-le-m" => {
+                index += 1;
+                let value = flag_value(&args, index, "--probe-r-le-m")?;
+                probe_r_le_m = Some(parse_f64("--probe-r-le-m", value)?);
+            }
+            "--probe-half-depth-relief-mm" => {
+                index += 1;
+                let value = flag_value(&args, index, "--probe-half-depth-relief-mm")?;
+                probe_half_depth_relief_mm =
+                    Some(parse_f64("--probe-half-depth-relief-mm", value)?);
+            }
+            _ if arg.starts_with("--") => {
+                return Err(format!("unknown flag: {arg}"));
+            }
+            _ => {
+                if positional.len() == 2 {
+                    return Err(format!("unexpected extra positional argument: {arg}"));
+                }
+                positional.push(parse_f64("bracket-size positional argument", arg)?);
+            }
+        }
+        index += 1;
+    }
+
+    if let Some(side) = probe_side.as_deref() {
+        if side != "inboard" {
+            return Err(format!(
+                "unsupported --probe-side '{side}'; only 'inboard' is supported"
+            ));
+        }
+    }
+
+    let relief_probe = match (
+        probe_coil,
+        probe_r_le_m,
+        probe_half_depth_relief_mm,
+        probe_side,
+    ) {
+        (None, None, None, None) => None,
+        (Some(coil), Some(cylindrical_radius_le_m), Some(half_depth_relief_mm), _) => {
+            Some(ReliefProbe {
+                coil,
+                cylindrical_radius_le_m,
+                half_depth_relief_mm,
+            })
+        }
+        _ => {
+            return Err(
+                "probe mode requires --probe-coil, --probe-r-le-m, and --probe-half-depth-relief-mm"
+                    .to_string(),
+            );
+        }
+    };
+
+    Ok(Cli {
+        artifact_path,
+        bracket_width_mm: positional.first().copied(),
+        bracket_depth_mm: positional.get(1).copied(),
+        relief_probe,
+    })
+}
+
+fn flag_value<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'a str, String> {
+    args.get(index)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_f64(label: &str, value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .map_err(|e| format!("parse {label} value '{value}' as f64: {e}"))
 }
 
 fn severity_name(severity: HardwareSeverity) -> &'static str {

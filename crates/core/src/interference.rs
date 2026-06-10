@@ -450,6 +450,17 @@ fn coil_trimeshes(coils: &CoilSet, params: &Params) -> Vec<(String, TriMesh)> {
         .collect()
 }
 
+fn coil_trimeshes_from_meshes(coil_meshes: &[(String, geom::Mesh)]) -> Vec<(String, TriMesh)> {
+    coil_meshes
+        .iter()
+        .map(|(coil_id, mesh)| {
+            let tm = trimesh_from_mesh(mesh)
+                .unwrap_or_else(|e| panic!("coil envelope TriMesh for coil {coil_id}: {e:?}"));
+            (coil_id.clone(), tm)
+        })
+        .collect()
+}
+
 /// True surface-to-surface interference for `coils` against the supplied machine
 /// structures, all in **millimetres** out / **metres** in.
 ///
@@ -552,6 +563,29 @@ pub fn hardware_violations_with_threshold(
     hardware: &[HardwareTarget],
     near_threshold_mm: f32,
 ) -> Vec<HardwareViolation> {
+    hardware_violations_from_trimeshes(coil_trimeshes(coils, params), hardware, near_threshold_mm)
+}
+
+/// Rich hardware diagnostics for caller-supplied coil envelope meshes. Use this
+/// when the coil metal is not the canonical [`Params`] U-channel; all meshes
+/// must already share the hardware metre frame.
+pub fn hardware_violations_with_coil_meshes(
+    coil_meshes: &[(String, geom::Mesh)],
+    hardware: &[HardwareTarget],
+    near_threshold_mm: f32,
+) -> Vec<HardwareViolation> {
+    hardware_violations_from_trimeshes(
+        coil_trimeshes_from_meshes(coil_meshes),
+        hardware,
+        near_threshold_mm,
+    )
+}
+
+fn hardware_violations_from_trimeshes(
+    coil_meshes: Vec<(String, TriMesh)>,
+    hardware: &[HardwareTarget],
+    near_threshold_mm: f32,
+) -> Vec<HardwareViolation> {
     let targets: Vec<(&HardwareTarget, TriMesh)> = hardware
         .iter()
         .map(|target| {
@@ -560,7 +594,7 @@ pub fn hardware_violations_with_threshold(
             (target, tm)
         })
         .collect();
-    coil_trimeshes(coils, params)
+    coil_meshes
         .into_iter()
         .map(|(coil, tm)| {
             let targets = targets
