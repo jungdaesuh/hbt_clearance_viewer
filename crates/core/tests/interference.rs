@@ -147,8 +147,9 @@ mod parry_probe {
 /// away does not) without an external GLB.
 mod hardware_contact_probe {
     use hbt_clearance_core::{
-        hardware_contacts, hardware_violations, hardware_violations_with_threshold, Coil, CoilSet,
-        HardwareSeverity, HardwareTarget, Params,
+        hardware_contacts, hardware_violations, hardware_violations_with_coil_meshes,
+        hardware_violations_with_threshold, u_channel_from_params, Coil, CoilSet, HardwareSeverity,
+        HardwareTarget, Params, HARDWARE_NEAR_MISS_MM,
     };
 
     use super::cube;
@@ -270,6 +271,32 @@ mod hardware_contact_probe {
             report[0].targets[0].marker.is_some(),
             "hits should carry a contact marker witness"
         );
+    }
+
+    #[test]
+    fn hardware_violations_accept_supplied_coil_envelope_meshes() {
+        let hardware = vec![HardwareTarget::new(
+            "cube",
+            "Cube",
+            cube([0.0, 0.0, 0.0], 1.0),
+        )];
+        let coils = CoilSet::from_coils(vec![coil_along_x("json1:binder", 1.0)]);
+        let params = Params::default();
+        let canonical = hardware_violations(&coils, &params, &hardware);
+        let coil_meshes = coils
+            .iter()
+            .map(|coil| {
+                (
+                    coil.id.clone(),
+                    u_channel_from_params(&coil.points, &params),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let supplied =
+            hardware_violations_with_coil_meshes(&coil_meshes, &hardware, HARDWARE_NEAR_MISS_MM);
+
+        assert_eq!(supplied, canonical);
     }
 }
 

@@ -35,6 +35,7 @@ import datetime
 import hashlib
 import json
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -43,6 +44,15 @@ from scipy.spatial import cKDTree
 
 REPO = Path(__file__).resolve().parent.parent
 GLB = REPO.parent.parent.parent / "CAD" / "banana_coils" / "hbt_assembly.glb"
+SURROGATE_REPO = REPO.parents[2] / "simsopt-surrogate"
+SURROGATE_EXAMPLES = SURROGATE_REPO / "examples" / "single_stage_optimization"
+SURROGATE_SRC = SURROGATE_REPO / "src"
+for import_root in (SURROGATE_EXAMPLES, SURROGATE_SRC):
+    import_root_str = str(import_root)
+    if import_root_str not in sys.path:
+        sys.path.insert(0, import_root_str)
+
+from banana_opt import hardware_contracts as hardware_contracts  # noqa: E402
 
 # Keep-out groups: viewer Group label -> GLB node names.
 GROUPS = {
@@ -60,11 +70,11 @@ EXCLUDED = {
 }
 
 # Type KK outer-channel bracket: wide face tangent/binormal, depth normal/radial.
-BRACKET_W_MM = 46.1772
-BRACKET_D_MM = 16.256
-SAFETY_MM = 5.0
-HALF_DIAGONAL_MM = math.hypot(BRACKET_W_MM / 2.0, BRACKET_D_MM / 2.0)
-RECOMMENDED_MIN_DISTANCE_M = (HALF_DIAGONAL_MM + SAFETY_MM) / 1000.0
+BRACKET_W_MM = hardware_contracts.TYPE_KK_OUTER_CHANNEL_WIDTH_BINORMAL_MM
+BRACKET_D_MM = hardware_contracts.TYPE_KK_OUTER_CHANNEL_DEPTH_NORMAL_MM
+SAFETY_MM = hardware_contracts.HARDWARE_KEEPOUT_SAFETY_MARGIN_M * 1000.0
+HALF_DIAGONAL_MM = hardware_contracts.TYPE_KK_OUTER_CHANNEL_CORNER_REACH_M * 1000.0
+RECOMMENDED_MIN_DISTANCE_M = hardware_contracts.HARDWARE_KEEPOUT_MIN_DISTANCE_M
 
 SEED = 0
 

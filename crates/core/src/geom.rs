@@ -71,15 +71,19 @@ pub fn frames(points: &[Point], r0: f64) -> Vec<Frame> {
 /// The 8-vertex U-channel cross-section ring `(u, v)` in (tangential, radial)
 /// metres, from JS `prof` with half-width `w`, half-depth `h`, wall `t`.
 fn profile(w: f64, h: f64, t: f64) -> [(f64, f64); 8] {
+    profile_with_radial_halves(w, h, h, t)
+}
+
+fn profile_with_radial_halves(w: f64, negative_h: f64, positive_h: f64, t: f64) -> [(f64, f64); 8] {
     [
-        (-w, -h),
-        (w, -h),
-        (w, h),
-        (w - t, h),
-        (w - t, -h + t),
-        (-w + t, -h + t),
-        (-w + t, h),
-        (-w, h),
+        (-w, -negative_h),
+        (w, -negative_h),
+        (w, positive_h),
+        (w - t, positive_h),
+        (w - t, -negative_h + t),
+        (-w + t, -negative_h + t),
+        (-w + t, positive_h),
+        (-w, positive_h),
     ]
 }
 
@@ -156,6 +160,77 @@ pub fn u_channel(coil: &[Point], r0: f64, half_w: f64, half_d: f64, wall: f64) -
     mesh
 }
 
+/// As-built U-channel with selected inboard rings shortened to
+/// `inboard_half_d`; pass `relief_cylindrical_radius_le` to restrict relief by
+/// centerline cylindrical radius. Topology and winding match [`u_channel`].
+pub fn u_channel_inboard_relief(
+    coil: &[Point],
+    r0: f64,
+    half_w: f64,
+    half_d: f64,
+    inboard_half_d: f64,
+    relief_cylindrical_radius_le: Option<f64>,
+    wall: f64,
+) -> Mesh {
+    let fr = frames(coil, r0);
+    let n = coil.len();
+    const PROFILE_VERTEX_COUNT: usize = 8;
+
+    let positions: Vec<[f32; 3]> = (0..n)
+        .flat_map(|i| {
+            let p = DVec3::from(coil[i]);
+            let f = fr[i];
+            let tang = DVec3::from(f.tangential);
+            let rad = DVec3::from(f.radial);
+            let cylindrical_radius = (p.x * p.x + p.y * p.y).sqrt();
+            let cylindrical_outward = nrm(DVec3::new(p.x, p.y, 0.0));
+            let relief_applies = match relief_cylindrical_radius_le {
+                Some(limit) => cylindrical_radius <= limit,
+                None => true,
+            };
+            let ring_inboard_half_d = if relief_applies {
+                inboard_half_d
+            } else {
+                half_d
+            };
+            let positive_side_is_inboard = rad.dot(-cylindrical_outward) >= 0.0;
+            let negative_h = if positive_side_is_inboard {
+                half_d
+            } else {
+                ring_inboard_half_d
+            };
+            let positive_h = if positive_side_is_inboard {
+                ring_inboard_half_d
+            } else {
+                half_d
+            };
+            let prof = profile_with_radial_halves(half_w, negative_h, positive_h, wall);
+            prof.into_iter()
+                .map(move |(u, v)| (p + u * tang + v * rad).as_vec3().to_array())
+        })
+        .collect();
+
+    let indices: Vec<u32> = (0..n)
+        .flat_map(|i| {
+            let i2 = (i + 1) % n;
+            (0..PROFILE_VERTEX_COUNT).flat_map(move |j| {
+                let j2 = (j + 1) % PROFILE_VERTEX_COUNT;
+                let a = (i * PROFILE_VERTEX_COUNT + j) as u32;
+                let b = (i * PROFILE_VERTEX_COUNT + j2) as u32;
+                let c = (i2 * PROFILE_VERTEX_COUNT + j2) as u32;
+                let d = (i2 * PROFILE_VERTEX_COUNT + j) as u32;
+                [a, b, c, a, c, d]
+            })
+        })
+        .collect();
+
+    let mut mesh = Mesh { positions, indices };
+    if signed_volume_x6(&mesh) < 0.0 {
+        flip_winding(&mut mesh.indices);
+    }
+    mesh
+}
+
 /// [`u_channel`] with the viewer's parameters: `half_w = bracket_w_mm/2000`,
 /// `half_d = bracket_d_mm/2000`, `wall = 0.003 m`, `r0 = winding_r0` (so the
 /// frame follows the active `Params`; defaults are the Type KK
@@ -166,6 +241,25 @@ pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
         params.winding_r0,
         params.bracket_w_mm / 2000.0,
         params.bracket_d_mm / 2000.0,
+        0.003,
+    )
+}
+
+/// [`u_channel_inboard_relief`] with the viewer's parameters and an explicit
+/// inboard-side half-depth in millimetres.
+pub fn u_channel_inboard_relief_from_params(
+    coil: &[Point],
+    params: &Params,
+    inboard_half_depth_mm: f64,
+    cylindrical_radius_le_m: Option<f64>,
+) -> Mesh {
+    u_channel_inboard_relief(
+        coil,
+        params.winding_r0,
+        params.bracket_w_mm / 2000.0,
+        params.bracket_d_mm / 2000.0,
+        inboard_half_depth_mm / 1000.0,
+        cylindrical_radius_le_m,
         0.003,
     )
 }
