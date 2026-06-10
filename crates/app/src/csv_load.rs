@@ -50,8 +50,7 @@ use std::path::{Path, PathBuf};
 use crate::coils::to_bevy_mesh;
 use crate::materials::{clip_material, ClipMaterial};
 use crate::state::{
-    design_id_of_scene_coil, hardware_contact_emissive, hardware_contact_red, trailing_number,
-    AppParams, Coils, CoilsChanged, DesignLoadSeverity, DesignLoadStatus, Group, HardwareContacts,
+    AppParams, Coils, CoilsChanged, DesignLoadSeverity, DesignLoadStatus, Group,
     LoadedDesignEntityTag, LoadedDesignId, LoadedDesignInfo, LoadedJsonDesigns, MachineRoot,
     PartLabel,
 };
@@ -70,13 +69,7 @@ impl Plugin for CsvPlugin {
             .init_resource::<DynamicGeneratedCoils>()
             .init_resource::<DesignDialogState>()
             .insert_non_send_resource(LoadedDesignChannel::new())
-            .add_systems(
-                Update,
-                (
-                    request_dialog_on_shortcut,
-                    tint_design_solids_on_contact.run_if(solid_tint_dirty),
-                ),
-            );
+            .add_systems(Update, request_dialog_on_shortcut);
 
         #[cfg(not(target_arch = "wasm32"))]
         app.add_systems(
@@ -577,72 +570,6 @@ fn clear_generated_meshes(commands: &mut Commands, generated: &mut DynamicGenera
     }
 }
 
-/// `tint_design_solids_on_contact` runs when the hardware-contact report changes or
-/// freshly spawned design solids appear — the same trigger pattern as the coil
-/// colour pass, so tube and solid always agree on the contact signal.
-fn solid_tint_dirty(
-    hardware: Res<HardwareContacts>,
-    fresh: Query<(), Added<LoadedDesignEntityTag>>,
-) -> bool {
-    hardware.is_changed() || !fresh.is_empty()
-}
-
-/// Repaint every loaded design's solid artifact meshes by hardware-contact status:
-/// a solid whose coil touches hardware glows the emissive alarm red (the dominant
-/// geometry the user actually looks at), otherwise the `GeneratedCoil` cyan is
-/// restored. Each solid owns its `ClipMaterial`, so the repaint is per-solid and
-/// never touches the static GLB `GeneratedCoil` layer (which carries `GroupTag`,
-/// not `LoadedDesignEntityTag`).
-fn tint_design_solids_on_contact(
-    hardware: Res<HardwareContacts>,
-    mut materials: ResMut<Assets<ClipMaterial>>,
-    solids: Query<(
-        &LoadedDesignEntityTag,
-        &PartLabel,
-        &MeshMaterial3d<ClipMaterial>,
-    )>,
-) {
-    let default_material = Group::GeneratedCoil.material();
-    let alpha = default_material.base_color.alpha();
-    for (tag, label, handle) in &solids {
-        let Some(material) = materials.get_mut(&handle.0) else {
-            continue;
-        };
-        if solid_contacts_hardware(&hardware, tag.design_id, &label.0) {
-            material.base.base_color = hardware_contact_red().with_alpha(alpha);
-            material.base.emissive = hardware_contact_emissive();
-        } else {
-            material.base.base_color = default_material.base_color;
-            material.base.emissive = default_material.emissive;
-        }
-    }
-}
-
-/// Whether one design solid should show the contact alarm. A solid that maps to a
-/// specific coil — by the trailing-number correspondence (`generated_coil_006` ↔
-/// `json1:banana_006`) — reds only when *that* coil touches hardware, so a 5/10
-/// contact report reds exactly 5 solids. A solid with no numeric identity falls
-/// back to "any coil of this design touches", so an unmappable display mesh still
-/// alarms rather than silently staying calm.
-fn solid_contacts_hardware(
-    hardware: &HardwareContacts,
-    design_id: LoadedDesignId,
-    mesh_id: &str,
-) -> bool {
-    let Some(contacts) = hardware.0.as_ref() else {
-        return false;
-    };
-    let mesh_coil = trailing_number(mesh_id);
-    contacts.iter().any(|c| {
-        c.overlapping()
-            && design_id_of_scene_coil(&c.coil) == Some(design_id)
-            && match mesh_coil {
-                Some(n) => trailing_number(&c.coil) == Some(n),
-                None => true,
-            }
-    })
-}
-
 fn loaded_info_from_artifact(
     _source_name: &str,
     artifact: &BoozerRenderArtifact,
@@ -702,7 +629,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use hbt_clearance_core::{CoilSet, HardwareContact, Params};
+    use hbt_clearance_core::{CoilSet, Params};
 
     const BOOZER_ARTIFACT: &str =
         include_str!("../../core/tests/fixtures/boozer_render_artifact.json");
@@ -893,22 +820,15 @@ mod tests {
             .insert_resource(LoadedDesignInfo::none())
             .insert_resource(DesignLoadStatus::default())
             .insert_resource(DynamicGeneratedCoils::default())
-            .insert_resource(HardwareContacts::default())
             .insert_resource(Assets::<Mesh>::default())
             .insert_resource(Assets::<ClipMaterial>::default())
-            .add_systems(
-                Update,
-                (
-                    accept_dropped_files,
-                    tint_design_solids_on_contact.run_if(solid_tint_dirty),
-                ),
-            );
+            .add_systems(Update, accept_dropped_files);
         app.world_mut().spawn(MachineRoot);
         app
     }
 
     #[test]
-    fn contacting_design_solids_glow_alarm_red() {
+    fn generated_design_solids_keep_default_cyan_material() {
         let artifact_path = write_temp_design(BOOZER_ARTIFACT);
         let mut app = drop_test_app();
         let window = app.world_mut().spawn_empty().id();
@@ -918,80 +838,17 @@ mod tests {
             path_buf: artifact_path.clone(),
         });
         app.update(); // load: solids spawn via commands
-        app.update(); // Added<LoadedDesignEntityTag> tick: tint runs with no report
 
-        // The fixture's one solid is `generated_coil_001` ↔ coil `json1:banana_001`
-        // by the trailing-number correspondence; the design also has banana_002.
         let solid = app.world().resource::<DynamicGeneratedCoils>().entities[0].entity;
         let default_material = Group::GeneratedCoil.material();
         let (color, emissive) = solid_look(&app, solid);
-        assert_eq!(color, default_material.base_color, "no report → cyan");
-        assert_eq!(emissive, default_material.emissive, "no report → no glow");
-
-        // A contact on the design's *other* coil must not tint this solid — the
-        // alarm is per-coil, not per-design (a 5/10 report reds exactly 5 solids).
-        app.world_mut().resource_mut::<HardwareContacts>().0 = Some(vec![HardwareContact {
-            coil: "json1:banana_002".to_string(),
-            touching: vec!["Sensor arrays".to_string()],
-        }]);
-        app.update();
-        let (color, emissive) = solid_look(&app, solid);
         assert_eq!(
             color, default_material.base_color,
-            "another coil's contact must not red this solid"
+            "generated solids keep their normal cyan; violations are local gizmo overlays"
         );
         assert_eq!(emissive, default_material.emissive);
 
-        // A contact on the matching coil reds exactly this solid.
-        app.world_mut().resource_mut::<HardwareContacts>().0 = Some(vec![HardwareContact {
-            coil: "json1:banana_001".to_string(),
-            touching: vec!["Vacuum vessel".to_string()],
-        }]);
-        app.update();
-
-        let (color, emissive) = solid_look(&app, solid);
-        assert_eq!(
-            color,
-            hardware_contact_red().with_alpha(default_material.base_color.alpha()),
-            "the matching coil's contact turns this solid alarm red (same translucency)"
-        );
-        assert_eq!(
-            emissive,
-            hardware_contact_emissive(),
-            "contacting solids glow"
-        );
-
-        // Report recomputes to all-clear → the cyan, non-emissive look is restored.
-        app.world_mut().resource_mut::<HardwareContacts>().0 = Some(Vec::new());
-        app.update();
-
-        let (color, emissive) = solid_look(&app, solid);
-        assert_eq!(color, default_material.base_color, "clear → cyan restored");
-        assert_eq!(emissive, default_material.emissive, "clear → glow removed");
-
         std::fs::remove_file(artifact_path).expect("temporary drop fixture should be removable");
-    }
-
-    #[test]
-    fn solid_without_numeric_identity_alarms_on_any_design_contact() {
-        // An unmappable mesh id (no trailing digits) falls back to design-level
-        // alarm; a mappable one stays calm unless its own coil is the toucher.
-        let contact = HardwareContacts(Some(vec![HardwareContact {
-            coil: "json1:banana_002".to_string(),
-            touching: vec!["Sensor arrays".to_string()],
-        }]));
-        assert!(solid_contacts_hardware(&contact, 0, "winding_surface"));
-        assert!(solid_contacts_hardware(&contact, 0, "generated_coil_002"));
-        assert!(!solid_contacts_hardware(&contact, 0, "generated_coil_001"));
-        // Wrong design: never alarms, mappable or not.
-        assert!(!solid_contacts_hardware(&contact, 3, "winding_surface"));
-        assert!(!solid_contacts_hardware(&contact, 3, "generated_coil_002"));
-        // No report yet: never alarms.
-        assert!(!solid_contacts_hardware(
-            &HardwareContacts(None),
-            0,
-            "winding_surface"
-        ));
     }
 
     /// The solid entity's current material base colour + emissive.

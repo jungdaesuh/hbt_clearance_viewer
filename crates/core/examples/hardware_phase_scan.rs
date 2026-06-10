@@ -15,41 +15,10 @@
 //! and lead/feed port access at the new angle, and the segmented conducting
 //! shells make rotation only first-order physics-equivalent.
 
-use hbt_clearance_core::{hardware_contacts, parse_boozer_render_artifact, Coil, CoilSet, Mesh};
+mod hardware_example_support;
 
-const GLB_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hbt_assembly.glb");
-
-/// Static-hardware groups, mirroring the viewer's `Group::is_static_hardware`
-/// inclusion set and node mapping (state.rs); vessel/shell included so a rotation
-/// that trades a sensor hit for a port hit is caught.
-const GROUPS: &[(&str, &[&str])] = &[
-    ("vessel", &["vessel_large_ports", "vessel_small_ports"]),
-    ("shells", &["shells"]),
-    ("sensors", &["sensors_PA", "sensors_TA"]),
-    ("solenoid", &["mounts_HFS_sol", "mounts_LFS_sol"]),
-    (
-        "remc",
-        &["remc_end_flange", "remc_mid_chamber", "remc_shaft_collars"],
-    ),
-    (
-        "frame",
-        &[
-            "frame_piece_bend",
-            "frame_piece_body1",
-            "frame_piece_body2",
-            "frame_piece_body3",
-            "frame_piece_body4",
-            "frame_piece_body5",
-            "frame_piece_body6",
-            "frame_piece_end",
-        ],
-    ),
-    (
-        "sample",
-        &["sample_HFS_angled", "sample_HFS_flat", "sample_LFS_angled"],
-    ),
-    ("banana-frame", &["banana_frame_channel", "banana_collars"]),
-];
+use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
+use hbt_clearance_core::{hardware_violations, parse_boozer_render_artifact, Coil, CoilSet};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -66,29 +35,25 @@ fn main() {
         "design: {} ({} coils), hardware: {}, step: {step_deg}°",
         artifact.source.display_name,
         coils.len(),
-        GLB_PATH
+        HARDWARE_GLB_PATH
     );
 
-    let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
-    let hardware: Vec<(String, Mesh)> = GROUPS
-        .iter()
-        .map(|(label, names)| {
-            (
-                label.to_string(),
-                extract_meshes(&document, &buffers, names),
-            )
-        })
-        .collect();
+    let hardware = load_static_hardware(HARDWARE_GLB_PATH).expect("import hbt_assembly.glb");
 
     let mut clear_angles: Vec<f64> = Vec::new();
     let mut phi: f64 = 0.0;
     while phi < 360.0 {
         let rotated = rotate_about_z(&coils, phi.to_radians());
-        let contacts = hardware_contacts(&rotated, &params, &hardware);
+        let contacts = hardware_violations(&rotated, &params, &hardware);
         let hit_coils: Vec<&_> = contacts.iter().filter(|c| c.overlapping()).collect();
         let mut groups: Vec<&str> = hit_coils
             .iter()
-            .flat_map(|c| c.touching.iter().map(String::as_str))
+            .flat_map(|c| {
+                c.targets
+                    .iter()
+                    .filter(|target| target.contact.overlapping)
+                    .map(|target| target.target_key.as_str())
+            })
             .collect();
         groups.sort_unstable();
         groups.dedup();
@@ -155,77 +120,5 @@ impl ExpectArg for std::iter::Skip<std::env::Args> {
             eprintln!("missing argument: {what}");
             std::process::exit(2);
         })
-    }
-}
-
-// --- GLB extraction (same approach as tests/interference.rs) -----------------
-
-fn extract_meshes(
-    document: &gltf::Document,
-    buffers: &[gltf::buffer::Data],
-    names: &[&str],
-) -> Mesh {
-    let mut out = Mesh {
-        positions: Vec::new(),
-        indices: Vec::new(),
-    };
-    let scene = document.default_scene().expect("default scene");
-    for node in scene.nodes() {
-        collect_named(&node, glam::Mat4::IDENTITY, buffers, names, &mut out);
-    }
-    assert!(
-        !out.positions.is_empty(),
-        "no vertices extracted for {names:?}"
-    );
-    out
-}
-
-fn collect_named(
-    node: &gltf::Node,
-    parent: glam::Mat4,
-    buffers: &[gltf::buffer::Data],
-    names: &[&str],
-    out: &mut Mesh,
-) {
-    let local = glam::Mat4::from_cols_array_2d(&node.transform().matrix());
-    let world = parent * local;
-    if node.name().is_some_and(|n| names.contains(&n)) {
-        append_node_meshes(node, parent, buffers, out);
-        return;
-    }
-    for child in node.children() {
-        collect_named(&child, world, buffers, names, out);
-    }
-}
-
-fn append_node_meshes(
-    node: &gltf::Node,
-    parent: glam::Mat4,
-    buffers: &[gltf::buffer::Data],
-    out: &mut Mesh,
-) {
-    let local = glam::Mat4::from_cols_array_2d(&node.transform().matrix());
-    let world = parent * local;
-    if let Some(mesh) = node.mesh() {
-        for prim in mesh.primitives() {
-            let reader = prim.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
-            let positions: Vec<[f32; 3]> = reader
-                .read_positions()
-                .expect("primitive has POSITION")
-                .map(|p| world.transform_point3(glam::Vec3::from(p)).to_array())
-                .collect();
-            let base = out.positions.len() as u32;
-            let indices: Vec<u32> = reader
-                .read_indices()
-                .expect("primitive has indices")
-                .into_u32()
-                .map(|i| i + base)
-                .collect();
-            out.positions.extend(positions);
-            out.indices.extend(indices);
-        }
-    }
-    for child in node.children() {
-        append_node_meshes(&child, world, buffers, out);
     }
 }
