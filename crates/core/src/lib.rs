@@ -31,8 +31,8 @@ pub use interference::{
     hardware_violations_with_coil_meshes, hardware_violations_with_threshold, interference,
     trimesh_from_mesh, CadCoilDeviation, CadDeviationError, CadDeviationReport, Contact,
     DeviationWitness, HardwareContact, HardwareSeverity, HardwareTarget, HardwareTargetContact,
-    HardwareViolation, InterferenceReport, MeshToTriMeshError, PairContact, StructureContact,
-    Witness, HARDWARE_NEAR_MISS_MM,
+    HardwareViolation, InterferenceReport, MachineReport, MachineShapes, MachineShapesError,
+    MeshToTriMeshError, PairContact, StructureContact, Witness, HARDWARE_NEAR_MISS_MM,
 };
 pub use params::Params;
 pub use render_artifact::{

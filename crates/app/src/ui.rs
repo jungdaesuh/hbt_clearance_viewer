@@ -1263,9 +1263,9 @@ fn sync_slider_fills(
     }
 }
 
-/// Collapse the loading overlay once the GLB vessel/shell meshes are loaded (the
+/// Collapse the loading overlay once the GLB hardware shapes are built (the
 /// HTML fades `#load` out after the first build). Cheap: only writes when the
-/// overlay is still shown, and `MachineMeshes::ready()` is a two-`Option` check.
+/// overlay is still shown, and `MachineMeshes::ready()` is one `Option` check.
 fn hide_loading_overlay(
     machine: Res<MachineMeshes>,
     mut overlay: Query<&mut Node, With<LoadingOverlay>>,

@@ -19,11 +19,15 @@
 //! uses [`Pose::IDENTITY`] — no transform is applied here.
 //!
 //! ## What `overlapping` / `gap_mm` mean
-//! - `overlapping = true` iff parry's [`intersection_test`] reports the two
-//!   triangle-mesh surfaces actually intersect (touch or interpenetrate).
-//! - `gap_mm` is parry's [`distance`] between the surfaces, in mm. Per parry's
-//!   contract this is `0.0` when the surfaces touch or penetrate, and the
-//!   positive surface-to-surface separation otherwise.
+//! All three [`Contact`] fields come from a single parry `closest_points`
+//! traversal per surface pair (one BVH-pair walk instead of three):
+//! - `overlapping = true` iff parry reports `Intersecting` (the surfaces touch
+//!   or interpenetrate).
+//! - `gap_mm` is the surface-to-surface separation, in mm: `0.0` when the
+//!   surfaces touch or penetrate, the distance between the closest-point pair
+//!   otherwise. Pairs beyond the witness margin (impossible for in-envelope
+//!   HBT geometry) keep the exact-distance contract through a `query::distance`
+//!   fallback.
 //! - `witness` holds the two closest surface points (metres) when the surfaces
 //!   are disjoint but within the search margin; it is `None` when they intersect
 //!   (no single closest pair) or lie beyond the margin.
@@ -46,19 +50,22 @@
 
 use crate::coils::CoilSet;
 use crate::geom::{self, u_channel_from_params};
+use crate::hardware_targets::HardwareGroup;
 use crate::params::Params;
 
 use parry3d::math::{Pose, Real, Vector};
 use parry3d::query::{self, ClosestPoints, PointQuery};
 use parry3d::shape::{TriMesh, TriMeshBuilderError};
 use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How far apart (metres) two surfaces may be and still have their closest
 /// points reported. Set well past the machine's full extent (HBT-EP spans ~2.6 m
 /// across), so any non-intersecting pair — even diametrically opposed coils —
 /// always yields a witness; beyond this they report `Disjoint`. This only governs
-/// witness availability: `gap_mm` comes from `query::distance`, which is exact
-/// regardless of the margin. parry's BVH still prunes against the true distance.
+/// witness availability: a pair beyond the margin still gets its exact gap from
+/// a `query::distance` fallback (see [`contact_between`]).
 const WITNESS_MARGIN_M: Real = 10.0;
 /// Positive coil↔hardware gap below this threshold is an amber near miss.
 pub const HARDWARE_NEAR_MISS_MM: f32 = 5.0;
@@ -354,41 +361,93 @@ pub fn trimesh_from_mesh(mesh: &geom::Mesh) -> Result<TriMesh, MeshToTriMeshErro
     TriMesh::new(vertices, indices).map_err(MeshToTriMeshError::InvalidTriMesh)
 }
 
-/// Compute a [`Contact`] between two world-frame parry triangle meshes.
-///
-/// Both meshes are already in the shared metre frame, so both poses are the
-/// identity. We ask parry three things: whether the surfaces intersect
-/// (`overlapping`), their minimum separation (`gap_mm`, `0.0` if touching/
-/// penetrating), and — when disjoint within the margin — the two closest surface
-/// points (`witness`).
-fn contact_between(a: &TriMesh, b: &TriMesh) -> Contact {
+/// Relate two world-frame parry triangle meshes within `margin_m` metres, with
+/// **one** `closest_points` BVH-pair traversal. `None` means the surfaces are
+/// disjoint with a gap strictly beyond the margin (parry reports no points
+/// there); the caller decides whether that needs an exact distance
+/// ([`contact_between`]) or means "clear, don't care" (the hardware near-miss
+/// probe). Both meshes share the metre frame, so both poses are the identity.
+fn probe_within(a: &TriMesh, b: &TriMesh, margin_m: Real) -> Option<Contact> {
     let id = Pose::IDENTITY;
-
-    // Boolean overlap — the honest, well-defined penetration signal.
-    let overlapping = query::intersection_test(&id, a, &id, b)
-        .expect("trimesh↔trimesh intersection_test is supported by the default dispatcher");
-
-    // Exact surface-to-surface distance (0.0 when touching/penetrating).
-    let gap_m = query::distance(&id, a, &id, b)
-        .expect("trimesh↔trimesh distance is supported by the default dispatcher");
-
-    // Closest surface points, when the pair is disjoint but within the margin.
-    let witness = match query::closest_points(&id, a, &id, b, WITNESS_MARGIN_M)
+    match query::closest_points(&id, a, &id, b, margin_m)
         .expect("trimesh↔trimesh closest_points is supported by the default dispatcher")
     {
-        ClosestPoints::WithinMargin(on_a, on_b) => Some(Witness {
-            on_a: on_a.to_array(),
-            on_b: on_b.to_array(),
+        // Touching or interpenetrating: gap 0, no single closest pair.
+        ClosestPoints::Intersecting => Some(Contact {
+            gap_mm: 0.0,
+            witness: None,
+            overlapping: true,
         }),
-        // Intersecting (no single closest pair) or beyond the margin.
-        ClosestPoints::Intersecting | ClosestPoints::Disjoint => None,
-    };
-
-    Contact {
-        gap_mm: gap_m * M_TO_MM,
-        witness,
-        overlapping,
+        // Disjoint within the margin: the realising pair gives the exact gap.
+        ClosestPoints::WithinMargin(on_a, on_b) => Some(Contact {
+            gap_mm: (on_b - on_a).length() * M_TO_MM,
+            witness: Some(Witness {
+                on_a: on_a.to_array(),
+                on_b: on_b.to_array(),
+            }),
+            overlapping: false,
+        }),
+        ClosestPoints::Disjoint => None,
     }
+}
+
+/// Compute a [`Contact`] between two world-frame parry triangle meshes:
+/// [`probe_within`] at the full [`WITNESS_MARGIN_M`]. A pair beyond even that
+/// margin (impossible for in-envelope HBT geometry) keeps the documented
+/// exact-`gap_mm` contract through a `query::distance` fallback, with no
+/// witness — identical to the report this engine has always produced.
+fn contact_between(a: &TriMesh, b: &TriMesh) -> Contact {
+    probe_within(a, b, WITNESS_MARGIN_M).unwrap_or_else(|| {
+        let id = Pose::IDENTITY;
+        let gap_m = query::distance(&id, a, &id, b)
+            .expect("trimesh↔trimesh distance is supported by the default dispatcher");
+        Contact {
+            gap_mm: gap_m * M_TO_MM,
+            witness: None,
+            overlapping: false,
+        }
+    })
+}
+
+/// Map `f` over `items`, preserving input order, fanned out across the
+/// platform's CPU cores with scoped threads pulling work from a shared atomic
+/// index (the per-item parry queries vary wildly in cost, so static chunking
+/// would load-imbalance). Serial when the platform reports one core or none —
+/// which covers wasm — keeping the core crate dependency-free and wasm-safe.
+/// A panic in `f` propagates to the caller.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+
+    let next = AtomicUsize::new(0);
+    let mut indexed: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut chunk = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else {
+                            break;
+                        };
+                        chunk.push((i, f(item)));
+                    }
+                    chunk
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("par_map worker panicked"))
+            .collect()
+    });
+    indexed.sort_unstable_by_key(|&(i, _)| i);
+    indexed.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Marker witness for visual diagnostics. Disjoint pairs use the closest-points
@@ -487,47 +546,49 @@ pub fn interference(
     let vessel_tm = trimesh_from_mesh(vessel).unwrap_or_else(|e| panic!("vessel TriMesh: {e:?}"));
     let shell_tm = trimesh_from_mesh(shell).unwrap_or_else(|e| panic!("shell TriMesh: {e:?}"));
 
-    // coil↔coil: every unordered pair.
-    let mut coil_coil =
-        Vec::with_capacity(coil_meshes.len().saturating_sub(1) * coil_meshes.len() / 2);
+    interference_from_trimeshes(&coil_meshes, &vessel_tm, &shell_tm)
+}
+
+/// [`interference`] over already-built coil and structure trimeshes. Shared by
+/// the standalone entry point and [`MachineShapes::machine_report`] so both
+/// produce the identical report from the identical queries.
+fn interference_from_trimeshes(
+    coil_meshes: &[(String, TriMesh)],
+    vessel: &TriMesh,
+    shell: &TriMesh,
+) -> InterferenceReport {
+    // coil↔coil: every unordered pair, queried concurrently in (i, j) order.
+    let pairs: Vec<[usize; 2]> = (0..coil_meshes.len())
+        .flat_map(|i| ((i + 1)..coil_meshes.len()).map(move |j| [i, j]))
+        .collect();
+    let coil_coil = par_map(&pairs, |&[i, j]| {
+        let (ref a_id, ref a_tm) = coil_meshes[i];
+        let (ref b_id, ref b_tm) = coil_meshes[j];
+        PairContact {
+            a: a_id.clone(),
+            b: b_id.clone(),
+            contact: contact_between(a_tm, b_tm),
+        }
+    });
+
     let mut cc_min_mm = f32::INFINITY;
     let mut cc_min_pair = [String::new(), String::new()];
-    for i in 0..coil_meshes.len() {
-        for j in (i + 1)..coil_meshes.len() {
-            let (ref a_id, ref a_tm) = coil_meshes[i];
-            let (ref b_id, ref b_tm) = coil_meshes[j];
-            let contact = contact_between(a_tm, b_tm);
-            if contact.gap_mm < cc_min_mm {
-                cc_min_mm = contact.gap_mm;
-                cc_min_pair = [a_id.clone(), b_id.clone()];
-            }
-            coil_coil.push(PairContact {
-                a: a_id.clone(),
-                b: b_id.clone(),
-                contact,
-            });
+    for pair in &coil_coil {
+        if pair.contact.gap_mm < cc_min_mm {
+            cc_min_mm = pair.contact.gap_mm;
+            cc_min_pair = [pair.a.clone(), pair.b.clone()];
         }
     }
 
-    // coil↔vessel and coil↔shell, sharing the structure aggregation.
-    let against = |structure: &TriMesh| -> (Vec<StructureContact>, f32) {
-        let mut min_mm = f32::INFINITY;
-        let contacts = coil_meshes
+    let coil_vessel = structure_contacts(coil_meshes, vessel);
+    let coil_shell = structure_contacts(coil_meshes, shell);
+    let min_of = |contacts: &[StructureContact]| {
+        contacts
             .iter()
-            .map(|(id, tm)| {
-                let contact = contact_between(tm, structure);
-                min_mm = min_mm.min(contact.gap_mm);
-                StructureContact {
-                    coil: id.clone(),
-                    contact,
-                }
-            })
-            .collect();
-        (contacts, min_mm)
+            .fold(f32::INFINITY, |min, c| min.min(c.contact.gap_mm))
     };
-
-    let (coil_vessel, vessel_min_mm) = against(&vessel_tm);
-    let (coil_shell, shell_min_mm) = against(&shell_tm);
+    let vessel_min_mm = min_of(&coil_vessel);
+    let shell_min_mm = min_of(&coil_shell);
 
     InterferenceReport {
         coil_coil,
@@ -538,6 +599,18 @@ pub fn interference(
         vessel_min_mm,
         shell_min_mm,
     }
+}
+
+/// Each coil's full-margin [`Contact`] against one machine structure, in coil
+/// order, queried concurrently.
+fn structure_contacts(
+    coil_meshes: &[(String, TriMesh)],
+    structure: &TriMesh,
+) -> Vec<StructureContact> {
+    par_map(coil_meshes, |(id, tm)| StructureContact {
+        coil: id.clone(),
+        contact: contact_between(tm, structure),
+    })
 }
 
 /// Rich coil↔hardware diagnostics for each coil against named static-hardware
@@ -594,32 +667,247 @@ fn hardware_violations_from_trimeshes(
             (target, tm)
         })
         .collect();
+
+    // Flat (coil, target) probe list in coil-major target order, queried
+    // concurrently at the near-miss margin: a `Disjoint` beyond it is exactly
+    // the "clear, drop it" verdict the threshold filter produced before, so the
+    // BVH prunes clear pairs at the root instead of computing their exact gap.
+    let margin_m = near_threshold_mm / M_TO_MM;
+    let probes: Vec<[usize; 2]> = (0..coil_meshes.len())
+        .flat_map(|ci| (0..targets.len()).map(move |ti| [ci, ti]))
+        .collect();
+    let contacts = par_map(&probes, |&[ci, ti]| {
+        let coil_tm = &coil_meshes[ci].1;
+        let (target, hw) = &targets[ti];
+        probe_within(coil_tm, hw, margin_m).and_then(|contact| {
+            hardware_target_contact(
+                &target.key,
+                &target.label,
+                contact,
+                coil_tm,
+                hw,
+                near_threshold_mm,
+            )
+        })
+    });
+
+    let mut contacts = contacts.into_iter();
     coil_meshes
         .into_iter()
-        .map(|(coil, tm)| {
-            let targets = targets
-                .iter()
-                .filter_map(|(target, hw)| {
-                    let contact = contact_between(&tm, hw);
-                    if !contact.overlapping && contact.gap_mm > near_threshold_mm {
-                        return None;
-                    }
-                    Some(HardwareTargetContact {
-                        target_key: target.key.clone(),
-                        target_label: target.label.clone(),
-                        contact,
-                        severity: if contact.overlapping {
-                            HardwareSeverity::Hit
-                        } else {
-                            HardwareSeverity::Near
-                        },
-                        marker: contact_marker(&tm, hw, contact),
-                    })
-                })
-                .collect();
-            HardwareViolation { coil, targets }
+        .map(|(coil, _)| HardwareViolation {
+            coil,
+            targets: contacts.by_ref().take(targets.len()).flatten().collect(),
         })
         .collect()
+}
+
+/// Classify one coil↔target [`Contact`] into a [`HardwareTargetContact`], or
+/// `None` when the pair is disjoint beyond `near_threshold_mm` (clear). Shared
+/// by the threshold-margin probe path and [`MachineShapes::machine_report`]'s
+/// full-margin vessel/shell contacts so both apply the identical hit/near rule
+/// and marker placement.
+fn hardware_target_contact(
+    target_key: &str,
+    target_label: &str,
+    contact: Contact,
+    coil_tm: &TriMesh,
+    hw: &TriMesh,
+    near_threshold_mm: f32,
+) -> Option<HardwareTargetContact> {
+    if !contact.overlapping && contact.gap_mm > near_threshold_mm {
+        return None;
+    }
+    Some(HardwareTargetContact {
+        target_key: target_key.to_string(),
+        target_label: target_label.to_string(),
+        contact,
+        severity: if contact.overlapping {
+            HardwareSeverity::Hit
+        } else {
+            HardwareSeverity::Near
+        },
+        marker: contact_marker(coil_tm, hw, contact),
+    })
+}
+
+/// One static-hardware target with its parry [`TriMesh`] prebuilt.
+struct TargetShape {
+    key: String,
+    label: String,
+    trimesh: TriMesh,
+}
+
+/// Why [`MachineShapes::build`] rejected the supplied hardware targets.
+#[derive(Debug)]
+pub enum MachineShapesError {
+    /// A required structure target (vessel or shells) is absent.
+    MissingTarget { key: &'static str },
+    /// A target mesh failed parry [`TriMesh`] construction.
+    InvalidTargetMesh {
+        label: String,
+        error: MeshToTriMeshError,
+    },
+}
+
+impl fmt::Display for MachineShapesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MachineShapesError::MissingTarget { key } => {
+                write!(f, "static hardware targets must include '{key}'")
+            }
+            MachineShapesError::InvalidTargetMesh { label, error } => {
+                write!(f, "hardware TriMesh for '{label}': {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MachineShapesError {}
+
+/// The static machine hardware as prebuilt parry shapes: every target's
+/// [`TriMesh`] (BVH included) constructed **once**, so repeated
+/// [`machine_report`](MachineShapes::machine_report) calls — one per coil-set
+/// load in the viewer — pay only the queries, never the ~440k-triangle mesh
+/// builds. The vessel and conducting-shell targets double as the interference
+/// report's structures, which is what lets one report share their contacts.
+pub struct MachineShapes {
+    targets: Vec<TargetShape>,
+    vessel: usize,
+    shell: usize,
+}
+
+impl fmt::Debug for MachineShapes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("MachineShapes");
+        for target in &self.targets {
+            s.field(&target.key, &target.trimesh.indices().len());
+        }
+        s.finish()
+    }
+}
+
+/// Combined swept-solid report: the structure interference report and the
+/// per-coil hardware violations, computed from one shared set of coil
+/// U-channel trimeshes and one shared set of vessel/shell contacts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MachineReport {
+    pub interference: InterferenceReport,
+    pub hardware: Vec<HardwareViolation>,
+}
+
+impl MachineShapes {
+    /// Build every target's [`TriMesh`] (concurrently — the vessel alone is
+    /// 140k triangles), preserving the caller's target order for reports.
+    /// Requires the [`HardwareGroup::Vessel`] and [`HardwareGroup::Shells`]
+    /// targets, which the interference report is defined over.
+    pub fn build(hardware: &[HardwareTarget]) -> Result<MachineShapes, MachineShapesError> {
+        let targets = par_map(hardware, |target| {
+            let trimesh = trimesh_from_mesh(&target.mesh).map_err(|error| {
+                MachineShapesError::InvalidTargetMesh {
+                    label: target.label.clone(),
+                    error,
+                }
+            })?;
+            Ok(TargetShape {
+                key: target.key.clone(),
+                label: target.label.clone(),
+                trimesh,
+            })
+        })
+        .into_iter()
+        .collect::<Result<Vec<TargetShape>, MachineShapesError>>()?;
+
+        let index_of = |key: &'static str| {
+            targets
+                .iter()
+                .position(|target| target.key == key)
+                .ok_or(MachineShapesError::MissingTarget { key })
+        };
+        let vessel = index_of(HardwareGroup::Vessel.key())?;
+        let shell = index_of(HardwareGroup::Shells.key())?;
+        Ok(MachineShapes {
+            targets,
+            vessel,
+            shell,
+        })
+    }
+
+    /// The full swept-solid report for `coils` against this machine: the
+    /// [`interference`] report plus [`hardware_violations`] semantics in one
+    /// pass. The coil U-channel trimeshes are built once and the vessel/shell
+    /// full-margin contacts feed **both** the interference report and those
+    /// targets' violation entries, so neither is queried twice; the remaining
+    /// targets are probed only inside `near_threshold_mm` (clear pairs prune at
+    /// the BVH root). Violation targets keep this machine's build-time order.
+    ///
+    /// # Panics
+    /// If a coil U-channel fails [`TriMesh`] construction (see [`interference`]).
+    pub fn machine_report(
+        &self,
+        coils: &CoilSet,
+        params: &Params,
+        near_threshold_mm: f32,
+    ) -> MachineReport {
+        let coil_meshes = coil_trimeshes(coils, params);
+        let interference = interference_from_trimeshes(
+            &coil_meshes,
+            &self.targets[self.vessel].trimesh,
+            &self.targets[self.shell].trimesh,
+        );
+
+        // Flat (coil, target) list in coil-major target order. Vessel/shell
+        // reuse the interference contacts; the rest probe at the near margin.
+        let margin_m = near_threshold_mm / M_TO_MM;
+        let (coil_vessel, coil_shell) = (&interference.coil_vessel, &interference.coil_shell);
+        let probes: Vec<(usize, usize, Option<Contact>)> = (0..coil_meshes.len())
+            .flat_map(|ci| {
+                (0..self.targets.len()).map(move |ti| {
+                    let precomputed = if ti == self.vessel {
+                        Some(coil_vessel[ci].contact)
+                    } else if ti == self.shell {
+                        Some(coil_shell[ci].contact)
+                    } else {
+                        None
+                    };
+                    (ci, ti, precomputed)
+                })
+            })
+            .collect();
+        let contacts = par_map(&probes, |&(ci, ti, precomputed)| {
+            let coil_tm = &coil_meshes[ci].1;
+            let target = &self.targets[ti];
+            precomputed
+                .or_else(|| probe_within(coil_tm, &target.trimesh, margin_m))
+                .and_then(|contact| {
+                    hardware_target_contact(
+                        &target.key,
+                        &target.label,
+                        contact,
+                        coil_tm,
+                        &target.trimesh,
+                        near_threshold_mm,
+                    )
+                })
+        });
+
+        let mut contacts = contacts.into_iter();
+        let hardware = coil_meshes
+            .iter()
+            .map(|(coil, _)| HardwareViolation {
+                coil: coil.clone(),
+                targets: contacts
+                    .by_ref()
+                    .take(self.targets.len())
+                    .flatten()
+                    .collect(),
+            })
+            .collect();
+
+        MachineReport {
+            interference,
+            hardware,
+        }
+    }
 }
 
 /// Legacy per-coil boolean overlap query. Kept for existing callers that only

@@ -300,6 +300,144 @@ mod hardware_contact_probe {
     }
 }
 
+/// `MachineShapes::machine_report` is the combined entry point the viewer uses:
+/// one shared coil-trimesh build, vessel/shell contacts feeding both the
+/// interference report and the hardware violations. These fixtures pin that it
+/// produces *exactly* what the standalone engines produce, plus its loud
+/// missing-structure errors and the beyond-margin exact-gap contract.
+mod machine_report_probe {
+    use hbt_clearance_core::{
+        hardware_violations_with_threshold, interference, CoilSet, HardwareTarget, MachineShapes,
+        MachineShapesError, Params,
+    };
+
+    use super::cube;
+
+    /// Two short coils along x: one crossing the vessel cube's face (hit), one
+    /// near the shells cube (near/clear depends on threshold).
+    fn fixture_coils() -> CoilSet {
+        CoilSet::from_coils(vec![
+            super::Coil {
+                id: "json1:binder".to_string(),
+                points: vec![[0.9, 0.5, 0.5], [1.0, 0.5, 0.5], [1.1, 0.5, 0.5]],
+            },
+            super::Coil {
+                id: "json1:near".to_string(),
+                points: vec![[2.9, 0.5, 0.5], [3.0, 0.5, 0.5], [3.1, 0.5, 0.5]],
+            },
+        ])
+    }
+
+    /// Vessel cube the first coil crosses, shells cube ~0.55 m from the second
+    /// coil, and a sensors cube far beyond every threshold (always clear).
+    fn fixture_targets() -> Vec<HardwareTarget> {
+        vec![
+            HardwareTarget::new("vessel", "Vacuum vessel", cube([0.0, 0.0, 0.0], 1.0)),
+            HardwareTarget::new("shells", "Conducting shells", cube([3.65, 0.0, 0.0], 1.0)),
+            HardwareTarget::new("sensors", "Sensor arrays", cube([8.0, 0.0, 0.0], 1.0)),
+        ]
+    }
+
+    #[test]
+    fn machine_report_matches_standalone_engines() {
+        let coils = fixture_coils();
+        let params = Params::default();
+        let targets = fixture_targets();
+        let threshold_mm = 600.0;
+
+        let shapes = MachineShapes::build(&targets).expect("fixture targets build");
+        let combined = shapes.machine_report(&coils, &params, threshold_mm);
+
+        let standalone_interference =
+            interference(&coils, &params, &targets[0].mesh, &targets[1].mesh);
+        assert_eq!(
+            combined.interference, standalone_interference,
+            "combined interference must equal the standalone engine's report"
+        );
+
+        let standalone_hardware =
+            hardware_violations_with_threshold(&coils, &params, &targets, threshold_mm);
+        assert_eq!(
+            combined.hardware, standalone_hardware,
+            "combined hardware violations must equal the standalone engine's"
+        );
+
+        // The fixture exercises all three severities so the equality above is
+        // meaningful: a vessel hit, a shells near miss, and a clear sensors
+        // target that must appear in neither engine's violation targets.
+        assert!(combined.hardware[0]
+            .targets
+            .iter()
+            .any(|t| t.target_key == "vessel" && t.contact.overlapping));
+        assert!(combined.hardware[1]
+            .targets
+            .iter()
+            .any(|t| t.target_key == "shells" && !t.contact.overlapping));
+        assert!(combined
+            .hardware
+            .iter()
+            .all(|v| v.targets.iter().all(|t| t.target_key != "sensors")));
+    }
+
+    #[test]
+    fn machine_shapes_require_vessel_and_shells_targets() {
+        let only_sensors = vec![HardwareTarget::new(
+            "sensors",
+            "Sensor arrays",
+            cube([0.0, 0.0, 0.0], 1.0),
+        )];
+        assert!(matches!(
+            MachineShapes::build(&only_sensors),
+            Err(MachineShapesError::MissingTarget { key: "vessel" })
+        ));
+
+        let no_shells = vec![HardwareTarget::new(
+            "vessel",
+            "Vacuum vessel",
+            cube([0.0, 0.0, 0.0], 1.0),
+        )];
+        assert!(matches!(
+            MachineShapes::build(&no_shells),
+            Err(MachineShapesError::MissingTarget { key: "shells" })
+        ));
+    }
+
+    /// A structure farther away than the 10 m witness margin still reports its
+    /// exact gap (with no witness) — the documented contract the merged
+    /// single-query path must preserve through its distance fallback.
+    #[test]
+    fn interference_reports_exact_gap_beyond_witness_margin() {
+        let coils = CoilSet::from_coils(vec![super::Coil {
+            id: "json1:lonely".to_string(),
+            points: vec![[0.9, 0.5, 0.5], [1.0, 0.5, 0.5], [1.1, 0.5, 0.5]],
+        }]);
+        // Vessel ~14 m out on +x (beyond the margin); shell adjacent (within).
+        let vessel = cube([15.0, 0.0, 0.0], 1.0);
+        let shell = cube([2.0, 0.0, 0.0], 1.0);
+
+        let report = interference(&coils, &Params::default(), &vessel, &shell);
+
+        let far = &report.coil_vessel[0].contact;
+        assert!(!far.overlapping, "14 m-away vessel cannot overlap");
+        assert!(
+            far.witness.is_none(),
+            "beyond the witness margin there is no closest-point pair to report"
+        );
+        assert!(
+            (13_000.0..15_000.0).contains(&far.gap_mm),
+            "beyond-margin gap must stay exact, got {} mm",
+            far.gap_mm
+        );
+        assert_eq!(report.vessel_min_mm, far.gap_mm);
+
+        let close = &report.coil_shell[0].contact;
+        assert!(
+            close.witness.is_some() && close.gap_mm < 1_500.0,
+            "the in-margin shell keeps its witness and exact gap"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GLB integration sanity (uses the `gltf` dev-dependency).
 // ---------------------------------------------------------------------------

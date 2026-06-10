@@ -11,9 +11,10 @@ use bevy::prelude::*;
 use hbt_clearance_core::parse_coil_csv;
 use hbt_clearance_core::{
     compute, geom, CadDeviationError, CadDeviationReport, ClearanceReport, Coil, CoilSet,
-    HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation, InterferenceReport, Params,
+    HardwareGroup, HardwareSeverity, HardwareViolation, InterferenceReport, MachineShapes, Params,
 };
 use serde::Deserialize;
+use std::sync::Arc;
 
 /// Installs the shared resources at startup: default `Params` (overlaid by the
 /// bundled CSV's metadata), the parsed `Coils`, and the analytic `Clearance`.
@@ -109,30 +110,25 @@ pub struct Coils(pub CoilSet);
 #[derive(Resource, Debug, Clone)]
 pub struct Clearance(pub ClearanceReport);
 
-/// The vessel + shell machine surfaces extracted from the GLB, in the same display
-/// frame as the spawned meshes and the coils (so swept-solid interference registers
-/// against them). Populated by `scene` once the GLB loads, hence the `Option`s.
+/// The static machine surfaces extracted from the GLB, in the same physical
+/// metre frame as the coils (so swept-solid interference registers against
+/// them). Populated by `scene` once the GLBs load.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct MachineMeshes {
-    /// `vessel_large_ports` + `vessel_small_ports`, combined into one mesh.
-    pub vessel: Option<geom::Mesh>,
-    /// `shells`, combined into one mesh.
-    pub shell: Option<geom::Mesh>,
+    /// Every static-hardware group (`Group::is_static_hardware`) — vessel,
+    /// shells, and the other contact targets — as parry shapes prebuilt
+    /// **once** at GLB harvest; each async report job shares them by `Arc`
+    /// instead of re-building ~440k-triangle BVHs per coil-set load. `None`
+    /// until the GLBs load (or if the assembly lacks its vessel/shells nodes).
+    pub shapes: Option<Arc<MachineShapes>>,
     /// `banana_coil_1..10`, as separate named CAD STEP surfaces.
     pub cad_coils: Vec<(String, geom::Mesh)>,
-    /// One collision surface per static-hardware group
-    /// (`Group::is_static_hardware`), labelled with the group's legend name, for
-    /// the boolean coil↔hardware contact check. Empty until the GLBs load.
-    /// Distinct from `vessel`/`shell` (kept for the existing interference report);
-    /// the per-group split lets the contact log name *which* hardware a coil
-    /// touches — including groups that are visually hidden by default.
-    pub hardware: Vec<HardwareTarget>,
 }
 
 impl MachineMeshes {
-    /// Both structures present — interference can run.
+    /// Static hardware shapes present — the swept-solid reports can run.
     pub fn ready(&self) -> bool {
-        self.vessel.is_some() && self.shell.is_some()
+        self.shapes.is_some()
     }
 }
 
