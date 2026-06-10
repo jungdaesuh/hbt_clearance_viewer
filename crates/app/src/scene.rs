@@ -9,11 +9,13 @@
 //! nodes are identity in these assets, but applying the transform keeps us correct
 //! regardless.
 //!
-//! On load we also harvest the vessel + shell triangle data into [`MachineMeshes`]
-//! (in the coils' physical metre frame — the node transform only, NOT the render
+//! On load we also harvest every static-hardware group's triangle data (in the
+//! coils' physical metre frame — the node transform only, NOT the render
 //! `MachineRoot` rotation — so the swept-solid interference engine, which assumes
-//! coils and structures share one frame, registers them correctly). A PreUpdate
-//! system then keeps [`Clearance`] + [`Interference`] in sync with the coils.
+//! coils and structures share one frame, registers them correctly) and prebuild
+//! the parry shapes **once** into [`MachineMeshes::shapes`]; every async report
+//! job shares them by `Arc`. A PreUpdate system then keeps [`Clearance`] +
+//! [`Interference`] in sync with the coils.
 
 use crate::materials::{clip_material, ClipMaterial};
 use crate::state::{
@@ -25,11 +27,12 @@ use bevy::gltf::{Gltf, GltfMesh, GltfNode};
 use bevy::prelude::*;
 use bevy::tasks::{block_on, futures_lite::future, AsyncComputeTaskPool, Task};
 use hbt_clearance_core::{
-    cad_surface_deviation, compute, geom, hardware_violations, interference, CadDeviationError,
-    CadDeviationReport, HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation,
-    InterferenceReport,
+    cad_surface_deviation, compute, geom, CadDeviationError, CadDeviationReport, HardwareGroup,
+    HardwareSeverity, HardwareTarget, HardwareViolation, InterferenceReport, MachineShapes,
+    HARDWARE_NEAR_MISS_MM,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Spawns the Z-up→Y-up `MachineRoot` and kicks off the GLB load at startup, then
@@ -65,8 +68,8 @@ struct ReportComputeResult {
     elapsed: Duration,
     interference: InterferenceReport,
     cad_deviation: Option<Result<CadDeviationReport, CadDeviationError>>,
-    /// Per-coil coil↔hardware overlap, or `None` when no hardware surface was
-    /// harvested (so the contact pass leaves coils their normal colour).
+    /// Per-coil coil↔hardware violations; always computed, since the shapes the
+    /// job runs against are required to carry every static-hardware target.
     hardware_contacts: Option<Vec<HardwareViolation>>,
 }
 
@@ -155,10 +158,10 @@ fn spawn_machine_when_loaded(
         return;
     };
 
-    // Accumulate the vessel (large + small ports) and shell surfaces in the coils'
-    // physical metre frame; both feed the swept-solid interference engine. The
-    // CAD banana solids are accumulated separately for centerline→surface
-    // deviation, not for vessel/shell interference.
+    // Accumulate every static-hardware group's surface in the coils' physical
+    // metre frame; the vessel + shells targets double as the interference
+    // engine's structures. The CAD banana solids are accumulated separately for
+    // centerline→surface deviation, not for hardware interference.
     let mut harvested = MeshHarvest::default();
 
     let assembly_nodes = spawn_gltf_nodes(
@@ -190,16 +193,13 @@ fn spawn_machine_when_loaded(
     );
 
     let MeshHarvest {
-        vessel,
-        shell,
         cad_coils,
         mut hardware,
     } = harvested;
-    machine_meshes.vessel = vessel.into_mesh();
-    machine_meshes.shell = shell.into_mesh();
     machine_meshes.cad_coils = cad_coils;
-    // Per-group contact targets in `Group::ALL` order (deterministic labels).
-    machine_meshes.hardware = HardwareGroup::STATIC_HARDWARE
+    // Per-group contact targets in `Group::ALL` order (deterministic labels),
+    // prebuilt into parry shapes once; every report job shares them by `Arc`.
+    let targets: Vec<HardwareTarget> = HardwareGroup::STATIC_HARDWARE
         .into_iter()
         .filter_map(|group| {
             let mesh = hardware
@@ -208,6 +208,13 @@ fn spawn_machine_when_loaded(
             Some(HardwareTarget::new(group.key(), group.label(), mesh))
         })
         .collect();
+    machine_meshes.shapes = match MachineShapes::build(&targets) {
+        Ok(shapes) => Some(Arc::new(shapes)),
+        Err(err) => {
+            warn!("static hardware shapes unavailable; no interference reports: {err}");
+            None
+        }
+    };
 
     machine.spawned = true;
     info!(
@@ -257,8 +264,8 @@ fn spawn_gltf_nodes(
             // Harvest triangles in the physical frame (node transform only). The
             // per-group `hardware` surfaces take every static-hardware group by
             // membership (not `HarvestKind`), so `Group::Banana` is captured from
-            // whichever GLB carries it; `vessel`/`shell` keep their own surfaces for
-            // the existing interference report.
+            // whichever GLB carries it; the vessel + shells groups double as the
+            // interference report's structures.
             if group.is_static_hardware() {
                 if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
                     harvested
@@ -268,23 +275,10 @@ fn spawn_gltf_nodes(
                         .add(mesh, &node.transform);
                 }
             }
-            match group {
-                Group::Vessel if harvest_kind == HarvestKind::Assembly => {
-                    if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
-                        harvested.vessel.add(mesh, &node.transform);
-                    }
+            if group == Group::CadCoil && harvest_kind == HarvestKind::CadBananas {
+                if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
+                    cad_surface.add(mesh, &node.transform);
                 }
-                Group::Shells if harvest_kind == HarvestKind::Assembly => {
-                    if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
-                        harvested.shell.add(mesh, &node.transform);
-                    }
-                }
-                Group::CadCoil if harvest_kind == HarvestKind::CadBananas => {
-                    if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
-                        cad_surface.add(mesh, &node.transform);
-                    }
-                }
-                _ => {}
             }
 
             commands
@@ -314,8 +308,6 @@ fn spawn_gltf_nodes(
 /// metre frame.
 #[derive(Default)]
 struct MeshHarvest {
-    vessel: MeshAccum,
-    shell: MeshAccum,
     cad_coils: Vec<(String, geom::Mesh)>,
     /// One surface per static-hardware group — the coil↔hardware contact targets.
     /// Accumulated across all GLBs by group membership, so `Group::Banana` is
@@ -464,7 +456,7 @@ fn start_report_job(
     params: &AppParams,
     machine_meshes: &MachineMeshes,
 ) {
-    let (Some(vessel), Some(shell)) = (&machine_meshes.vessel, &machine_meshes.shell) else {
+    let Some(shapes) = machine_meshes.shapes.clone() else {
         return;
     };
 
@@ -475,31 +467,23 @@ fn start_report_job(
 
     let coils = coils.0.clone();
     let params = params.0.clone();
-    let vessel = vessel.clone();
-    let shell = shell.clone();
     let cad_coils = machine_meshes.cad_coils.clone();
-    let hardware = machine_meshes.hardware.clone();
     let coil_count = coils.len();
 
     report_worker.pending_task = Some(AsyncComputeTaskPool::get().spawn(async move {
         let started_at = Instant::now();
-        let interference = interference(&coils, &params, &vessel, &shell);
+        let report = shapes.machine_report(&coils, &params, HARDWARE_NEAR_MISS_MM);
         let cad_deviation = if cad_coils.is_empty() {
             None
         } else {
             Some(cad_surface_deviation(&coils, &cad_coils))
         };
-        let hw_contacts = if hardware.is_empty() {
-            None
-        } else {
-            Some(hardware_violations(&coils, &params, &hardware))
-        };
         ReportComputeResult {
             job_id,
             elapsed: started_at.elapsed(),
-            interference,
+            interference: report.interference,
             cad_deviation,
-            hardware_contacts: hw_contacts,
+            hardware_contacts: Some(report.hardware),
         }
     }));
 
@@ -734,16 +718,31 @@ mod tests {
             .insert_resource(CadDeviation::default())
             .insert_resource(ReportComputeStatus::default())
             .insert_resource(MachineMeshes {
-                vessel: Some(cube_mesh([5.0, 5.0, 5.0], 1.0)),
-                shell: Some(cube_mesh([-5.0, -5.0, -5.0], 1.0)),
+                // Far-away vessel/shells (required structure targets) plus a test
+                // target whose face at x=0.55 cuts across the coil's [0.5,0.6]
+                // span, so the as-built U-channel crosses it → a real
+                // `overlapping` verdict.
+                shapes: Some(Arc::new(
+                    MachineShapes::build(&[
+                        HardwareTarget::new(
+                            "vessel",
+                            "Vacuum vessel",
+                            cube_mesh([5.0, 5.0, 5.0], 1.0),
+                        ),
+                        HardwareTarget::new(
+                            "shells",
+                            "Conducting shells",
+                            cube_mesh([-5.0, -5.0, -5.0], 1.0),
+                        ),
+                        HardwareTarget::new(
+                            "test",
+                            "test hardware",
+                            cube_mesh([0.75, 0.5, 0.0], 0.2),
+                        ),
+                    ])
+                    .expect("test machine shapes build"),
+                )),
                 cad_coils: vec![("banana_coil_1".to_string(), cube_mesh([0.0, 0.0, 0.0], 1.0))],
-                // Hardware face at x=0.55 cuts across the coil's [0.5,0.6] span, so
-                // the as-built U-channel crosses it → a real `overlapping` verdict.
-                hardware: vec![HardwareTarget::new(
-                    "test",
-                    "test hardware",
-                    cube_mesh([0.75, 0.5, 0.0], 0.2),
-                )],
             })
             .add_systems(PreUpdate, recompute_reports);
 
