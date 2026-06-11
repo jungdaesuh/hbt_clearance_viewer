@@ -407,6 +407,12 @@ fn spawn_hud(commands: &mut Commands) {
                 ..default()
             },
             TextColor(TXT),
+            // The "Loaded design" block prints the source filename, an
+            // unbreakable token that must wrap mid-word inside the panel.
+            TextLayout {
+                linebreak: LineBreak::AnyCharacter,
+                ..default()
+            },
             HudText,
         ))
         .insert(ChildOf(body));
@@ -522,6 +528,12 @@ fn spawn_warning_banner(commands: &mut Commands) {
             ..default()
         },
         TextColor(WARN),
+        // Load-error messages quote the dropped file's name, an unbreakable
+        // token that must wrap mid-word to respect `max_width`.
+        TextLayout {
+            linebreak: LineBreak::AnyCharacter,
+            ..default()
+        },
         Node {
             position_type: PositionType::Absolute,
             top: px(46.0),
@@ -838,6 +850,12 @@ fn add_design_load_target(commands: &mut Commands, parent: Entity) {
                     ..default()
                 },
                 TextColor(TXT),
+                // Filenames are single unbreakable tokens; without this they
+                // would set the min-content width past the panel edge.
+                TextLayout {
+                    linebreak: LineBreak::AnyCharacter,
+                    ..default()
+                },
                 DesignLoadTargetText,
             ));
             p.spawn((
@@ -1470,9 +1488,9 @@ fn add_loaded_design_row(
     commands
         .spawn((
             Node {
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(7.0),
+                width: percent(100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(3.0),
                 padding: UiRect::all(px(3.0)),
                 border_radius: BorderRadius::all(px(6.0)),
                 ..default()
@@ -1487,7 +1505,6 @@ fn add_loaded_design_row(
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
                     column_gap: px(7.0),
-                    flex_grow: 1.0,
                     padding: UiRect::all(px(1.0)),
                     ..default()
                 },
@@ -1499,6 +1516,7 @@ fn add_loaded_design_row(
                     Node {
                         width: px(13.0),
                         height: px(13.0),
+                        flex_shrink: 0.0,
                         border: UiRect::all(px(1.0)),
                         justify_content: JustifyContent::Center,
                         align_items: AlignItems::Center,
@@ -1529,45 +1547,56 @@ fn add_loaded_design_row(
                         ..default()
                     },
                     TextColor(TXT),
+                    TextLayout {
+                        linebreak: LineBreak::AnyCharacter,
+                        ..default()
+                    },
                 ));
             });
-            add_badge_text(p, badge);
-            if let Some(detail) = detail {
-                p.spawn((
-                    Text::new(detail),
-                    TextFont {
-                        font_size: 10.0,
-                        ..default()
-                    },
-                    TextColor(DIM),
-                    Node {
-                        max_width: px(72.0),
-                        ..default()
-                    },
-                ));
-            }
-            if matches!(badge, DesignBadge::Hit { .. } | DesignBadge::Near { .. }) {
-                p.spawn((
-                    Button,
-                    Node {
-                        padding: UiRect::axes(px(5.0), px(2.0)),
-                        border: UiRect::all(px(1.0)),
-                        border_radius: BorderRadius::all(px(5.0)),
-                        ..default()
-                    },
-                    BackgroundColor(CONTROL_BG),
-                    BorderColor::all(LINE),
-                    children![(
-                        Text::new("Focus"),
+            p.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(7.0),
+                margin: UiRect::left(px(21.0)),
+                ..default()
+            })
+            .with_children(|status| {
+                add_badge_text(status, badge);
+                if let Some(detail) = detail {
+                    status.spawn((
+                        Text::new(detail),
                         TextFont {
-                            font_size: 10.5,
+                            font_size: 10.0,
                             ..default()
                         },
-                        TextColor(TXT),
-                    )],
-                ))
-                .observe(on_action_click(Action::FocusDesignViolation(design.id)));
-            }
+                        TextColor(DIM),
+                    ));
+                }
+                if matches!(badge, DesignBadge::Hit { .. } | DesignBadge::Near { .. }) {
+                    status
+                        .spawn((
+                            Button,
+                            Node {
+                                padding: UiRect::axes(px(5.0), px(2.0)),
+                                flex_shrink: 0.0,
+                                border: UiRect::all(px(1.0)),
+                                border_radius: BorderRadius::all(px(5.0)),
+                                ..default()
+                            },
+                            BackgroundColor(CONTROL_BG),
+                            BorderColor::all(LINE),
+                            children![(
+                                Text::new("Focus"),
+                                TextFont {
+                                    font_size: 10.5,
+                                    ..default()
+                                },
+                                TextColor(TXT),
+                            )],
+                        ))
+                        .observe(on_action_click(Action::FocusDesignViolation(design.id)));
+                }
+            });
         });
 }
 
