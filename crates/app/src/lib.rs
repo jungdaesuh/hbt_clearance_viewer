@@ -11,8 +11,11 @@ pub mod coils;
 pub mod csv_load;
 pub mod cutaway;
 pub mod materials;
+pub mod orient;
+pub mod palette;
 pub mod picking;
 pub mod scene;
+pub mod selection;
 pub mod state;
 pub mod ui;
 
@@ -25,8 +28,10 @@ use camera::CameraPlugin;
 use coils::CoilsPlugin;
 use csv_load::CsvPlugin;
 use cutaway::CutawayPlugin;
+use orient::OrientPlugin;
 use picking::PickingPlugin;
 use scene::ScenePlugin;
+use selection::SelectionPlugin;
 use state::StatePlugin;
 use ui::UiPlugin;
 
@@ -80,6 +85,8 @@ pub fn build_app() -> App {
         CutawayPlugin,
         UiPlugin,
         PickingPlugin,
+        SelectionPlugin,
+        OrientPlugin,
         CsvPlugin,
     ));
 
@@ -94,17 +101,23 @@ pub fn build_app() -> App {
 /// approximated by a cool global ambient (Bevy has no `HemisphereLight`); a key +
 /// fill `DirectionalLight` and the camera's child point light complete the rig.
 fn setup_lighting(mut commands: Commands, mut ambient: ResMut<GlobalAmbientLight>) {
-    // Cool ambient fill (HTML hemisphere sky #cfe0ff + low white ambient).
+    // Cool ambient fill (HTML hemisphere sky #cfe0ff + low white ambient). Dropped
+    // from 220 → 100 so the key light's shadows actually read for depth — a high
+    // ambient floods the scene and washes contact shadows out (Phase-4 #15).
     ambient.color = Color::srgb_u8(0xcf, 0xe0, 0xff);
-    ambient.brightness = 220.0;
+    ambient.brightness = 100.0;
 
     // Key light from (2.2, 3, 2.5) in the rendered Y-up frame — direction points
     // from that position toward the origin (HTML `d1` at intensity 0.85, white).
+    // Shadows ON (the depth cue): near-touching surfaces drop a contact shadow so
+    // mm-scale clearances read. The fill light + camera point light stay shadowless
+    // so a single, legible shadow direction reads (and the point light following the
+    // eye would otherwise smear shadows as the camera moves).
     commands.spawn((
         DirectionalLight {
             color: Color::WHITE,
             illuminance: 9_000.0,
-            shadows_enabled: false,
+            shadows_enabled: true,
             ..default()
         },
         Transform::from_xyz(2.2, 3.0, 2.5).looking_at(Vec3::ZERO, Vec3::Y),

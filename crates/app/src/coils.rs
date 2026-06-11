@@ -19,8 +19,11 @@ use hbt_clearance_core::geom;
 use hbt_clearance_core::{Coil, Status};
 
 use crate::materials::{clip_material, ClipMaterial};
+use crate::orient::AidGizmos;
+use crate::palette::Severity;
 use crate::state::{
-    AppParams, Clearance, CoilKind, CoilTag, Coils, CoilsChanged, ColorMode, MachineRoot, ViewMode,
+    hit_coil_ids, AppParams, Clearance, CoilKind, CoilTag, Coils, CoilsChanged, ColorMode,
+    HardwareContacts, MachineRoot, ViewMode, ViolationFilter,
 };
 
 /// Spawns the coil tubes + frames under `MachineRoot`, keeps their visibility and
@@ -43,10 +46,13 @@ impl Plugin for CoilsPlugin {
 
 // --- Constants (ported from the HTML) --------------------------------------
 
-/// Tube sweep radius (m) and radial-segment count — the HTML `TubeGeometry(...,
-/// 0.006, 12, true)`.
+/// Tube sweep radius (m) and radial-segment count. The HTML used 12 segments
+/// (`TubeGeometry(..., 0.006, 12, true)`); bumped to 16 here for a rounder
+/// silhouette at close zoom. App-render-only — the core clearance/geometry
+/// goldens are computed from the centerlines, not this display tube, so the
+/// segment count never moves them.
 const TUBE_RADIUS_M: f64 = 0.006;
-const TUBE_RADIAL_SEGMENTS: usize = 12;
+const TUBE_RADIAL_SEGMENTS: usize = 16;
 
 /// ±pair palette (HTML `PAL`), in assignment order.
 const PAIR_PALETTE: [u32; 7] = [
@@ -59,11 +65,6 @@ const FRAME_GREY: u32 = 0x9aa6b6;
 /// Two coils whose |circular-mean φ| differ by less than this (rad) share a
 /// palette colour — the HTML's `< 0.04` ± pair tolerance.
 const PAIR_PHI_TOL: f64 = 0.04;
-
-/// Clearance-status colours (HTML `STATUSCOL`).
-const STATUS_GREEN: u32 = 0x33d17a;
-const STATUS_AMBER: u32 = 0xe8b13a;
-const STATUS_RED: u32 = 0xef5b5b;
 
 /// Callout end-marker radius (m), matching the HTML `SphereGeometry(0.008, …)`.
 const CALLOUT_MARKER_RADIUS_M: f32 = 0.008;
@@ -81,9 +82,16 @@ fn needs_rebuild(coils: Res<Coils>, mut changed: MessageReader<CoilsChanged>) ->
     coils.is_added() || changed.read().count() > 0
 }
 
-/// `apply_view` runs when the view mode changes or freshly rebuilt coils appear.
-fn view_dirty(mode: Res<ViewMode>, fresh: Query<(), Added<CoilTag>>) -> bool {
-    mode.is_changed() || !fresh.is_empty()
+/// `apply_view` runs when the view mode changes, freshly rebuilt coils appear, or
+/// hit-isolation could change which coils are shown (the isolate toggle flips or a
+/// new contact report lands).
+fn view_dirty(
+    mode: Res<ViewMode>,
+    filter: Res<ViolationFilter>,
+    hardware: Res<HardwareContacts>,
+    fresh: Query<(), Added<CoilTag>>,
+) -> bool {
+    mode.is_changed() || filter.is_changed() || hardware.is_changed() || !fresh.is_empty()
 }
 
 /// `apply_color` runs when the colour mode changes, the clearance report changes
@@ -183,19 +191,41 @@ fn coil_base_material() -> StandardMaterial {
 // --- view -------------------------------------------------------------------
 
 /// Tubes are always visible; frames only in `ViewMode::AsBuilt` (HTML `applyView`).
-fn apply_view(mode: Res<ViewMode>, mut coils: Query<(&CoilTag, &mut Visibility)>) {
+/// Under `ViolationFilter::isolate_hits` only the coils that overlap hardware stay
+/// visible, so this system stays the single owner of coil visibility (no second
+/// writer can fight it). Isolation engages only once a contact report exists.
+fn apply_view(
+    mode: Res<ViewMode>,
+    filter: Res<ViolationFilter>,
+    hardware: Res<HardwareContacts>,
+    mut coils: Query<(&CoilTag, &mut Visibility)>,
+) {
     let show_frames = matches!(*mode, ViewMode::AsBuilt);
+    let isolate = filter.isolate_hits && hardware.0.is_some();
+    let hits = if isolate {
+        hit_coil_ids(&hardware)
+    } else {
+        Default::default()
+    };
     for (tag, mut visibility) in &mut coils {
-        let visible = match tag.kind {
-            CoilKind::Tube => true,
-            CoilKind::Frame => show_frames,
-        };
+        let visible = coil_visible(tag.kind, show_frames, isolate, hits.contains(&tag.id));
         *visibility = if visible {
             Visibility::Visible
         } else {
             Visibility::Hidden
         };
     }
+}
+
+/// A coil mesh is shown when its geometry kind is active in the current view (tubes
+/// always, frames only As-built) and, under hit-isolation, only if it is one of the
+/// coils that overlaps hardware.
+fn coil_visible(kind: CoilKind, show_frames: bool, isolate: bool, is_hit: bool) -> bool {
+    let kind_visible = match kind {
+        CoilKind::Tube => true,
+        CoilKind::Frame => show_frames,
+    };
+    kind_visible && (!isolate || is_hit)
 }
 
 // --- colour -----------------------------------------------------------------
@@ -286,13 +316,14 @@ fn status_of(clearance: &Clearance, id: &str) -> Status {
         .unwrap_or(Status::Green)
 }
 
-/// Map a clearance `Status` to its HTML `STATUSCOL` hex.
+/// Map a clearance `Status` to its severity colour (the SSOT [`Severity`] palette).
 fn status_color(status: Status) -> u32 {
     match status {
-        Status::Green => STATUS_GREEN,
-        Status::Amber => STATUS_AMBER,
-        Status::Red => STATUS_RED,
+        Status::Green => Severity::Ok,
+        Status::Amber => Severity::Near,
+        Status::Red => Severity::Hit,
     }
+    .hex()
 }
 
 /// `Color` from a packed `0xRRGGBB` sRGB hex.
@@ -310,7 +341,9 @@ fn srgb_hex(hex: u32) -> Color {
 /// nearest centerline points plus a small white sphere at each end. The HTML
 /// callout lives under the Z-up→Y-up `MachineRoot`; gizmos render in world space,
 /// so we apply that same −π/2 X rotation to put the line in the rendered frame.
-fn draw_callout(clearance: Res<Clearance>, mut gizmos: Gizmos) {
+/// Drawn in the `AidGizmos` group so the callout reads THROUGH the translucent
+/// vessel (the Phase-4 negative `depth_bias` layer).
+fn draw_callout(clearance: Res<Clearance>, mut gizmos: Gizmos<AidGizmos>) {
     let Some([a, b]) = clearance.0.cc_loc else {
         return;
     };
@@ -331,6 +364,23 @@ fn point_to_vec3(p: [f64; 3]) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coil_visible_obeys_view_kind_then_hit_isolation() {
+        // Not isolating: tubes always show, frames only As-built — `is_hit` ignored.
+        assert!(coil_visible(CoilKind::Tube, false, false, false));
+        assert!(coil_visible(CoilKind::Tube, false, false, true));
+        assert!(!coil_visible(CoilKind::Frame, false, false, true));
+        assert!(coil_visible(CoilKind::Frame, true, false, false));
+
+        // Isolating: only hitting coils survive, still subject to the kind rule.
+        assert!(coil_visible(CoilKind::Tube, false, true, true));
+        assert!(!coil_visible(CoilKind::Tube, false, true, false));
+        assert!(coil_visible(CoilKind::Frame, true, true, true));
+        assert!(!coil_visible(CoilKind::Frame, true, true, false));
+        // A hitting coil's frame still stays hidden in Filament view.
+        assert!(!coil_visible(CoilKind::Frame, false, true, true));
+    }
 
     /// A coil whose points all sit at one toroidal angle `phi` (unit ring), so its
     /// circular-mean φ is exactly `phi` — lets us drive the grouping deterministically.

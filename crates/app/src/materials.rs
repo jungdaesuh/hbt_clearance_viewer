@@ -41,8 +41,14 @@ pub struct ClipExt {
 }
 
 impl MaterialExtension for ClipExt {
-    /// Forward fragment only — the cutaway clips lit geometry, not shadow casters
-    /// (shadows are disabled on every light in the rig), so no prepass override.
+    /// Forward fragment only — the cutaway clip lives in the lit forward pass, not in
+    /// the shadow/prepass. KNOWN LIMIT (accepted, not a bug): since Phase-4 enabled
+    /// key-light shadows (`lib.rs:setup_lighting`), clipped (cutaway) geometry still
+    /// casts its FULL, un-clipped shadow — the depth/shadow prepass never runs this
+    /// discard. A prepass clip variant would fix it but is out of scope (stretch);
+    /// the artifact is tolerable because the cutaway is an inspection aid, not a
+    /// render-accurate section. If it ever dominates, override the prepass fragment
+    /// here too.
     fn fragment_shader() -> ShaderRef {
         "shaders/clip.wgsl".into()
     }

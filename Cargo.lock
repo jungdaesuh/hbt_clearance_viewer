@@ -713,6 +713,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "bevy_editor_cam"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07761560140b5d16bcaa6f9cc59c93e34456e8ddb2fb793ad846051d1af0ee55"
+dependencies = [
+ "bevy_app",
+ "bevy_asset",
+ "bevy_camera",
+ "bevy_color",
+ "bevy_core_pipeline",
+ "bevy_derive",
+ "bevy_ecs",
+ "bevy_gizmos",
+ "bevy_image",
+ "bevy_input",
+ "bevy_log",
+ "bevy_math",
+ "bevy_picking",
+ "bevy_platform",
+ "bevy_reflect",
+ "bevy_render",
+ "bevy_time",
+ "bevy_transform",
+ "bevy_window",
+]
+
+[[package]]
 name = "bevy_encase_derive"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2869,6 +2896,7 @@ name = "hbt-clearance-app"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "bevy_editor_cam",
  "console_error_panic_hook",
  "hbt-clearance-core",
  "rfd",

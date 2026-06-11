@@ -9,7 +9,9 @@ use bevy::picking::mesh_picking::MeshPickingPlugin;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use crate::state::{AppParams, Clearance, CoilTag, PartLabel};
+use hbt_clearance_core::HardwareSeverity;
+
+use crate::state::{AppParams, Clearance, CoilTag, Coils, GroupTag, HardwareContacts, PartLabel};
 
 /// Picking + hover tooltip. Global observers (not per-entity `.observe`) cover the
 /// GLB parts and coil meshes that are spawned after startup; a cursor-follow system
@@ -62,22 +64,26 @@ fn spawn_tooltip(mut commands: Commands) {
 
 /// `On<Pointer<Over>>`: resolve the hovered entity's tooltip text and show it.
 /// A `CoilTag` formats the per-coil clearance line (HTML `Coil {id} · cc … as-built
-/// …`); a `PartLabel` is shown verbatim. Propagation is stopped so the same hover
-/// does not re-fire on the entity's machine-root / coil-group parent.
+/// …`); a `PartLabel` is shown verbatim, and a static-hardware part appends its worst
+/// coil-contact severity + the offending coils' gaps from the latest report.
+/// Propagation is stopped so the same hover does not re-fire on the entity's
+/// machine-root / coil-group parent.
 fn on_over(
     mut over: On<Pointer<Over>>,
-    hovered: Query<(Option<&PartLabel>, Option<&CoilTag>)>,
+    hovered: Query<(Option<&PartLabel>, Option<&CoilTag>, Option<&GroupTag>)>,
     clearance: Res<Clearance>,
     params: Res<AppParams>,
+    hardware: Res<HardwareContacts>,
+    coils: Res<Coils>,
     mut tooltip: Query<(&mut Text, &mut Node), With<Tooltip>>,
 ) {
     over.propagate(false);
-    let Ok((label, coil)) = hovered.get(over.entity) else {
+    let Ok((label, coil, group)) = hovered.get(over.entity) else {
         return;
     };
     let text = match (coil, label) {
         (Some(coil), _) => coil_tooltip(coil, &clearance, params.0.bracket_w_mm),
-        (None, Some(label)) => Some(label.0.clone()),
+        (None, Some(label)) => Some(part_tooltip(label, group, &hardware, &coils)),
         (None, None) => None,
     };
     let (Some(text), Ok((mut tip_text, mut tip_node))) = (text, tooltip.single_mut()) else {
@@ -85,6 +91,74 @@ fn on_over(
     };
     tip_text.0 = text;
     tip_node.display = Display::Flex;
+}
+
+/// A machine-part tooltip: the part label, plus a clearance line for static hardware.
+/// When the hovered part is a contact target, the suffix names its worst severity and
+/// the visible coils touching/near it with their gaps — the same `HardwareContacts`
+/// rollup the scene tint uses, surfaced on hover so the physicist reads the clearance
+/// without opening the panel. Parts with no contact (or before any report) show only
+/// the label.
+fn part_tooltip(
+    label: &PartLabel,
+    group: Option<&GroupTag>,
+    hardware: &HardwareContacts,
+    coils: &Coils,
+) -> String {
+    let Some(group) = group.filter(|group| group.0.is_static_hardware()) else {
+        return label.0.clone();
+    };
+    match hardware_clearance_line(hardware, coils, group.0.target_key()) {
+        Some(line) => format!("{}\n{line}", label.0),
+        None => label.0.clone(),
+    }
+}
+
+/// Clearance summary line for one static-hardware target: its worst severity and the
+/// visible coils contacting it, each with its gap (`hit` for an overlap, `N.N mm`
+/// otherwise). `None` when no report exists yet or no visible coil contacts the
+/// target. Only coils in the current `Coils` set count, so a hidden design never
+/// shows a stale contact (mirrors `scene::target_severity`).
+fn hardware_clearance_line(
+    hardware: &HardwareContacts,
+    coils: &Coils,
+    target_key: &str,
+) -> Option<String> {
+    let violations = hardware.0.as_ref()?;
+    let mut worst = HardwareSeverity::Clear;
+    let mut offenders: Vec<String> = Vec::new();
+    for violation in violations
+        .iter()
+        .filter(|violation| coils.0.iter().any(|coil| coil.id == violation.coil))
+    {
+        for target in violation
+            .targets
+            .iter()
+            .filter(|target| target.target_key == target_key)
+        {
+            if target.contact.overlapping {
+                worst = HardwareSeverity::Hit;
+                offenders.push(format!("{} hit", violation.coil));
+            } else {
+                if worst == HardwareSeverity::Clear {
+                    worst = HardwareSeverity::Near;
+                }
+                offenders.push(format!(
+                    "{} {:.1} mm",
+                    violation.coil, target.contact.gap_mm
+                ));
+            }
+        }
+    }
+    if offenders.is_empty() {
+        return None;
+    }
+    let label = match worst {
+        HardwareSeverity::Hit => "HIT",
+        HardwareSeverity::Near => "near",
+        HardwareSeverity::Clear => "clear",
+    };
+    Some(format!("{label}: {}", offenders.join(", ")))
 }
 
 /// `On<Pointer<Out>>`: hide the tooltip when the pointer leaves any pickable mesh,

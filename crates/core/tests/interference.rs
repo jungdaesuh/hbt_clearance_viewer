@@ -494,10 +494,11 @@ fn append_node_meshes(
     }
 }
 
-/// Merge *every* mesh in the document into one surface (world frame). For the
-/// assembly GLB this reproduces the app's combined static-hardware surface: all 23
-/// assembly nodes map to hardware groups (no `CadCoil`/`GeneratedCoil` ship here),
-/// so `Group::is_static_hardware` would accept every one.
+/// Merge *every* mesh in the document into one surface (world frame) — a test-only
+/// "everything" target. This is a superset of the app's real static-hardware
+/// surface: the assembly GLB's 27 nodes include the context-only `umbilic`, which
+/// the app excludes from the contact set (`is_static_hardware` is false for it).
+/// The merge is still valid here because this test only asserts vessel binding.
 fn extract_all_meshes(document: &gltf::Document, buffers: &[gltf::buffer::Data]) -> Mesh {
     let mut out = Mesh {
         positions: Vec::new(),
@@ -714,7 +715,12 @@ fn shared_static_hardware_targets_cover_assembly_glb() {
             HardwareGroup::FramePieces => (9_868, 12_000),
             HardwareGroup::Sample => (22_096, 31_512),
             HardwareGroup::Banana => (2_048, 4_096),
-            HardwareGroup::CadCoil | HardwareGroup::GeneratedCoil => unreachable!(),
+            HardwareGroup::LimiterSections => (2_584, 5_192),
+            HardwareGroup::QuartzSpoolsGeneric => (3_200, 6_400),
+            HardwareGroup::QuartzSpoolsThick => (1_200, 2_400),
+            HardwareGroup::Umbilic | HardwareGroup::CadCoil | HardwareGroup::GeneratedCoil => {
+                unreachable!()
+            }
         };
         assert_eq!(
             mesh.positions.len(),
