@@ -16,14 +16,22 @@
 //!    the camera between user motions). All of that knowledge stays in this module;
 //!    other crates request it through the [`CameraCommand`] message — they never touch
 //!    `EditorCam`.
+//! 3. **FPS fly mode.** `C` toggles a pointer-locked first-person mode ([`CameraMode`]):
+//!    mouse looks, `WASD` moves along the view, `Q`/`E` descend/climb, `Shift` sprints,
+//!    the wheel adjusts [`FlySpeed`]. While flying the `EditorCam` controller is fully
+//!    disabled (the over-UI gate is mode-aware) and the camera `Transform` is driven
+//!    directly; `Esc`/`C` (or focus loss) exits and reseats the controller's anchor,
+//!    `R` exits and falls through to the normal Reset. See
+//!    `docs/fps_fly_camera_implementation_plan.md`.
 //!
 //! The camera still carries the child point light (the HTML `camLight`).
 
 use bevy::camera::primitives::Aabb;
-use bevy::input::mouse::MouseWheel;
+use bevy::input::mouse::{AccumulatedMouseMotion, MouseWheel};
 use bevy::picking::pointer::PointerId;
 use bevy::picking::PickingSystems;
 use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowFocused};
 use bevy_editor_cam::controller::motion::CurrentMotion;
 use bevy_editor_cam::controller::projections::PerspectiveSettings;
 use bevy_editor_cam::controller::zoom::ZoomLimits;
@@ -44,10 +52,15 @@ impl Plugin for CameraPlugin {
         app.init_resource::<AutoSpin>()
             .init_resource::<CameraFocus>()
             .init_resource::<CameraFit>()
+            .init_resource::<CameraMode>()
+            .init_resource::<FlySpeed>()
             // `DefaultInputPlugin` normally provides these; we disable it (below) to
             // remap the buttons, so we register its message + pointer map ourselves.
             .init_resource::<CameraPointerMap>()
             .add_message::<EditorCamInputMessage>()
+            // Registered by `WindowPlugin` in the real app (re-adding is a no-op);
+            // added here so headless tests of `fly_mode_toggle` work on a bare `App`.
+            .add_message::<WindowFocused>()
             .add_message::<CameraCommand>()
             .add_plugins(
                 DefaultEditorCamPlugins
@@ -76,7 +89,19 @@ impl Plugin for CameraPlugin {
             )
             .add_systems(
                 Update,
-                (camera_key_input, apply_camera_commands, apply_spin).chain(),
+                // Fly mode runs first so a same-frame mode flip is seen by the rest of
+                // the chain: `R` while flying exits in `fly_mode_toggle`, then
+                // `camera_key_input` (now in `Cad`) issues the normal Reset.
+                (
+                    fly_mode_toggle,
+                    fly_look,
+                    fly_move,
+                    fly_speed_wheel,
+                    camera_key_input,
+                    apply_camera_commands,
+                    apply_spin,
+                )
+                    .chain(),
             )
             // `Last`: after `PostUpdate` has computed mesh `Aabb`s and propagated
             // `GlobalTransform`, so the union is over current world-space bounds.
@@ -104,6 +129,19 @@ const FOCUS_RADIUS_MULT: f32 = 0.65;
 /// Auto-spin rate. The HTML advanced azimuth `0.18°` per *frame*; at 60 Hz that is
 /// `10.8°/s`, now applied time-based so the speed is identical at 60 vs 120 Hz.
 const SPIN_DEG_PER_SEC: f32 = 10.8;
+/// Fly-mode mouselook sensitivity, radians of yaw/pitch per pixel of mouse motion.
+const FLY_LOOK_RAD_PER_PX: f32 = 0.0025;
+/// Fly-mode pitch clamp (±88°): keeps the look direction off the poles so the
+/// yaw/pitch decomposition in [`yaw_pitch_of`] stays well-conditioned and the view
+/// can never flip over the top.
+const FLY_PITCH_LIMIT_RAD: f32 = 88.0 * std::f32::consts::PI / 180.0;
+/// `Shift` sprint multiplier while flying.
+const FLY_SPRINT_MULT: f32 = 4.0;
+/// Wheel speed adjust: one notch multiplies/divides [`FlySpeed`] by this factor.
+const FLY_SPEED_WHEEL_STEP: f32 = 1.15;
+/// [`FlySpeed`] clamp, as multiples of the fitted machine radius per second.
+const FLY_SPEED_MIN_MULT: f32 = 0.01;
+const FLY_SPEED_MAX_MULT: f32 = 20.0;
 
 /// Marks the viewer's camera entity so other systems (and other crates) can find it
 /// without depending on `bevy_editor_cam`'s [`EditorCam`].
@@ -146,6 +184,32 @@ impl Default for CameraFit {
             center: Vec3::ZERO,
             radius: DEFAULT_FIT_RADIUS,
         }
+    }
+}
+
+/// Which controller drives the camera: the CAD orbit controller (`bevy_editor_cam`,
+/// the default) or the pointer-locked FPS fly mode. The single source of truth for
+/// the mode — consumed by the over-UI gate, the CAD input/key systems, auto-spin,
+/// the fly systems, and the UI's "FLY" badge / panel-scroll gate.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraMode {
+    /// `bevy_editor_cam` orbit/pan/zoom (the default).
+    #[default]
+    Cad,
+    /// Pointer-locked first-person fly: mouse looks, `WASD`+`Q`/`E` move.
+    Fly,
+}
+
+/// Fly-mode speed in metres per second. `None` until the user first adjusts it with
+/// the wheel; until then the live default is the fitted machine radius per second
+/// (size-aware — an absolute constant would be wrong for any other model).
+#[derive(Resource, Debug, Clone, Copy, Default)]
+struct FlySpeed(Option<f32>);
+
+impl FlySpeed {
+    /// The effective speed: the user's wheel-adjusted value, or `fit.radius` m/s.
+    fn metres_per_sec(&self, fit: &CameraFit) -> f32 {
+        self.0.unwrap_or(fit.radius)
     }
 }
 
@@ -240,12 +304,15 @@ fn setup_camera(mut commands: Commands, fit: Res<CameraFit>) {
 /// scrolls the panel in exactly the state this disables zoom.
 fn gate_camera_over_ui(
     over_ui: Res<PointerOverUi>,
+    mode: Res<CameraMode>,
     mut cameras: Query<&mut EditorCam, With<ViewerCamera>>,
 ) {
     let Ok(mut editor_cam) = cameras.single_mut() else {
         return;
     };
-    let enabled = !over_ui.0;
+    // While flying, the CAD controller is unconditionally off — the fly systems own
+    // the transform and the (locked) pointer must never start an orbit/pan/zoom.
+    let enabled = !over_ui.0 && *mode == CameraMode::Cad;
     // `EnabledMotion` has no `PartialEq`; the three flags always move together here,
     // so one field comparison is the change guard.
     if editor_cam.enabled_motion.zoom != enabled {
@@ -264,12 +331,18 @@ fn gate_camera_over_ui(
 /// pointer/zoom deltas. Any manual interaction implicitly stops auto-spin via
 /// [`apply_spin`]'s `Stationary` guard.
 fn viewer_camera_inputs(
+    mode: Res<CameraMode>,
     mut controller: MessageWriter<EditorCamInputMessage>,
     mut mouse_wheel: MessageReader<MouseWheel>,
     mouse_input: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     cameras: Query<(Entity, &EditorCam), With<ViewerCamera>>,
 ) {
+    // Fly mode owns the pointer (locked) and the wheel (speed); start no CAD motion.
+    if *mode != CameraMode::Cad {
+        mouse_wheel.clear();
+        return;
+    }
     let Ok((camera, editor_cam)) = cameras.single() else {
         return;
     };
@@ -317,8 +390,16 @@ fn viewer_camera_inputs(
 }
 
 /// `R` resets the framing, `Space` toggles spin — routed through [`CameraCommand`] so the
-/// keyboard and the UI buttons share one handler.
-fn camera_key_input(keys: Res<ButtonInput<KeyCode>>, mut commands: MessageWriter<CameraCommand>) {
+/// keyboard and the UI buttons share one handler. Inert while flying (`fly_mode_toggle`
+/// runs earlier in the chain, so `R`-exits-fly lands here as `Cad` and resets normally).
+fn camera_key_input(
+    mode: Res<CameraMode>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut commands: MessageWriter<CameraCommand>,
+) {
+    if *mode != CameraMode::Cad {
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyR) {
         commands.write(CameraCommand::Reset);
     }
@@ -379,11 +460,14 @@ fn place_camera(transform: &mut Transform, editor_cam: &mut EditorCam, eye: Vec3
 /// cancels spin" behaviour.
 fn apply_spin(
     spin: Res<AutoSpin>,
+    mode: Res<CameraMode>,
     focus: Res<CameraFocus>,
     time: Res<Time>,
     mut cameras: Query<(&mut Transform, &EditorCam), With<ViewerCamera>>,
 ) {
-    if !spin.0 {
+    // Entering fly mode turns spin off, but a (locked-cursor) click on the Spin
+    // button could re-arm it mid-flight; never rotate while the fly systems drive.
+    if !spin.0 || *mode != CameraMode::Cad {
         return;
     }
     let Ok((mut transform, editor_cam)) = cameras.single_mut() else {
@@ -394,6 +478,180 @@ fn apply_spin(
     }
     let yaw = (SPIN_DEG_PER_SEC * time.delta_secs()).to_radians();
     transform.rotate_around(focus.0, Quat::from_rotation_y(yaw));
+}
+
+// --- FPS fly mode --------------------------------------------------------------
+
+/// Enter/exit fly mode. `C` toggles; `Esc`, `R`, or window focus loss exit (a locked,
+/// hidden cursor would otherwise be a trap after cmd-tab). Entering locks + hides the
+/// cursor and halts the CAD controller (momentum + spin); exiting releases the cursor
+/// and reseats the controller's fallback anchor at the current distance to
+/// [`CameraFocus`] so the first orbit after flying pivots sensibly. `R` only exits
+/// here — `camera_key_input` runs later in the chain, sees `Cad`, and issues the
+/// normal Reset (one handler for `R`, no duplication).
+fn fly_mode_toggle(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut focus_events: MessageReader<WindowFocused>,
+    mut mode: ResMut<CameraMode>,
+    mut spin: ResMut<AutoSpin>,
+    focus: Res<CameraFocus>,
+    mut windows: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    mut cameras: Query<(&Transform, &mut EditorCam), With<ViewerCamera>>,
+) {
+    let lost_focus = focus_events.read().any(|event| !event.focused);
+    let toggle = keys.just_pressed(KeyCode::KeyC);
+    match *mode {
+        CameraMode::Cad if toggle => {
+            let Ok((_, mut editor_cam)) = cameras.single_mut() else {
+                return;
+            };
+            editor_cam.current_motion = CurrentMotion::Stationary;
+            spin.0 = false;
+            set_cursor(&mut windows, CursorGrabMode::Locked, false);
+            *mode = CameraMode::Fly;
+        }
+        CameraMode::Fly
+            if toggle
+                || keys.just_pressed(KeyCode::Escape)
+                || keys.just_pressed(KeyCode::KeyR)
+                || lost_focus =>
+        {
+            let Ok((transform, mut editor_cam)) = cameras.single_mut() else {
+                return;
+            };
+            editor_cam.last_anchor_depth = -((transform.translation - focus.0).length() as f64);
+            editor_cam.current_motion = CurrentMotion::Stationary;
+            set_cursor(&mut windows, CursorGrabMode::None, true);
+            *mode = CameraMode::Cad;
+        }
+        _ => {}
+    }
+}
+
+/// Lock-or-release the primary window's cursor (a no-op headless, where no window
+/// entity exists).
+fn set_cursor(
+    windows: &mut Query<&mut CursorOptions, With<PrimaryWindow>>,
+    grab_mode: CursorGrabMode,
+    visible: bool,
+) {
+    if let Ok(mut cursor) = windows.single_mut() {
+        cursor.grab_mode = grab_mode;
+        cursor.visible = visible;
+    }
+}
+
+/// Fly-mode mouselook. Stateless by design: yaw/pitch are re-derived from the live
+/// `Transform` each frame ([`yaw_pitch_of`]), the mouse delta is applied, pitch is
+/// clamped, and the rotation is rebuilt with roll = 0 — so the horizon can never
+/// roll, and external teleports (`F` focus, `[`/`]` stepping) compose for free.
+fn fly_look(
+    mode: Res<CameraMode>,
+    motion: Res<AccumulatedMouseMotion>,
+    mut cameras: Query<&mut Transform, With<ViewerCamera>>,
+) {
+    if *mode != CameraMode::Fly || motion.delta == Vec2::ZERO {
+        return;
+    }
+    let Ok(mut transform) = cameras.single_mut() else {
+        return;
+    };
+    let (yaw, pitch) = yaw_pitch_of(&transform);
+    let yaw = yaw - motion.delta.x * FLY_LOOK_RAD_PER_PX;
+    let pitch = (pitch - motion.delta.y * FLY_LOOK_RAD_PER_PX)
+        .clamp(-FLY_PITCH_LIMIT_RAD, FLY_PITCH_LIMIT_RAD);
+    transform.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+}
+
+/// The camera's `(yaw, pitch)` about Y-up, from its forward vector. With roll = 0 and
+/// `YXZ` euler order, `forward = (-cos p · sin y, sin p, -cos p · cos y)`, so
+/// `pitch = asin(f.y)` and `yaw = atan2(-f.x, -f.z)` (well-conditioned within the
+/// ±88° pitch clamp, where `cos p > 0`).
+fn yaw_pitch_of(transform: &Transform) -> (f32, f32) {
+    let f = *transform.forward();
+    (f32::atan2(-f.x, -f.z), f.y.clamp(-1.0, 1.0).asin())
+}
+
+/// Fly-mode movement: `WASD` along the full look direction (spectator style — `W`
+/// flies where you look, including up/down), `Q`/`E` world down/up, `Shift` sprint,
+/// time-based so the speed is frame-rate independent.
+fn fly_move(
+    mode: Res<CameraMode>,
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
+    speed: Res<FlySpeed>,
+    fit: Res<CameraFit>,
+    mut cameras: Query<&mut Transform, With<ViewerCamera>>,
+) {
+    if *mode != CameraMode::Fly {
+        return;
+    }
+    let Ok(mut transform) = cameras.single_mut() else {
+        return;
+    };
+    let direction = fly_direction(&keys, &transform);
+    if direction == Vec3::ZERO {
+        return;
+    }
+    let sprint = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+        FLY_SPRINT_MULT
+    } else {
+        1.0
+    };
+    transform.translation += direction * speed.metres_per_sec(&fit) * sprint * time.delta_secs();
+}
+
+/// The normalized world-space movement direction for the currently pressed fly keys,
+/// in the camera's frame (`W`/`S` = ±look, `D`/`A` = ±right, `E`/`Q` = world ±Y).
+/// Zero when no movement key is down or opposing keys cancel.
+fn fly_direction(keys: &ButtonInput<KeyCode>, transform: &Transform) -> Vec3 {
+    let forward = *transform.forward();
+    let right = *transform.right();
+    let mut direction = Vec3::ZERO;
+    if keys.pressed(KeyCode::KeyW) {
+        direction += forward;
+    }
+    if keys.pressed(KeyCode::KeyS) {
+        direction -= forward;
+    }
+    if keys.pressed(KeyCode::KeyD) {
+        direction += right;
+    }
+    if keys.pressed(KeyCode::KeyA) {
+        direction -= right;
+    }
+    if keys.pressed(KeyCode::KeyE) {
+        direction += Vec3::Y;
+    }
+    if keys.pressed(KeyCode::KeyQ) {
+        direction -= Vec3::Y;
+    }
+    direction.normalize_or_zero()
+}
+
+/// Wheel notches scale [`FlySpeed`] while flying (zoom is meaningless first-person;
+/// the CAD controller is disabled, and `ui::scroll_panels` is mode-gated, so the
+/// wheel is unambiguously the speed control here). Clamped to sane multiples of the
+/// machine radius.
+fn fly_speed_wheel(
+    mode: Res<CameraMode>,
+    mut wheel: MessageReader<MouseWheel>,
+    fit: Res<CameraFit>,
+    mut speed: ResMut<FlySpeed>,
+) {
+    if *mode != CameraMode::Fly {
+        wheel.clear();
+        return;
+    }
+    let notches: f32 = wheel.read().map(|event| event.y.signum()).sum();
+    if notches == 0.0 {
+        return;
+    }
+    let next = (speed.metres_per_sec(&fit) * FLY_SPEED_WHEEL_STEP.powf(notches)).clamp(
+        fit.radius * FLY_SPEED_MIN_MULT,
+        fit.radius * FLY_SPEED_MAX_MULT,
+    );
+    speed.0 = Some(next);
 }
 
 /// World-space-bounds query over the machine + coil meshes, aliased to satisfy clippy's
@@ -542,6 +800,204 @@ mod tests {
     }
 
     #[test]
+    fn yaw_pitch_roundtrips_through_the_rebuilt_rotation() {
+        // The stateless mouselook depends on extract(rebuild(yaw, pitch)) being the
+        // identity inside the pitch clamp; drift here would make the view creep.
+        for (yaw, pitch) in [
+            (0.0_f32, 0.0_f32),
+            (1.2, 0.7),
+            (-2.8, -1.4),
+            (3.0, FLY_PITCH_LIMIT_RAD),
+        ] {
+            let transform =
+                Transform::from_rotation(Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0));
+            let (yaw_out, pitch_out) = yaw_pitch_of(&transform);
+            // Compare directions (yaw is 2π-periodic).
+            let a = Vec2::from_angle(yaw);
+            let b = Vec2::from_angle(yaw_out);
+            assert!(a.distance(b) < 1e-5, "yaw {yaw} round-tripped to {yaw_out}");
+            assert!(
+                (pitch - pitch_out).abs() < 1e-5,
+                "pitch {pitch} round-tripped to {pitch_out}"
+            );
+        }
+    }
+
+    #[test]
+    fn fly_direction_maps_keys_to_the_camera_frame() {
+        // Camera at origin looking down -Z: W flies the look direction, D strafes
+        // +X, E climbs world-up, and opposing keys cancel to zero.
+        let transform = Transform::default().looking_to(Vec3::NEG_Z, Vec3::Y);
+        let mut keys = ButtonInput::<KeyCode>::default();
+
+        keys.press(KeyCode::KeyW);
+        assert!((fly_direction(&keys, &transform) - Vec3::NEG_Z).length() < 1e-6);
+
+        keys.press(KeyCode::KeyS);
+        assert_eq!(fly_direction(&keys, &transform), Vec3::ZERO);
+
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyD);
+        keys.press(KeyCode::KeyE);
+        let expected = (Vec3::X + Vec3::Y).normalize();
+        assert!((fly_direction(&keys, &transform) - expected).length() < 1e-6);
+    }
+
+    /// A bare `App` with everything `fly_mode_toggle`/`fly_look`/`fly_move` +
+    /// `gate_camera_over_ui` need: the camera at `eye` looking at the origin, a
+    /// primary window with default cursor options, and default input resources.
+    fn fly_test_app(eye: Vec3) -> (App, Entity, Entity) {
+        let mut app = App::new();
+        app.init_resource::<CameraMode>()
+            .init_resource::<FlySpeed>()
+            .init_resource::<AutoSpin>()
+            .init_resource::<CameraFocus>()
+            .init_resource::<CameraFit>()
+            .init_resource::<PointerOverUi>()
+            .init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .add_message::<WindowFocused>();
+        let camera = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(eye).looking_at(Vec3::ZERO, Vec3::Y),
+                EditorCam::default(),
+                ViewerCamera,
+            ))
+            .id();
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow, CursorOptions::default()))
+            .id();
+        app.add_systems(
+            Update,
+            (fly_mode_toggle, gate_camera_over_ui, fly_look, fly_move).chain(),
+        );
+        (app, camera, window)
+    }
+
+    #[test]
+    fn fly_toggle_locks_cursor_swaps_controller_and_reseats_anchor_on_exit() {
+        // `C` must enter fly (cursor locked + hidden, every EditorCam motion off);
+        // `Esc` must exit (cursor restored, motions back on, and the controller's
+        // fallback anchor reseated at the live distance to the focus point so the
+        // first orbit after flying pivots about the machine).
+        let eye = Vec3::new(0.0, 0.0, 3.0);
+        let (mut app, camera, window) = fly_test_app(eye);
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyC);
+        app.update();
+        assert_eq!(*app.world().resource::<CameraMode>(), CameraMode::Fly);
+        let cursor = app.world().entity(window).get::<CursorOptions>().unwrap();
+        assert_eq!(cursor.grab_mode, CursorGrabMode::Locked);
+        assert!(!cursor.visible);
+        let editor_cam = app.world().entity(camera).get::<EditorCam>().unwrap();
+        assert!(!editor_cam.enabled_motion.orbit);
+        assert!(!editor_cam.enabled_motion.pan);
+        assert!(!editor_cam.enabled_motion.zoom);
+
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear_just_pressed(KeyCode::KeyC);
+        keys.press(KeyCode::Escape);
+        app.update();
+        assert_eq!(*app.world().resource::<CameraMode>(), CameraMode::Cad);
+        let cursor = app.world().entity(window).get::<CursorOptions>().unwrap();
+        assert_eq!(cursor.grab_mode, CursorGrabMode::None);
+        assert!(cursor.visible);
+        let editor_cam = app.world().entity(camera).get::<EditorCam>().unwrap();
+        assert!(editor_cam.enabled_motion.orbit);
+        // Anchor reseated at the eye→focus distance (focus defaults to the origin).
+        assert!(
+            (editor_cam.last_anchor_depth - -(eye.length() as f64)).abs() < 1e-6,
+            "anchor depth {} should be {}",
+            editor_cam.last_anchor_depth,
+            -eye.length()
+        );
+    }
+
+    #[test]
+    fn fly_move_and_look_drive_the_transform_only_in_fly_mode() {
+        // W in Cad mode must not move the camera; after `C`, W flies along the look
+        // direction at FlySpeed (default = fit radius) and a huge upward mouse delta
+        // pitches up but clamps at the ±88° limit.
+        let eye = Vec3::new(0.0, 0.0, 3.0);
+        let (mut app, camera, _) = fly_test_app(eye);
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyW);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(100));
+        app.update();
+        let pos = app.world().entity(camera).get::<Transform>().unwrap();
+        assert_eq!(pos.translation, eye, "W must be inert in CAD mode");
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyC);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(100));
+        app.update();
+        let pos = app.world().entity(camera).get::<Transform>().unwrap();
+        // Looking at the origin from +Z: forward is -Z; default speed = fit radius
+        // (1.25 m/s) × 0.1 s = 0.125 m.
+        let expected = eye + Vec3::NEG_Z * (CameraFit::default().radius * 0.1);
+        assert!(
+            (pos.translation - expected).length() < 1e-5,
+            "W in fly mode should fly the look direction (got {:?})",
+            pos.translation
+        );
+
+        // A huge upward mouse delta pitches up, clamped at the limit.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear_just_pressed(KeyCode::KeyC);
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseMotion>()
+            .delta = Vec2::new(0.0, -100_000.0);
+        app.update();
+        let transform = app.world().entity(camera).get::<Transform>().unwrap();
+        let (_, pitch) = yaw_pitch_of(transform);
+        assert!(
+            (pitch - FLY_PITCH_LIMIT_RAD).abs() < 1e-4,
+            "pitch {pitch} should clamp at {FLY_PITCH_LIMIT_RAD}"
+        );
+    }
+
+    #[test]
+    fn losing_window_focus_exits_fly_mode() {
+        // cmd-tab away while flying must release the (locked, hidden) cursor —
+        // otherwise the app comes back as a trap with no visible pointer.
+        let (mut app, _, window) = fly_test_app(Vec3::new(0.0, 0.0, 3.0));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyC);
+        app.update();
+        assert_eq!(*app.world().resource::<CameraMode>(), CameraMode::Fly);
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear_just_pressed(KeyCode::KeyC);
+        let entity = window;
+        app.world_mut()
+            .resource_mut::<Messages<WindowFocused>>()
+            .write(WindowFocused {
+                window: entity,
+                focused: false,
+            });
+        app.update();
+        assert_eq!(*app.world().resource::<CameraMode>(), CameraMode::Cad);
+        let cursor = app.world().entity(window).get::<CursorOptions>().unwrap();
+        assert_eq!(cursor.grab_mode, CursorGrabMode::None);
+        assert!(cursor.visible);
+    }
+
+    #[test]
     fn gate_disables_scene_motion_over_ui_and_restores_off_ui() {
         // Drive the real `gate_camera_over_ui` system: while the pointer is over UI all
         // three `EditorCam` motions must be disabled (so a wheel notch over a panel can
@@ -549,6 +1005,7 @@ mod tests {
         // leaves UI. This is the camera half of the scroll-vs-zoom mutual exclusion.
         let mut app = App::new();
         app.init_resource::<PointerOverUi>();
+        app.init_resource::<CameraMode>();
         let camera = app
             .world_mut()
             .spawn((EditorCam::default(), ViewerCamera))
@@ -568,5 +1025,14 @@ mod tests {
         assert!(motion.enabled_motion.pan);
         assert!(motion.enabled_motion.orbit);
         assert!(motion.enabled_motion.zoom);
+
+        // Fly mode must keep the CAD controller off even with the pointer off-UI —
+        // the fly systems own the transform while flying.
+        *app.world_mut().resource_mut::<CameraMode>() = CameraMode::Fly;
+        app.update();
+        let motion = app.world().entity(camera).get::<EditorCam>().unwrap();
+        assert!(!motion.enabled_motion.pan);
+        assert!(!motion.enabled_motion.orbit);
+        assert!(!motion.enabled_motion.zoom);
     }
 }
