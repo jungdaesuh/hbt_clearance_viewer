@@ -216,7 +216,7 @@ this plan covers Phases 2–9 and keeps Phase 1 as a completed reference.
 - [ ] `console_error_panic_hook`; verify the `ClipExt` material transpiles under WebGL2.
 - [ ] Measure parry3d wasm recompute cost on CSV reload; if too heavy, gate full
   interference to native and keep analytic on web (and `log()` the downgrade).
-- [ ] Binary-size pass: `opt-level="z"`, `lto`, `wasm-opt`, strip (profile already set).
+- [ ] Binary-size pass: build with `--profile wasm-release` (`opt-level="z"`, inherits `lto`/strip from release), then `wasm-opt`. Native `release` is `opt-level=3` for speed.
 
 ### Phase 9 — Polish
 - [ ] Loading overlay (spinner) until assets + first frame ready (AssetServer gate).
