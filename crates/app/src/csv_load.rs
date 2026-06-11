@@ -42,8 +42,8 @@ use bevy::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::tasks::IoTaskPool;
 use hbt_clearance_core::{
-    parse_boozer_render_artifact, parse_coil_csv, BoozerRenderArtifact, CsvParseError,
-    RenderArtifactError,
+    decode_boozer_surface_json, parse_boozer_render_artifact, parse_coil_csv, BoozerRenderArtifact,
+    CsvParseError, RenderArtifactError,
 };
 use std::path::{Path, PathBuf};
 
@@ -418,6 +418,21 @@ fn load_render_artifact(
             }
         }
         Err(RenderArtifactError::RawSimsoptJson) => {
+            // Decode the raw graph in-process first; this needs no filesystem, so
+            // it also gives the web build raw-JSON loading. The converter sidecar
+            // remains the fallback for inputs the decoder does not handle.
+            match decode_boozer_surface_json(text, source_name) {
+                Ok(artifact) => {
+                    if let Err(message) = apply_render_artifact(source_name, artifact, load) {
+                        reject_load(&message, &mut load.load_status);
+                    }
+                    return;
+                }
+                Err(decode_error) => warn!(
+                    "in-process decode of raw Simsopt JSON '{source_name}' failed ({decode_error}); trying converter sidecar"
+                ),
+            }
+
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = source_path {
                 match load_raw_simsopt_sidecar(path, load) {
@@ -633,6 +648,8 @@ mod tests {
 
     const BOOZER_ARTIFACT: &str =
         include_str!("../../core/tests/fixtures/boozer_render_artifact.json");
+    const RAW_BANANA_JSON: &str =
+        include_str!("../../core/tests/fixtures/boozer_raw_edge_m13.json");
     static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     #[test]
@@ -806,6 +823,48 @@ mod tests {
             .message
             .as_deref()
             .is_some_and(|message| message.contains("converter sidecar")));
+
+        std::fs::remove_file(raw_path).expect("temporary raw fixture should be removable");
+    }
+
+    #[test]
+    fn dropped_raw_banana_json_decodes_in_process_without_sidecar() {
+        // A real banana run (BiotSavart + CurveCWSFourierCPP coils) with no
+        // sidecar next to it loads purely through the in-process decoder.
+        let raw_path = write_temp_design(RAW_BANANA_JSON);
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: raw_path.clone(),
+        });
+        app.update();
+
+        let loaded_design = app.world().resource::<LoadedDesignInfo>();
+        assert_eq!(loaded_design.source_kind, "boozer_render_artifact");
+        assert_eq!(loaded_design.coil_count, 10);
+        assert_eq!(
+            loaded_design.conversion_mode.as_deref(),
+            Some("centerline_only")
+        );
+
+        assert_eq!(app.world().resource::<Coils>().0.len(), 10);
+        assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 1);
+        // centerline_only emits no precomputed mesh overlay; the coils plugin
+        // rebuilds each U-channel frame from the centerline instead.
+        assert!(app
+            .world()
+            .resource::<DynamicGeneratedCoils>()
+            .entities
+            .is_empty());
+
+        let load_status = app.world().resource::<DesignLoadStatus>();
+        assert_eq!(load_status.severity, DesignLoadSeverity::Info);
+        assert!(load_status
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("viewer artifact")));
 
         std::fs::remove_file(raw_path).expect("temporary raw fixture should be removable");
     }
