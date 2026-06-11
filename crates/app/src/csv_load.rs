@@ -167,12 +167,14 @@ enum DesignFileKind {
 
 /// `L` opens the load dialog, mirroring the HTML viewer's keyboard shortcut.
 /// `just_pressed` so the dialog opens once per key press, not every frame the
-/// key is held.
+/// key is held. Inert while flying — a native modal over a locked, hidden
+/// cursor is a trap; exit fly (`Esc`) first.
 fn request_dialog_on_shortcut(
     keys: Res<ButtonInput<KeyCode>>,
+    mode: Res<crate::camera::CameraMode>,
     mut requests: MessageWriter<OpenDesignDialogRequest>,
 ) {
-    if keys.just_pressed(KeyCode::KeyL) {
+    if *mode == crate::camera::CameraMode::Cad && keys.just_pressed(KeyCode::KeyL) {
         requests.write(OpenDesignDialogRequest);
     }
 }

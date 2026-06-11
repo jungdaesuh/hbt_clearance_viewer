@@ -22,7 +22,7 @@ use bevy::picking::PickingSystems;
 use bevy::prelude::*;
 use bevy::ui::{ComputedNode, OverflowAxis, RelativeCursorPosition, ScrollPosition};
 
-use crate::camera::CameraCommand;
+use crate::camera::{CameraCommand, CameraMode};
 use crate::csv_load::{DropHover, OpenDesignDialogRequest};
 use crate::materials::ClipMaterial;
 use crate::orient::OrientationAids;
@@ -71,6 +71,7 @@ impl Plugin for UiPlugin {
                     sync_aids_checkbox,
                     sync_loaded_design_list,
                     sync_controls_overlay,
+                    sync_fly_badge,
                     update_drop_affordance,
                     sync_provenance_panel,
                 ),
@@ -148,11 +149,14 @@ fn clamp_scroll_y(current: f32, delta: f32, viewport: f32, content: f32) -> f32 
 /// its event-propagation indirection (our panels never nest scroll regions).
 fn scroll_panels(
     over_ui: Res<PointerOverUi>,
+    mode: Res<CameraMode>,
     scroll: Res<AccumulatedMouseScroll>,
     hover_map: Res<HoverMap>,
     mut scrollables: Query<(&mut ScrollPosition, &Node, &ComputedNode)>,
 ) {
-    if !over_ui.0 || scroll.delta.y == 0.0 {
+    // In fly mode the wheel is the speed control and the cursor is locked+hidden —
+    // never scroll a panel that happens to sit under the lock position.
+    if !over_ui.0 || *mode != CameraMode::Cad || scroll.delta.y == 0.0 {
         return;
     }
     let Some(hits) = hover_map.get(&PointerId::Mouse) else {
@@ -423,25 +427,76 @@ fn spawn_ui(mut commands: Commands, cad_info: Res<CadOverlayInfo>, params: Res<A
     spawn_tools(&mut commands);
     spawn_warning_banner(&mut commands);
     spawn_controls_overlay(&mut commands);
+    spawn_fly_badge(&mut commands);
     spawn_loading_overlay(&mut commands, &cad_info);
+}
+
+/// The "FLY" mode badge: bottom-centre, shown only while [`CameraMode::Fly`] is
+/// active (the cursor is locked then, so this is the one visible cue for how to get
+/// out). Toggled by [`sync_fly_badge`].
+#[derive(Component, Debug, Clone, Copy)]
+struct FlyBadge;
+
+/// Spawn the (hidden) fly-mode badge.
+fn spawn_fly_badge(commands: &mut Commands) {
+    let badge = commands
+        .spawn((
+            panel_node(Node {
+                bottom: px(16.0),
+                left: percent(50.0),
+                width: px(280.0),
+                margin: UiRect::new(px(-140.0), px(0.0), px(0.0), px(0.0)),
+                justify_content: JustifyContent::Center,
+                display: Display::None,
+                ..default()
+            }),
+            GlobalZIndex(30),
+            FlyBadge,
+        ))
+        .id();
+    commands
+        .spawn((
+            Text::new("FLY — WASD+QE move · wheel speed · Esc exits"),
+            TextFont {
+                font_size: BODY_FONT,
+                ..default()
+            },
+            TextColor(TXT),
+        ))
+        .insert(ChildOf(badge));
+}
+
+/// Show/hide the fly badge from the [`CameraMode`] SSOT (write-on-change only).
+fn sync_fly_badge(mode: Res<CameraMode>, mut badges: Query<&mut Node, With<FlyBadge>>) {
+    if !mode.is_changed() {
+        return;
+    }
+    for mut node in badges.iter_mut() {
+        node.display = if *mode == CameraMode::Fly {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
 }
 
 /// Each controls cheat-sheet line: a `(input, action)` pair. SSOT for the overlay
 /// content — the keyboard handler and the buttons advertise these same bindings.
-const CONTROLS_HELP: [(&str, &str); 8] = [
+const CONTROLS_HELP: [(&str, &str); 9] = [
     ("Drag", "Orbit"),
     ("Right-drag / Shift-drag", "Pan"),
     ("Wheel / pinch", "Zoom to cursor"),
     ("F", "Frame selection"),
     ("[ / ]", "Prev / next violation"),
     ("Space", "Toggle auto-spin"),
+    ("C", "Fly mode (WASD+QE, wheel speed, Esc exits)"),
     ("R", "Reset view"),
     ("L", "Load design"),
 ];
 
 /// Centre-screen dismissible controls overlay (the `?` button / `H` key toggle it).
 /// Hidden by default; [`sync_controls_overlay`] flips its `display` from
-/// [`ControlsOverlayVisible`]. Lists the drag/pan/zoom + `F`/`[`/`]`/Space/R/L
+/// [`ControlsOverlayVisible`]. Lists the drag/pan/zoom + `F`/`[`/`]`/Space/C/R/L
 /// bindings so the shortcuts are discoverable without reading the source.
 fn spawn_controls_overlay(commands: &mut Commands) {
     let panel = commands
