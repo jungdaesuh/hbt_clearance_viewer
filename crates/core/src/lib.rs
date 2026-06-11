@@ -9,6 +9,7 @@
 //! Units follow the viewer: centerline points and `*_R0`/`*_a` radii in metres,
 //! all clearances and bracket/cable sizes in millimetres.
 
+pub mod boozer_decode;
 pub mod clearance;
 pub mod coils;
 pub mod csv;
@@ -18,6 +19,7 @@ pub mod interference;
 pub mod params;
 pub mod render_artifact;
 
+pub use boozer_decode::{decode_boozer_surface_json, BoozerDecodeError};
 pub use clearance::{compute, ClearanceReport, PerCoil, Status};
 pub use coils::{Coil, CoilSet, Point};
 pub use csv::{parse_coil_csv, CsvParseError, ParsedCsv};
