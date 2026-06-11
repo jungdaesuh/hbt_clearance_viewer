@@ -6,7 +6,7 @@
 //! ([`ViewMode`]/[`ColorMode`]), a per-[`Group`] visibility checkbox, the vessel-α
 //! slider (mutating the Vessel group's [`ClipMaterial`] alpha), the cutaway
 //! mode + position controls ([`CutawayState`]), the Spin/Reset camera buttons
-//! (driving the public [`crate::camera::Orbit`] resource), the load-design button
+//! (sending [`crate::camera::CameraCommand`]s to the controller), the load-design button
 //! (writing [`OpenDesignDialogRequest`]), and a live HUD bound to [`Clearance`]
 //! + [`Interference`] with red/amber/green status dots matching the HTML thresholds.
 //!
@@ -15,20 +15,26 @@
 //! `Pointer` observer events (`UiPickingPlugin` ships in `DefaultPlugins`).
 
 use bevy::ecs::system::SystemParam;
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::picking::hover::HoverMap;
+use bevy::picking::pointer::PointerId;
+use bevy::picking::PickingSystems;
 use bevy::prelude::*;
-use bevy::ui::RelativeCursorPosition;
+use bevy::ui::{ComputedNode, OverflowAxis, RelativeCursorPosition, ScrollPosition};
 
-use crate::camera::Orbit;
-use crate::csv_load::OpenDesignDialogRequest;
+use crate::camera::CameraCommand;
+use crate::csv_load::{DropHover, OpenDesignDialogRequest};
 use crate::materials::ClipMaterial;
+use crate::orient::OrientationAids;
+use crate::palette::Severity;
 use crate::state::{
     design_violation_summary, AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils,
     CoilsChanged, ColorMode, CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus,
     DesignViolationSummary, Group, GroupTag, HardwareContacts, Interference, LoadedDesignEntityTag,
     LoadedDesignId, LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns, MachineMeshes,
-    ReportComputeStatus, ViewMode,
+    ReportComputeStatus, ViewMode, ViolationFilter,
 };
-use hbt_clearance_core::{HardwareSeverity, HardwareTargetContact};
+use hbt_clearance_core::{HardwareSeverity, HardwareTargetContact, Params};
 
 /// Installs the UI: one startup spawn of the whole tree, plus the per-frame
 /// systems that reflect resource state back into the widgets (segmented
@@ -38,11 +44,20 @@ pub struct UiPlugin;
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VesselAlpha>()
-            .init_resource::<ViolationFilter>()
+            .init_resource::<PointerOverUi>()
+            .init_resource::<ControlsOverlayVisible>()
+            .init_resource::<ProvenanceVisible>()
             .add_systems(Startup, spawn_ui)
+            // The UI-over-pointer flag is the SSOT both `scroll_panels` (this
+            // module) and the camera gate (`camera.rs`) read so one wheel event
+            // either scrolls a panel or zooms the scene, never both. It is set
+            // after the picking hover state is final so it is fresh for the
+            // camera's `PreUpdate` input system the same frame.
+            .add_systems(PreUpdate, track_pointer_over_ui.after(PickingSystems::Last))
             .add_systems(
                 Update,
                 (
+                    scroll_panels,
                     sync_segmented_highlights,
                     sync_group_visibility,
                     sync_vessel_alpha,
@@ -52,10 +67,110 @@ impl Plugin for UiPlugin {
                     hide_loading_overlay,
                     update_warning_banner,
                     update_design_load_target,
-                    sync_violation_filter_toggle,
+                    sync_violation_toggles,
+                    sync_aids_checkbox,
                     sync_loaded_design_list,
+                    sync_controls_overlay,
+                    update_drop_affordance,
+                    sync_provenance_panel,
                 ),
             );
+    }
+}
+
+/// Whether the controls cheat-sheet overlay is shown. Toggled by the `?` button or
+/// the `H` key; consumed by [`sync_controls_overlay`] to show/hide the panel.
+#[derive(Resource, Debug, Clone, Copy, Default)]
+struct ControlsOverlayVisible(bool);
+
+/// Whether the HUD's loaded-design provenance sub-panel is expanded. The headline
+/// clearance figures always show; the provenance block (source/kind/sha/lineage) is
+/// collapsed by default to keep the HUD compact, expanded by the "Loaded design"
+/// toggle. Consumed by [`sync_provenance_panel`].
+#[derive(Resource, Debug, Clone, Copy, Default)]
+struct ProvenanceVisible(bool);
+
+/// Whether the mouse pointer is currently over any UI node. The single source of
+/// truth gate between panel scrolling and scene zoom: [`scroll_panels`] only
+/// scrolls a panel while this is `true`, and the camera (`camera.rs`) disables its
+/// pan/orbit/zoom while this is `true`, so a wheel notch over a panel scrolls the
+/// panel and a notch over the scene zoom — never both. Set by
+/// [`track_pointer_over_ui`] from the picking [`HoverMap`].
+#[derive(Resource, Debug, Clone, Copy, Default)]
+pub struct PointerOverUi(pub bool);
+
+/// Set [`PointerOverUi`] from the picking hover state: the pointer is "over UI" iff
+/// the mouse pointer is hovering at least one UI node (an entity with a
+/// [`ComputedNode`]). Panels without a `Pickable` component are hoverable and block
+/// lower picks, so the panel background registers too — not just its widgets.
+pub fn track_pointer_over_ui(
+    hover_map: Res<HoverMap>,
+    ui_nodes: Query<(), With<ComputedNode>>,
+    mut over_ui: ResMut<PointerOverUi>,
+) {
+    let over = hover_map
+        .get(&PointerId::Mouse)
+        .is_some_and(|hits| hits.keys().any(|entity| ui_nodes.contains(*entity)));
+    if over_ui.0 != over {
+        over_ui.0 = over;
+    }
+}
+
+/// Pixels per wheel line, for `MouseScrollUnit::Line` deltas (the canonical
+/// `bevy_ui` scroll example uses 21; one notch is then a row of text).
+const SCROLL_LINE_HEIGHT: f32 = 21.0;
+
+/// Convert this frame's accumulated wheel delta into a vertical pixel offset to add
+/// to a panel's `ScrollPosition.y`. Pure: positive scrolls the content down (wheel
+/// up moves the view up), matching `ScrollPosition`'s top-left origin. Trackpad
+/// (`Pixel`) deltas pass through 1:1; mouse (`Line`) deltas scale by the row height.
+fn scroll_offset_pixels(scroll: &AccumulatedMouseScroll) -> f32 {
+    let lines = -scroll.delta.y;
+    match scroll.unit {
+        MouseScrollUnit::Line => lines * SCROLL_LINE_HEIGHT,
+        MouseScrollUnit::Pixel => lines,
+    }
+}
+
+/// Clamp a proposed `ScrollPosition.y` to the node's scrollable range
+/// `[0, content - viewport]`. Pure so the clamp is unit-tested without a `World`.
+fn clamp_scroll_y(current: f32, delta: f32, viewport: f32, content: f32) -> f32 {
+    let max_offset = (content - viewport).max(0.0);
+    (current + delta).clamp(0.0, max_offset)
+}
+
+/// Route this frame's wheel delta to the hovered scrollable panel's
+/// [`ScrollPosition`], clamped to its range. Gated on [`PointerOverUi`] so it only
+/// fires over a panel — the camera's zoom is disabled in the same state, so a wheel
+/// notch scrolls the panel XOR zooms the scene (the SSOT mutual exclusion). Finds
+/// the hovered scroll node by walking the mouse pointer's hover hits for the (one)
+/// `overflow: scroll_y` panel; mirrors the canonical `bevy_ui` scroll example, minus
+/// its event-propagation indirection (our panels never nest scroll regions).
+fn scroll_panels(
+    over_ui: Res<PointerOverUi>,
+    scroll: Res<AccumulatedMouseScroll>,
+    hover_map: Res<HoverMap>,
+    mut scrollables: Query<(&mut ScrollPosition, &Node, &ComputedNode)>,
+) {
+    if !over_ui.0 || scroll.delta.y == 0.0 {
+        return;
+    }
+    let Some(hits) = hover_map.get(&PointerId::Mouse) else {
+        return;
+    };
+    let delta = scroll_offset_pixels(&scroll);
+    for entity in hits.keys() {
+        let Ok((mut position, node, computed)) = scrollables.get_mut(*entity) else {
+            continue;
+        };
+        if node.overflow.y != OverflowAxis::Scroll {
+            continue;
+        }
+        let inverse_scale = computed.inverse_scale_factor();
+        let viewport = computed.size().y * inverse_scale;
+        let content = computed.content_size().y * inverse_scale;
+        position.y = clamp_scroll_y(position.y, delta, viewport, content);
+        return;
     }
 }
 
@@ -94,22 +209,27 @@ const CONTROL_HOVER: Color = Color::srgb(
     0x30 as f32 / 255.0,
     0x49 as f32 / 255.0,
 );
-/// Status colours (`--ok` / `--warn` / `--bad`).
-const OK: Color = Color::srgb(
-    0x33 as f32 / 255.0,
-    0xd1 as f32 / 255.0,
-    0x7a as f32 / 255.0,
+/// Resting fill of the design drop/load target (dark `#0b0e14` at 0.68).
+const DESIGN_LOAD_TARGET_BG: Color = Color::srgba(
+    0x0b as f32 / 255.0,
+    0x0e as f32 / 255.0,
+    0x14 as f32 / 255.0,
+    0.68,
 );
-const WARN: Color = Color::srgb(
-    0xe8 as f32 / 255.0,
-    0xb1 as f32 / 255.0,
-    0x3a as f32 / 255.0,
+/// Drop-affordance fill while a file is dragged over the window (accent-tinted).
+const DESIGN_LOAD_TARGET_DROP_BG: Color = Color::srgba(
+    0x2d as f32 / 255.0,
+    0x6c as f32 / 255.0,
+    0xff as f32 / 255.0,
+    0.22,
 );
-const BAD: Color = Color::srgb(
-    0xef as f32 / 255.0,
-    0x5b as f32 / 255.0,
-    0x5b as f32 / 255.0,
-);
+/// Status colours, delegated to the SSOT [`Severity`] palette (colourblind-safe
+/// Okabe-Ito): `OK` = bluish green, `WARN` = orange, `BAD` = vermillion. Severity is
+/// also signalled by a glyph beside these (dots/badges), so colour is not the sole
+/// channel — see [`severity_glyph`].
+const OK: Color = Severity::Ok.color();
+const WARN: Color = Severity::Near.color();
+const BAD: Color = Severity::Hit.color();
 /// Slider track + filled-portion colours (track `#1b2333`, fill `#5b9dff`).
 const SLIDER_FILL: Color = Color::srgb(
     0x5b as f32 / 255.0,
@@ -135,8 +255,14 @@ enum Action {
     ResetCamera,
     LoadDesign,
     ToggleLoadedDesign(LoadedDesignId),
-    ToggleViolationFilter,
+    ToggleViolation(ViolationToggle),
     FocusDesignViolation(LoadedDesignId),
+    /// Flip the orientation aids (toroidal ring + focus axes) on/off.
+    ToggleOrientationAids,
+    /// Show/hide the keyboard + mouse controls cheat-sheet overlay.
+    ToggleControls,
+    /// Collapse/expand the HUD's loaded-design provenance sub-panel.
+    ToggleProvenance,
 }
 
 /// A draggable slider track; the action says which resource the `[0,1]` value drives.
@@ -160,13 +286,33 @@ struct SegmentOf(Action);
 #[derive(Component, Debug, Clone, Copy)]
 struct CheckGlyph(Group);
 
+/// Tags the orientation-aids checkbox glyph so its visibility tracks
+/// [`OrientationAids`] (mirrors [`CheckGlyph`] for the one non-group toggle).
+#[derive(Component, Debug, Clone, Copy)]
+struct AidsCheckGlyph;
+
 /// Marks the whole cutaway position-slider row so it can be hidden when `Off`.
 #[derive(Component, Debug, Clone, Copy)]
 struct CutawaySliderRow;
 
-/// The single live HUD `Text`; rewritten each frame from the reports.
+/// The HUD headline `Text` (the contract-gap clearance lines); rewritten each frame.
 #[derive(Component, Debug, Clone, Copy)]
 struct HudText;
+
+/// The HUD's TRUE-interference + CAD-overlay `Text`, kept separate from the headline
+/// so its colour can track the worst interference severity (the same red/amber/green
+/// thresholds as the dots) instead of staying neutral. Rewritten each frame.
+#[derive(Component, Debug, Clone, Copy)]
+struct HudInterferenceText;
+
+/// The collapsible loaded-design provenance `Text` (source/kind/sha/lineage),
+/// shown/hidden by [`sync_provenance_panel`] from [`ProvenanceVisible`].
+#[derive(Component, Debug, Clone, Copy)]
+struct HudProvenanceText;
+
+/// The provenance toggle's expand/collapse glyph (`▾`/`▸`).
+#[derive(Component, Debug, Clone, Copy)]
+struct HudProvenanceToggleGlyph;
 
 /// One HUD status dot, tagged with which clearance figure it reflects.
 #[derive(Component, Debug, Clone, Copy)]
@@ -175,6 +321,12 @@ enum StatusDot {
     Wall,
     Shell,
 }
+
+/// The severity glyph beside a HUD status dot (the colourblind-safe redundant
+/// channel). Tagged with its dot so `update_hud` rewrites its glyph + colour together
+/// with the dot.
+#[derive(Component, Debug, Clone, Copy)]
+struct StatusGlyph(StatusDot);
 
 /// The full-window "Building viewer…" overlay (HTML `#load`); hidden once the
 /// machine meshes finish loading.
@@ -185,37 +337,158 @@ struct LoadingOverlay;
 #[derive(Component, Debug, Clone, Copy)]
 struct WarningBanner;
 
-/// Marks the visible design-file drop/load target in the tools panel.
+/// The controls cheat-sheet overlay panel; its `display` is driven by
+/// [`ControlsOverlayVisible`] in [`sync_controls_overlay`].
+#[derive(Component, Debug, Clone, Copy)]
+struct ControlsOverlay;
+
+/// Marks the visible design-file drop/load target text in the tools panel.
 #[derive(Component, Debug, Clone, Copy)]
 struct DesignLoadTargetText;
+
+/// Marks the drop/load target's bordered container, so the drop affordance can
+/// highlight its border + fill while a file is dragged over the window.
+#[derive(Component, Debug, Clone, Copy)]
+struct DesignLoadTarget;
 
 /// Container whose children are rebuilt from [`LoadedJsonDesigns`].
 #[derive(Component, Debug, Clone, Copy)]
 struct LoadedDesignList;
 
-/// Tools-panel filter for the loaded-design list; scene geometry remains visible
-/// according to each design's own checkbox.
-#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ViolationFilter {
-    show_violations_only: bool,
+/// Which [`ViolationFilter`] option a tools-panel checkbox toggles + reflects.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+enum ViolationToggle {
+    /// Spotlight the coils + parts in an actual overlap (`isolate_hits`).
+    IsolateHits,
+    /// Tint + mark near-misses as well as hits (`show_near_misses`).
+    NearMisses,
+    /// Filter the loaded-design list to designs in violation (`show_violations_only`).
+    ViolationsOnly,
 }
 
+impl ViolationToggle {
+    /// Checkbox label.
+    fn label(self) -> &'static str {
+        match self {
+            ViolationToggle::IsolateHits => "Isolate hits",
+            ViolationToggle::NearMisses => "Show near-misses",
+            ViolationToggle::ViolationsOnly => "Show violations only",
+        }
+    }
+
+    /// This toggle's current on/off value in the shared `ViolationFilter`.
+    fn is_on(self, filter: &ViolationFilter) -> bool {
+        match self {
+            ViolationToggle::IsolateHits => filter.isolate_hits,
+            ViolationToggle::NearMisses => filter.show_near_misses,
+            ViolationToggle::ViolationsOnly => filter.show_violations_only,
+        }
+    }
+
+    /// Flip this toggle's value in place.
+    fn flip(self, filter: &mut ViolationFilter) {
+        match self {
+            ViolationToggle::IsolateHits => filter.isolate_hits = !filter.isolate_hits,
+            ViolationToggle::NearMisses => filter.show_near_misses = !filter.show_near_misses,
+            ViolationToggle::ViolationsOnly => {
+                filter.show_violations_only = !filter.show_violations_only
+            }
+        }
+    }
+}
+
+/// Tags a checkbox glyph `Text` so its visibility tracks its toggle's state.
 #[derive(Component, Debug, Clone, Copy)]
-struct ViolationOnlyGlyph;
+struct ViolationToggleGlyph(ViolationToggle);
+
+/// Tags a violation-toggle button row so its fill can show an "active" style while
+/// the toggle is on — the visual cue that isolate-hits is overriding group
+/// visibility (sub-task 11), and a consistent on-state for the other two toggles.
+#[derive(Component, Debug, Clone, Copy)]
+struct ViolationToggleButton(ViolationToggle);
 
 // --- Spawn -------------------------------------------------------------------
 
 /// Build the whole UI tree once at startup. Each panel is an absolutely-positioned
 /// dark-glass `Node`; interactive leaves are spawned as standalone entities so they
 /// can carry their own `Action`/observer, then parented in.
-fn spawn_ui(mut commands: Commands, cad_info: Res<CadOverlayInfo>) {
+fn spawn_ui(mut commands: Commands, cad_info: Res<CadOverlayInfo>, params: Res<AppParams>) {
     spawn_title(&mut commands);
     spawn_legend(&mut commands);
     spawn_cutaway_panel(&mut commands);
-    spawn_hud(&mut commands);
+    spawn_hud(&mut commands, &params.0);
     spawn_tools(&mut commands);
     spawn_warning_banner(&mut commands);
+    spawn_controls_overlay(&mut commands);
     spawn_loading_overlay(&mut commands, &cad_info);
+}
+
+/// Each controls cheat-sheet line: a `(input, action)` pair. SSOT for the overlay
+/// content — the keyboard handler and the buttons advertise these same bindings.
+const CONTROLS_HELP: [(&str, &str); 8] = [
+    ("Drag", "Orbit"),
+    ("Right-drag / Shift-drag", "Pan"),
+    ("Wheel / pinch", "Zoom to cursor"),
+    ("F", "Frame selection"),
+    ("[ / ]", "Prev / next violation"),
+    ("Space", "Toggle auto-spin"),
+    ("R", "Reset view"),
+    ("L", "Load design"),
+];
+
+/// Centre-screen dismissible controls overlay (the `?` button / `H` key toggle it).
+/// Hidden by default; [`sync_controls_overlay`] flips its `display` from
+/// [`ControlsOverlayVisible`]. Lists the drag/pan/zoom + `F`/`[`/`]`/Space/R/L
+/// bindings so the shortcuts are discoverable without reading the source.
+fn spawn_controls_overlay(commands: &mut Commands) {
+    let panel = commands
+        .spawn((
+            panel_node(Node {
+                top: percent(50.0),
+                left: percent(50.0),
+                width: px(300.0),
+                margin: UiRect::new(px(-150.0), px(0.0), px(-120.0), px(0.0)),
+                row_gap: px(4.0),
+                display: Display::None,
+                ..default()
+            }),
+            GlobalZIndex(30),
+            ControlsOverlay,
+        ))
+        .id();
+
+    add_section_header(commands, panel, "Controls  (H or ? to close)");
+    for (input, action) in CONTROLS_HELP {
+        let row = commands
+            .spawn(Node {
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                width: percent(100.0),
+                ..default()
+            })
+            .insert(ChildOf(panel))
+            .id();
+        commands
+            .spawn((
+                Text::new(input),
+                TextFont {
+                    font_size: BODY_FONT,
+                    ..default()
+                },
+                TextColor(TXT),
+            ))
+            .insert(ChildOf(row));
+        commands
+            .spawn((
+                Text::new(action),
+                TextFont {
+                    font_size: BODY_FONT,
+                    ..default()
+                },
+                TextColor(DIM),
+            ))
+            .insert(ChildOf(row));
+    }
 }
 
 /// Top-centre title block (two text lines), non-interactive.
@@ -260,14 +533,19 @@ fn spawn_title(commands: &mut Commands) {
 /// vessel-α slider.
 fn spawn_legend(commands: &mut Commands) {
     let panel = commands
-        .spawn(panel_node(Node {
-            top: px(12.0),
-            left: px(12.0),
-            width: px(PANEL_WIDTH),
-            max_height: percent(94.0),
-            overflow: Overflow::scroll_y(),
-            ..default()
-        }))
+        .spawn((
+            panel_node(Node {
+                top: px(12.0),
+                left: px(12.0),
+                width: px(PANEL_WIDTH),
+                max_height: percent(94.0),
+                overflow: Overflow::scroll_y(),
+                ..default()
+            }),
+            // The wheel-driven scroll offset `scroll_panels` writes; an
+            // `overflow: scroll_y` node needs this component to actually scroll.
+            ScrollPosition::default(),
+        ))
         .id();
 
     add_section_header(commands, panel, "Coils");
@@ -298,6 +576,10 @@ fn spawn_legend(commands: &mut Commands) {
         Group::Sensors,
         Group::Solenoid,
         Group::Remc,
+        Group::LimiterSections,
+        Group::QuartzSpoolsGeneric,
+        Group::QuartzSpoolsThick,
+        Group::Umbilic,
     ] {
         add_checkbox(commands, panel, group);
     }
@@ -307,6 +589,9 @@ fn spawn_legend(commands: &mut Commands) {
     }
     add_caption(commands, panel, "CAD overlay");
     add_checkbox(commands, panel, Group::CadCoil);
+
+    add_caption(commands, panel, "Orientation");
+    add_aids_checkbox(commands, panel);
 
     add_slider(
         commands,
@@ -353,7 +638,7 @@ fn spawn_cutaway_panel(commands: &mut Commands) {
 
 /// Bottom-right HUD: the section header plus the live multi-line clearance text
 /// with three leading status dots and the static methodology note.
-fn spawn_hud(commands: &mut Commands) {
+fn spawn_hud(commands: &mut Commands, params: &Params) {
     let panel = commands
         .spawn(panel_node(Node {
             bottom: px(12.0),
@@ -385,20 +670,42 @@ fn spawn_hud(commands: &mut Commands) {
         })
         .insert(ChildOf(body))
         .with_children(|p| {
+            // Each row pairs the colour dot with a severity GLYPH, so the status is
+            // legible without colour (colourblind-safe redundant channel). The glyph
+            // text + the dot colour are both rewritten by `update_hud`.
             for dot in [StatusDot::CoilCoil, StatusDot::Wall, StatusDot::Shell] {
-                p.spawn((
-                    Node {
-                        width: px(8.0),
-                        height: px(8.0),
-                        border_radius: BorderRadius::all(percent(50.0)),
-                        ..default()
-                    },
-                    BackgroundColor(DIM),
-                    dot,
-                ));
+                p.spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(3.0),
+                    height: px(12.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    row.spawn((
+                        Node {
+                            width: px(8.0),
+                            height: px(8.0),
+                            border_radius: BorderRadius::all(percent(50.0)),
+                            ..default()
+                        },
+                        BackgroundColor(DIM),
+                        dot,
+                    ));
+                    row.spawn((
+                        Text::new(" "),
+                        TextFont {
+                            font_size: 10.0,
+                            ..default()
+                        },
+                        TextColor(DIM),
+                        StatusGlyph(dot),
+                    ));
+                });
             }
         });
 
+    // Headline: the four contract-gap lines, aligned with the dot column.
     commands
         .spawn((
             Text::new(hud_placeholder()),
@@ -407,23 +714,41 @@ fn spawn_hud(commands: &mut Commands) {
                 ..default()
             },
             TextColor(TXT),
-            // The "Loaded design" block prints the source filename, an
-            // unbreakable token that must wrap mid-word inside the panel.
-            TextLayout {
-                linebreak: LineBreak::AnyCharacter,
-                ..default()
-            },
             HudText,
         ))
         .insert(ChildOf(body));
 
+    // TRUE-interference / CAD-overlay block, in its own node so its colour can track
+    // the worst interference severity (red/amber/green) instead of the neutral
+    // headline text.
     commands
         .spawn((
-            Text::new(
-                "As-built subtracts the full bracket width = worst case. Wall/shell are analytic \
-                 (toroidal); shell is a circular-plasma proxy. Limits: coil-coil 50 mm, \
-                 coil-plasma 15 mm.",
-            ),
+            Text::new(""),
+            TextFont {
+                font_size: BODY_FONT,
+                ..default()
+            },
+            TextColor(DIM),
+            Node {
+                margin: UiRect::top(px(4.0)),
+                ..default()
+            },
+            HudInterferenceText,
+        ))
+        .insert(ChildOf(panel));
+
+    // The limits are read from the live `Params` so the methodology note always agrees
+    // with the status dots (which threshold against the same fields). `cc_limit_mm` /
+    // `coil_plasma_limit_mm` are not overridden by `apply_meta`, so formatting them once
+    // at spawn stays correct across design loads.
+    commands
+        .spawn((
+            Text::new(format!(
+                "As-built subtracts the full bracket width = worst case. Wall/shell are \
+                 analytic (toroidal); shell is a circular-plasma proxy. Limits: coil-coil \
+                 {:.1} mm, coil-plasma {:.0} mm.",
+                params.cc_limit_mm, params.coil_plasma_limit_mm,
+            )),
             TextFont {
                 font_size: 10.5,
                 ..default()
@@ -434,6 +759,76 @@ fn spawn_hud(commands: &mut Commands) {
                 max_width: px(226.0),
                 ..default()
             },
+        ))
+        .insert(ChildOf(panel));
+
+    spawn_provenance_subpanel(commands, panel);
+}
+
+/// The collapsible "Loaded design" provenance sub-panel: a clickable header row
+/// (chevron + label) that toggles [`ProvenanceVisible`], over a `Text` node carrying
+/// the source/kind/sha/lineage block. Collapsed by default so the HUD stays compact.
+fn spawn_provenance_subpanel(commands: &mut Commands, panel: Entity) {
+    let header = commands
+        .spawn((
+            Button,
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(5.0),
+                margin: UiRect::top(px(6.0)),
+                padding: UiRect::all(px(2.0)),
+                border_radius: BorderRadius::all(px(4.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+        ))
+        .insert(ChildOf(panel))
+        .observe(on_action_click(Action::ToggleProvenance))
+        .id();
+    commands
+        .spawn((
+            Text::new("▸"),
+            TextFont {
+                font_size: 10.0,
+                ..default()
+            },
+            TextColor(DIM),
+            HudProvenanceToggleGlyph,
+        ))
+        .insert(ChildOf(header));
+    commands
+        .spawn((
+            Text::new("Loaded design"),
+            TextFont {
+                font_size: 10.0,
+                ..default()
+            },
+            TextColor(DIM),
+        ))
+        .insert(ChildOf(header));
+
+    commands
+        .spawn((
+            Text::new(""),
+            TextFont {
+                font_size: BODY_FONT,
+                ..default()
+            },
+            TextColor(TXT),
+            // The provenance block prints the source filename, an unbreakable token
+            // that must wrap mid-word inside the panel.
+            TextLayout {
+                linebreak: LineBreak::AnyCharacter,
+                ..default()
+            },
+            Node {
+                // Collapsed by default; `sync_provenance_panel` reveals it.
+                display: Display::None,
+                max_width: px(226.0),
+                ..default()
+            },
+            HudProvenanceText,
         ))
         .insert(ChildOf(panel));
 }
@@ -452,7 +847,9 @@ fn spawn_tools(commands: &mut Commands) {
         .id();
 
     add_design_load_target(commands, panel);
-    add_violation_filter_toggle(commands, panel);
+    add_violation_toggle(commands, panel, ViolationToggle::IsolateHits);
+    add_violation_toggle(commands, panel, ViolationToggle::NearMisses);
+    add_violation_toggle(commands, panel, ViolationToggle::ViolationsOnly);
     add_loaded_design_list(commands, panel);
 
     let bar = commands
@@ -465,9 +862,10 @@ fn spawn_tools(commands: &mut Commands) {
         .insert(ChildOf(panel))
         .id();
 
-    add_tool_button(commands, bar, "Load design", Action::LoadDesign);
-    add_tool_button(commands, bar, "Spin", Action::ToggleSpin);
-    add_tool_button(commands, bar, "Reset", Action::ResetCamera);
+    add_tool_button(commands, bar, "Load (L)", Action::LoadDesign);
+    add_tool_button(commands, bar, "Spin (Space)", Action::ToggleSpin);
+    add_tool_button(commands, bar, "Reset (R)", Action::ResetCamera);
+    add_tool_button(commands, bar, "? (H)", Action::ToggleControls);
 }
 
 /// The clear/background colour (`--bg` = `#0b0e14`), used to make the loading
@@ -694,7 +1092,7 @@ fn add_checkbox(commands: &mut Commands, parent: Entity, group: Group) {
             ))
             .with_children(|b| {
                 b.spawn((
-                    Text::new("x"),
+                    Text::new("✓"),
                     TextFont {
                         font_size: 10.0,
                         ..default()
@@ -709,6 +1107,66 @@ fn add_checkbox(commands: &mut Commands, parent: Entity, group: Group) {
             });
             p.spawn((
                 Text::new(group.label()),
+                TextFont {
+                    font_size: BODY_FONT,
+                    ..default()
+                },
+                TextColor(TXT),
+            ));
+        });
+}
+
+/// The orientation-aids checkbox: same widget as [`add_checkbox`] but toggles
+/// [`OrientationAids`] (default ON) instead of a group's visibility. Its glyph
+/// visibility is kept in sync by [`sync_aids_checkbox`].
+fn add_aids_checkbox(commands: &mut Commands, parent: Entity) {
+    let checked = OrientationAids::default().0;
+    commands
+        .spawn((
+            Button,
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(8.0),
+                padding: UiRect::all(px(3.0)),
+                border_radius: BorderRadius::all(px(6.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+        ))
+        .insert(ChildOf(parent))
+        .observe(on_action_click(Action::ToggleOrientationAids))
+        .with_children(|p| {
+            p.spawn((
+                Node {
+                    width: px(13.0),
+                    height: px(13.0),
+                    border: UiRect::all(px(1.0)),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(px(3.0)),
+                    ..default()
+                },
+                BorderColor::all(LINE),
+                BackgroundColor(CONTROL_BG),
+            ))
+            .with_children(|b| {
+                b.spawn((
+                    Text::new("✓"),
+                    TextFont {
+                        font_size: 10.0,
+                        ..default()
+                    },
+                    TextColor(ACCENT),
+                    Node {
+                        display: glyph_display(checked),
+                        ..default()
+                    },
+                    AidsCheckGlyph,
+                ));
+            });
+            p.spawn((
+                Text::new("Aids (ring + axes)"),
                 TextFont {
                     font_size: BODY_FONT,
                     ..default()
@@ -832,14 +1290,10 @@ fn add_design_load_target(commands: &mut Commands, parent: Entity) {
                 row_gap: px(3.0),
                 ..default()
             },
-            BackgroundColor(Color::srgba(
-                0x0b as f32 / 255.0,
-                0x0e as f32 / 255.0,
-                0x14 as f32 / 255.0,
-                0.68,
-            )),
+            BackgroundColor(DESIGN_LOAD_TARGET_BG),
             BorderColor::all(LINE),
             Pickable::IGNORE,
+            DesignLoadTarget,
         ))
         .insert(ChildOf(parent))
         .with_children(|p| {
@@ -869,7 +1323,7 @@ fn add_design_load_target(commands: &mut Commands, parent: Entity) {
         });
 }
 
-fn add_violation_filter_toggle(commands: &mut Commands, parent: Entity) {
+fn add_violation_toggle(commands: &mut Commands, parent: Entity, toggle: ViolationToggle) {
     commands
         .spawn((
             Button,
@@ -882,9 +1336,10 @@ fn add_violation_filter_toggle(commands: &mut Commands, parent: Entity) {
                 ..default()
             },
             BackgroundColor(Color::NONE),
+            ViolationToggleButton(toggle),
         ))
         .insert(ChildOf(parent))
-        .observe(on_action_click(Action::ToggleViolationFilter))
+        .observe(on_action_click(Action::ToggleViolation(toggle)))
         .with_children(|p| {
             p.spawn((
                 Node {
@@ -901,7 +1356,7 @@ fn add_violation_filter_toggle(commands: &mut Commands, parent: Entity) {
             ))
             .with_children(|b| {
                 b.spawn((
-                    Text::new("x"),
+                    Text::new("✓"),
                     TextFont {
                         font_size: 10.0,
                         ..default()
@@ -911,11 +1366,11 @@ fn add_violation_filter_toggle(commands: &mut Commands, parent: Entity) {
                         display: Display::None,
                         ..default()
                     },
-                    ViolationOnlyGlyph,
+                    ViolationToggleGlyph(toggle),
                 ));
             });
             p.spawn((
-                Text::new("Show violations only"),
+                Text::new(toggle.label()),
                 TextFont {
                     font_size: BODY_FONT,
                     ..default()
@@ -924,6 +1379,10 @@ fn add_violation_filter_toggle(commands: &mut Commands, parent: Entity) {
             ));
         });
 }
+
+/// Max height of the design list before it scrolls — roughly six rows; beyond that
+/// the list scrolls rather than pushing the camera buttons off-panel.
+const DESIGN_LIST_MAX_HEIGHT: f32 = 180.0;
 
 fn add_loaded_design_list(commands: &mut Commands, parent: Entity) {
     add_caption(commands, parent, "Hardware violations");
@@ -934,8 +1393,12 @@ fn add_loaded_design_list(commands: &mut Commands, parent: Entity) {
                 flex_direction: FlexDirection::Column,
                 row_gap: px(3.0),
                 margin: UiRect::bottom(px(5.0)),
+                max_height: px(DESIGN_LIST_MAX_HEIGHT),
+                overflow: Overflow::scroll_y(),
                 ..default()
             },
+            // Wheel-scrollable once the rows exceed `DESIGN_LIST_MAX_HEIGHT`.
+            ScrollPosition::default(),
             LoadedDesignList,
         ))
         .insert(ChildOf(parent));
@@ -977,11 +1440,14 @@ struct ClickCtx<'w, 's> {
     view: ResMut<'w, ViewMode>,
     color: ResMut<'w, ColorMode>,
     cutaway: ResMut<'w, CutawayState>,
-    orbit: ResMut<'w, Orbit>,
+    camera_cmd: MessageWriter<'w, CameraCommand>,
     app_params: ResMut<'w, AppParams>,
     coils: ResMut<'w, Coils>,
     loaded_jsons: ResMut<'w, LoadedJsonDesigns>,
     violation_filter: ResMut<'w, ViolationFilter>,
+    orientation_aids: ResMut<'w, OrientationAids>,
+    controls_overlay: ResMut<'w, ControlsOverlayVisible>,
+    provenance: ResMut<'w, ProvenanceVisible>,
     hardware: Res<'w, HardwareContacts>,
     design_load: MessageWriter<'w, OpenDesignDialogRequest>,
     coils_changed: MessageWriter<'w, CoilsChanged>,
@@ -1015,23 +1481,24 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
                 }
             }
         }
-        Action::ToggleSpin => ctx.orbit.spin = !ctx.orbit.spin,
-        // Reset to the fitted default framing — `Orbit::default()` is exactly the
-        // state the camera plugin's `R` handler restores (same az/el, radius derived
-        // from the fitted bounding sphere, target at origin, spin off).
-        Action::ResetCamera => *ctx.orbit = Orbit::default(),
+        Action::ToggleSpin => {
+            ctx.camera_cmd.write(CameraCommand::ToggleSpin);
+        }
+        // The camera module owns the fitted framing; ask it to reset — the same handler
+        // the `R` key drives, so button and key stay in lockstep (SSOT).
+        Action::ResetCamera => {
+            ctx.camera_cmd.write(CameraCommand::Reset);
+        }
         Action::LoadDesign => {
             ctx.design_load.write(OpenDesignDialogRequest);
         }
-        Action::ToggleViolationFilter => {
-            ctx.violation_filter.show_violations_only = !ctx.violation_filter.show_violations_only;
-        }
+        Action::ToggleViolation(toggle) => toggle.flip(&mut ctx.violation_filter),
+        Action::ToggleOrientationAids => ctx.orientation_aids.0 = !ctx.orientation_aids.0,
+        Action::ToggleControls => ctx.controls_overlay.0 = !ctx.controls_overlay.0,
+        Action::ToggleProvenance => ctx.provenance.0 = !ctx.provenance.0,
         Action::FocusDesignViolation(id) => {
             if let Some(target) = focus_point_for_design(&ctx.hardware, id) {
-                ctx.orbit.target = target;
-                ctx.orbit.radius = (ctx.orbit.fit_radius * 0.65)
-                    .clamp(ctx.orbit.fit_radius * 0.15, ctx.orbit.fit_radius * 6.0);
-                ctx.orbit.spin = false;
+                ctx.camera_cmd.write(CameraCommand::Focus(target));
             }
         }
         Action::ToggleLoadedDesign(id) => {
@@ -1344,15 +1811,131 @@ fn update_design_load_target(
     }
 }
 
-fn sync_violation_filter_toggle(
+/// Highlight the design drop/load target while a file is dragged over the window
+/// and show "Drop to load here", restoring the resting style + text on drop/cancel.
+/// Native-only behaviour (web has no hover events, so [`DropHover`] stays `false`);
+/// change-detected on [`DropHover`] so it only touches the target on a real
+/// hover-state edge — it never fights [`update_design_load_target`] in steady state.
+fn update_drop_affordance(
+    drop_hover: Res<DropHover>,
+    loaded_design: Res<LoadedDesignInfo>,
+    load_status: Res<DesignLoadStatus>,
+    mut target: Query<(&mut BorderColor, &mut BackgroundColor), With<DesignLoadTarget>>,
+    mut labels: Query<&mut Text, With<DesignLoadTargetText>>,
+) {
+    if !drop_hover.is_changed() {
+        return;
+    }
+    let (border, fill) = if drop_hover.0 {
+        (ACCENT, DESIGN_LOAD_TARGET_DROP_BG)
+    } else {
+        (LINE, DESIGN_LOAD_TARGET_BG)
+    };
+    for (mut border_color, mut background) in target.iter_mut() {
+        *border_color = BorderColor::all(border);
+        background.0 = fill;
+    }
+    let text = if drop_hover.0 {
+        "Drop to load here".to_string()
+    } else {
+        // Un-hover: restore the resting label (the same text the steady-state
+        // `update_design_load_target` would show).
+        design_load_target_text(&loaded_design, &load_status)
+    };
+    for mut label in labels.iter_mut() {
+        label.0 = text.clone();
+    }
+}
+
+/// Active-toggle fill: a faint accent tint behind a violation toggle that is on, so
+/// an override like isolate-hits reads as "active" at a glance (sub-task 11).
+const TOGGLE_ACTIVE_BG: Color = Color::srgba(
+    0x2d as f32 / 255.0,
+    0x6c as f32 / 255.0,
+    0xff as f32 / 255.0,
+    0.18,
+);
+
+fn sync_violation_toggles(
     filter: Res<ViolationFilter>,
-    mut glyphs: Query<&mut Node, With<ViolationOnlyGlyph>>,
+    mut glyphs: Query<(&ViolationToggleGlyph, &mut Node)>,
+    mut buttons: Query<(&ViolationToggleButton, &mut BackgroundColor)>,
 ) {
     if !filter.is_changed() {
         return;
     }
+    for (glyph, mut node) in glyphs.iter_mut() {
+        node.display = glyph_display(glyph.0.is_on(&filter));
+    }
+    for (button, mut background) in buttons.iter_mut() {
+        background.0 = if button.0.is_on(&filter) {
+            TOGGLE_ACTIVE_BG
+        } else {
+            Color::NONE
+        };
+    }
+}
+
+/// Toggle the controls overlay on `H` or `?` (Shift+`/`) and reflect
+/// [`ControlsOverlayVisible`] into the panel's `display`. The `?` button writes the same
+/// resource via [`Action::ToggleControls`], so key and button share one path (SSOT) —
+/// and the advertised `?` key now actually works.
+fn sync_controls_overlay(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut visible: ResMut<ControlsOverlayVisible>,
+    mut overlay: Query<&mut Node, With<ControlsOverlay>>,
+) {
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if keys.just_pressed(KeyCode::KeyH) || (shift && keys.just_pressed(KeyCode::Slash)) {
+        visible.0 = !visible.0;
+    }
+    if !visible.is_changed() {
+        return;
+    }
+    let display = if visible.0 {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    for mut node in overlay.iter_mut() {
+        node.display = display;
+    }
+}
+
+/// Reflect [`ProvenanceVisible`] into the HUD provenance block's `display` and its
+/// header chevron (`▾` when expanded, `▸` when collapsed). The `Loaded design` header
+/// row writes the resource via [`Action::ToggleProvenance`].
+fn sync_provenance_panel(
+    visible: Res<ProvenanceVisible>,
+    mut body: Query<&mut Node, With<HudProvenanceText>>,
+    mut glyphs: Query<&mut Text, With<HudProvenanceToggleGlyph>>,
+) {
+    if !visible.is_changed() {
+        return;
+    }
+    let display = if visible.0 {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    for mut node in body.iter_mut() {
+        node.display = display;
+    }
+    for mut glyph in glyphs.iter_mut() {
+        glyph.0 = if visible.0 { "▾" } else { "▸" }.to_string();
+    }
+}
+
+/// Mirror the orientation-aids checkbox glyph to [`OrientationAids`] (shown when on).
+fn sync_aids_checkbox(
+    aids: Res<OrientationAids>,
+    mut glyphs: Query<&mut Node, With<AidsCheckGlyph>>,
+) {
+    if !aids.is_changed() {
+        return;
+    }
     for mut node in glyphs.iter_mut() {
-        node.display = glyph_display(filter.show_violations_only);
+        node.display = glyph_display(aids.0);
     }
 }
 
@@ -1381,7 +1964,9 @@ fn sync_loaded_design_list(
     if loaded_jsons.is_empty() {
         commands
             .spawn((
-                Text::new("No JSON loaded"),
+                // Honest empty state: no design is loaded, so the bundled sample
+                // dataset is what's on screen.
+                Text::new(crate::state::BUNDLED_DEFAULT_SOURCE_NAME),
                 TextFont {
                     font_size: 11.0,
                     ..default()
@@ -1393,7 +1978,10 @@ fn sync_loaded_design_list(
     }
 
     let mut visible_rows = 0usize;
-    for design in &loaded_jsons.designs {
+    // Worst-first: a hit design sits above a near design sits above a clear one, so
+    // the part needing attention is at the top of the list instead of buried by
+    // load order.
+    for design in sort_designs_by_severity(&loaded_jsons.designs, &hardware) {
         let summary = design
             .visible
             .then(|| design_violation_summary(&hardware, design.id))
@@ -1424,6 +2012,40 @@ fn sync_loaded_design_list(
                 TextColor(DIM),
             ))
             .insert(ChildOf(list));
+    }
+}
+
+/// The loaded designs reordered worst-violation-first for the panel list, keeping
+/// load order among equal-severity designs (a stable sort). Pure over the designs +
+/// the latest report so the ordering is unit-tested without a `World`. Returns
+/// references in the new order — the underlying [`LoadedJsonDesigns`] is untouched.
+fn sort_designs_by_severity<'a>(
+    designs: &'a [LoadedJsonDesign],
+    hardware: &HardwareContacts,
+) -> Vec<&'a LoadedJsonDesign> {
+    let mut ordered: Vec<&LoadedJsonDesign> = designs.iter().collect();
+    // Stable sort by descending severity rank: hits first, then near, clear,
+    // checking, hidden last. `sort_by_key` is stable, so equal ranks keep load order.
+    ordered.sort_by_key(|design| {
+        let summary = design
+            .visible
+            .then(|| design_violation_summary(hardware, design.id))
+            .flatten();
+        std::cmp::Reverse(design_sort_rank(design_badge(design.visible, summary)))
+    });
+    ordered
+}
+
+/// Worst-first rank of a design's list badge: `Hit` (4) is worst, `Hidden` (0) is
+/// last. Drives [`sort_designs_by_severity`]; the coil counts inside `Hit`/`Near`
+/// don't affect the rank (same-severity designs keep load order).
+fn design_sort_rank(badge: DesignBadge) -> u8 {
+    match badge {
+        DesignBadge::Hit { .. } => 4,
+        DesignBadge::Near { .. } => 3,
+        DesignBadge::Clear => 2,
+        DesignBadge::Checking => 1,
+        DesignBadge::Hidden => 0,
     }
 }
 
@@ -1528,7 +2150,7 @@ fn add_loaded_design_row(
                 ))
                 .with_children(|box_parent| {
                     box_parent.spawn((
-                        Text::new("x"),
+                        Text::new("✓"),
                         TextFont {
                             font_size: 10.0,
                             ..default()
@@ -1601,12 +2223,14 @@ fn add_loaded_design_row(
 }
 
 fn add_badge_text(parent: &mut ChildSpawnerCommands, badge: DesignBadge) {
+    // Severity badges lead with the redundant glyph (`✓`/`△`/`✕`) so the badge is
+    // legible without colour; the non-severity states (hidden/checking) carry none.
     let (text, color) = match badge {
         DesignBadge::Hidden => ("hidden".to_string(), DIM),
         DesignBadge::Checking => ("checking".to_string(), DIM),
-        DesignBadge::Clear => ("clear".to_string(), OK),
-        DesignBadge::Near { coils } => (format!("near {coils}"), WARN),
-        DesignBadge::Hit { coils } => (format!("hit {coils}"), BAD),
+        DesignBadge::Clear => (format!("{} clear", Severity::Ok.glyph()), OK),
+        DesignBadge::Near { coils } => (format!("{} near {coils}", Severity::Near.glyph()), WARN),
+        DesignBadge::Hit { coils } => (format!("{} hit {coils}", Severity::Hit.glyph()), BAD),
     };
     parent.spawn((
         Text::new(text),
@@ -1618,11 +2242,44 @@ fn add_badge_text(parent: &mut ChildSpawnerCommands, badge: DesignBadge) {
     ));
 }
 
+/// Max characters of a filename shown in a design-list row before it is
+/// middle-ellipsized; the panel is ~236 px wide and a row also shows the coil count.
+const ROW_FILENAME_MAX_CHARS: usize = 26;
+
 fn loaded_design_row_label(design: &LoadedJsonDesign) -> String {
     format!(
         "{}  {} coils",
-        design.info.source_name, design.info.coil_count
+        middle_ellipsize(&design.info.source_name, ROW_FILENAME_MAX_CHARS),
+        design.info.coil_count
     )
+}
+
+/// Shorten `text` to at most `max_chars` characters by replacing the middle with `…`,
+/// keeping both the head and the (file-extension-bearing) tail visible — so
+/// `MR=0.905-TF=0.34-...-Order=2.viewer.json` reads as `MR=0.905-TF=…-Order=2.json`
+/// rather than wrapping or truncating the informative tail. Counts Unicode scalar
+/// values (not bytes) so a multibyte name is never split mid-codepoint. `max_chars`
+/// below 3 falls back to a plain head truncation (no room for the ellipsis split).
+fn middle_ellipsize(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    if max_chars < 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    // Reserve one slot for the ellipsis; bias the extra character (on odd budgets)
+    // to the tail, which carries the file extension.
+    let keep = max_chars - 1;
+    let tail = keep.div_ceil(2);
+    let head = keep - tail;
+    let head_str: String = text.chars().take(head).collect();
+    let tail_str: String = if tail == 0 {
+        String::new()
+    } else {
+        text.chars().skip(total - tail).collect()
+    };
+    format!("{head_str}…{tail_str}")
 }
 
 fn design_load_target_text(
@@ -1687,6 +2344,22 @@ fn mm(value: f64) -> i64 {
     value.round() as i64
 }
 
+/// How long each progress-dots frame holds, in seconds (≈3 Hz cycle).
+const PROGRESS_DOT_PERIOD_SECS: f32 = 0.33;
+
+/// A cycling ellipsis (`""`, `"."`, `".."`, `"..."`, repeating) for the "computing"
+/// indicator, advancing one dot per [`PROGRESS_DOT_PERIOD_SECS`]. Pure over elapsed
+/// time so the cadence is unit-tested; `update_hud` runs every frame while a report
+/// is pending, so the appended dots animate.
+fn progress_dots(elapsed_secs: f32) -> &'static str {
+    match (elapsed_secs / PROGRESS_DOT_PERIOD_SECS) as i64 % 4 {
+        0 => "",
+        1 => ".",
+        2 => "..",
+        _ => "...",
+    }
+}
+
 #[derive(SystemParam)]
 struct HudParams<'w, 's> {
     clearance: Res<'w, Clearance>,
@@ -1698,40 +2371,103 @@ struct HudParams<'w, 's> {
     load_status: Res<'w, DesignLoadStatus>,
     report_status: Res<'w, ReportComputeStatus>,
     params: Res<'w, AppParams>,
-    hud: Query<'w, 's, &'static mut Text, With<HudText>>,
+    time: Res<'w, Time>,
+    hud: Query<'w, 's, &'static mut Text, HeadlineFilter>,
+    interference_text:
+        Query<'w, 's, (&'static mut Text, &'static mut TextColor), InterferenceFilter>,
+    provenance_text: Query<'w, 's, &'static mut Text, ProvenanceFilter>,
     dots: Query<'w, 's, (&'static StatusDot, &'static mut BackgroundColor)>,
+    glyphs: Query<
+        'w,
+        's,
+        (
+            &'static StatusGlyph,
+            &'static mut Text,
+            &'static mut TextColor,
+        ),
+        GlyphFilter,
+    >,
 }
 
-/// Rewrite the HUD text + recolour the three status dots from the live reports each
-/// frame. Mirrors the HTML `updateHUD`: the analytic figures drive the four lines
-/// and the dot bands, and the swept-solid `Interference` (when present) appends a
-/// "TRUE interference" block with the real coil-coil / vessel / shell gaps.
+// The HUD has four `&mut Text` queries; Bevy requires each pair be provably disjoint,
+// so every filter excludes the other three markers (the markers are one-per-entity).
+type HeadlineFilter = (
+    With<HudText>,
+    Without<HudInterferenceText>,
+    Without<HudProvenanceText>,
+    Without<StatusGlyph>,
+);
+type InterferenceFilter = (
+    With<HudInterferenceText>,
+    Without<HudText>,
+    Without<HudProvenanceText>,
+    Without<StatusGlyph>,
+);
+type ProvenanceFilter = (
+    With<HudProvenanceText>,
+    Without<HudText>,
+    Without<HudInterferenceText>,
+    Without<StatusGlyph>,
+);
+type GlyphFilter = (
+    With<StatusGlyph>,
+    Without<HudText>,
+    Without<HudInterferenceText>,
+    Without<HudProvenanceText>,
+);
+
+/// Rewrite the HUD from the live reports each frame, split into three blocks: the
+/// **headline** contract-gap lines (with the coloured status dots/glyphs beside
+/// them), the **TRUE-interference / CAD-overlay** block coloured by the worst
+/// interference severity (same red/amber/green thresholds as the dots), and the
+/// collapsible **provenance** sub-panel. Mirrors the HTML `updateHUD` figures.
 fn update_hud(mut hud_params: HudParams) {
+    write_provenance(&mut hud_params);
+
     if hud_params.coils.0.is_empty() {
-        let mut body = "No visible Boozer JSON design".to_string();
-        append_loaded_design(
-            &mut body,
-            &hud_params.loaded_design,
-            &hud_params.load_status,
-        );
-        if let Ok(mut text) = hud_params.hud.single_mut() {
-            text.0 = body;
-        }
+        set_hud_text(&mut hud_params.hud, "No visible Boozer JSON design");
+        set_interference_text(&mut hud_params.interference_text, String::new(), DIM);
         for (_, mut bg) in hud_params.dots.iter_mut() {
             bg.0 = DIM;
+        }
+        for (_, mut text, mut color) in hud_params.glyphs.iter_mut() {
+            text.0 = " ".to_string();
+            color.0 = DIM;
         }
         return;
     }
 
-    let c = &hud_params.clearance.0;
+    let headline = headline_text(&hud_params.clearance.0);
+    set_hud_text(&mut hud_params.hud, &headline);
 
+    write_interference_block(&mut hud_params);
+
+    let c = &hud_params.clearance.0;
+    // Dot bands, ported verbatim from the HTML thresholds. The contract limits are
+    // read from the live `AppParams` (SSOT) — the HTML reads `PARAMS.cc_limit_mm` /
+    // `PARAMS.coil_plasma_limit_mm`, so this tracks the active run rather than a
+    // freshly-constructed default. Each dot's `Severity` drives BOTH the dot colour
+    // and the redundant glyph beside it (colourblind-safe).
+    let params = &hud_params.params.0;
+    for (dot, mut bg) in hud_params.dots.iter_mut() {
+        bg.0 = dot_severity(dot, c, params).color();
+    }
+    for (glyph, mut text, mut color) in hud_params.glyphs.iter_mut() {
+        let severity = dot_severity(&glyph.0, c, params);
+        text.0 = severity.glyph().to_string();
+        color.0 = severity.color();
+    }
+}
+
+/// The four contract-gap headline lines for a clearance report (pure, so the layout
+/// is unit-tested). The wall line flags when the as-built frame can't fit outboard.
+fn headline_text(c: &hbt_clearance_core::ClearanceReport) -> String {
     let wall_suffix = if c.outboard_fits {
         ""
     } else {
         "  (frame can't fit outboard)"
     };
-
-    let mut body = format!(
+    format!(
         "Coil-coil (centerline)   {} mm\n\
            as-built (worst)      {} mm\n\
          Coil-wall                {} mm{}\n\
@@ -1741,13 +2477,47 @@ fn update_hud(mut hud_params: HudParams) {
         mm(c.wall_min),
         wall_suffix,
         mm(c.shell_min),
-    );
+    )
+}
 
+/// Set the headline `Text` (a no-op if the node is missing, e.g. in a headless test).
+fn set_hud_text(hud: &mut Query<&mut Text, HeadlineFilter>, body: &str) {
+    if let Ok(mut text) = hud.single_mut() {
+        text.0 = body.to_string();
+    }
+}
+
+/// Set the TRUE-interference block's text + colour.
+fn set_interference_text(
+    query: &mut Query<(&mut Text, &mut TextColor), InterferenceFilter>,
+    body: String,
+    color: Color,
+) {
+    if let Ok((mut text, mut text_color)) = query.single_mut() {
+        text.0 = body;
+        text_color.0 = color;
+    }
+}
+
+/// Build the TRUE-interference + CAD-overlay block and colour it by the worst
+/// interference severity. While a report is pending it shows the animated
+/// "computing" indicator in the neutral dim colour.
+fn write_interference_block(hud_params: &mut HudParams) {
     if hud_params.report_status.pending {
-        body.push_str("\n\nTRUE interference / CAD overlay\ncomputing...");
-    } else if let Some(itf) = &hud_params.interference.0 {
+        let body = format!(
+            "TRUE interference / CAD overlay\ncomputing{}",
+            progress_dots(hud_params.time.elapsed_secs())
+        );
+        set_interference_text(&mut hud_params.interference_text, body, DIM);
+        return;
+    }
+
+    let mut body = String::new();
+    let mut color = DIM;
+    if let Some(itf) = &hud_params.interference.0 {
+        color = interference_severity(itf, &hud_params.params.0).color();
         body.push_str(&format!(
-            "\n\nTRUE interference (swept solid)\n\
+            "TRUE interference (swept solid)\n\
              coil-coil   {} mm\n\
              vessel      {} mm\n\
              shell       {} mm",
@@ -1756,72 +2526,95 @@ fn update_hud(mut hud_params: HudParams) {
             mm(itf.shell_min_mm as f64),
         ));
     }
-
-    if !hud_params.report_status.pending {
-        if let Some(cad) = &hud_params.cad_deviation.0 {
-            match cad {
-                Ok(cad) => {
-                    body.push_str(&format!(
-                        "\n\nCAD overlay (STEP {})\n\
-                         centerline -> surface\n\
-                         mean        {} mm\n\
-                         max         {} mm ({})",
-                        hud_params.cad_info.step_exported_at_utc,
-                        mm(cad.mean_mm as f64),
-                        mm(cad.max_mm as f64),
-                        cad.max_coil,
-                    ));
-                }
-                Err(err) => {
-                    body.push_str(&format!(
-                        "\n\nCAD overlay (STEP {})\n\
-                         centerline -> surface unavailable\n\
-                         {err}",
-                        hud_params.cad_info.step_exported_at_utc,
-                    ));
-                }
-            }
+    if let Some(cad) = &hud_params.cad_deviation.0 {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        match cad {
+            Ok(cad) => body.push_str(&format!(
+                "CAD overlay (STEP {})\n\
+                 centerline -> surface\n\
+                 mean        {} mm\n\
+                 max         {} mm ({})",
+                hud_params.cad_info.step_exported_at_utc,
+                mm(cad.mean_mm as f64),
+                mm(cad.max_mm as f64),
+                cad.max_coil,
+            )),
+            Err(err) => body.push_str(&format!(
+                "CAD overlay (STEP {})\n\
+                 centerline -> surface unavailable\n\
+                 {err}",
+                hud_params.cad_info.step_exported_at_utc,
+            )),
         }
     }
+    set_interference_text(&mut hud_params.interference_text, body, color);
+}
 
+/// Build + write the collapsible provenance block from the loaded-design info.
+fn write_provenance(hud_params: &mut HudParams) {
+    let mut body = String::new();
     append_loaded_design(
         &mut body,
         &hud_params.loaded_design,
         &hud_params.load_status,
     );
-
-    if let Ok(mut text) = hud_params.hud.single_mut() {
+    if let Ok(mut text) = hud_params.provenance_text.single_mut() {
         text.0 = body;
     }
+}
 
-    // Dot bands, ported verbatim from the HTML thresholds. The contract limits are
-    // read from the live `AppParams` (SSOT) — the HTML reads `PARAMS.cc_limit_mm` /
-    // `PARAMS.coil_plasma_limit_mm`, so this tracks the active run rather than a
-    // freshly-constructed default.
-    for (dot, mut bg) in hud_params.dots.iter_mut() {
-        bg.0 = match dot {
-            StatusDot::CoilCoil => {
-                if c.cc_min < hud_params.params.0.cc_limit_mm {
-                    WARN
-                } else {
-                    OK
-                }
+/// The worst [`Severity`] over the swept-solid interference figures, against the same
+/// contract thresholds the dots use: a vessel/shell overlap (gap ≤ 0) is a `Hit`, a
+/// coil-coil gap under the contract limit is a `Near`, otherwise `Ok`. Colours the
+/// TRUE-interference HUD block so it reads at a glance, not just as raw mm.
+fn interference_severity(
+    itf: &hbt_clearance_core::InterferenceReport,
+    params: &hbt_clearance_core::Params,
+) -> Severity {
+    if itf.vessel_min_mm <= 0.0 || itf.shell_min_mm <= 0.0 || itf.cc_min_mm <= 0.0 {
+        Severity::Hit
+    } else if (itf.cc_min_mm as f64) < params.cc_limit_mm {
+        Severity::Near
+    } else {
+        Severity::Ok
+    }
+}
+
+/// The [`Severity`] a HUD status dot reflects, from the HTML threshold bands (ported
+/// verbatim): coil-coil under its limit is a near-caution; the wall not fitting is a
+/// hit; the shell under its plasma limit is a hit, else it stays a near-caution (the
+/// shell is a circular-plasma proxy, never declared fully clear). Pure over the
+/// clearance figure + the live contract limits, so the dot colour and its glyph stay
+/// in lockstep (both call this).
+fn dot_severity(
+    dot: &StatusDot,
+    c: &hbt_clearance_core::ClearanceReport,
+    params: &hbt_clearance_core::Params,
+) -> Severity {
+    match dot {
+        StatusDot::CoilCoil => {
+            if c.cc_min < params.cc_limit_mm {
+                Severity::Near
+            } else {
+                Severity::Ok
             }
-            StatusDot::Wall => {
-                if c.outboard_fits {
-                    OK
-                } else {
-                    BAD
-                }
+        }
+        StatusDot::Wall => {
+            if c.outboard_fits {
+                Severity::Ok
+            } else {
+                Severity::Hit
             }
-            StatusDot::Shell => {
-                if c.shell_min < hud_params.params.0.coil_plasma_limit_mm {
-                    BAD
-                } else {
-                    WARN
-                }
+        }
+        StatusDot::Shell => {
+            if c.shell_min < params.coil_plasma_limit_mm {
+                Severity::Hit
+            } else {
+                Severity::Near
             }
-        };
+        }
     }
 }
 
@@ -1886,6 +2679,232 @@ fn pass_fail(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hbt_clearance_core::{
+        ClearanceReport, CoilSet, Contact, HardwareTargetContact, HardwareViolation,
+        InterferenceReport, Params,
+    };
+
+    /// A design with a given id whose single coil id maps it to `json{id+1}:` in the
+    /// scene-id scheme the violation rollup parses.
+    fn design(id: LoadedDesignId, name: &str) -> LoadedJsonDesign {
+        LoadedJsonDesign {
+            id,
+            visible: true,
+            info: LoadedDesignInfo::csv(name, 1),
+            params: Params::default(),
+            coils: CoilSet::default(),
+        }
+    }
+
+    /// A hardware report flagging `json{design_id+1}:coil` at the given severity.
+    fn violation(design_id: LoadedDesignId, severity: HardwareSeverity) -> HardwareViolation {
+        let overlapping = severity == HardwareSeverity::Hit;
+        HardwareViolation {
+            coil: crate::state::scene_coil_id(design_id, "c"),
+            targets: match severity {
+                HardwareSeverity::Clear => Vec::new(),
+                _ => vec![HardwareTargetContact {
+                    target_key: "vessel".to_string(),
+                    target_label: "Vacuum vessel".to_string(),
+                    contact: Contact {
+                        gap_mm: if overlapping { 0.0 } else { 3.0 },
+                        witness: None,
+                        overlapping,
+                    },
+                    severity,
+                    marker: None,
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn design_list_sorts_worst_violation_first_keeping_load_order_in_ties() {
+        // Load order: clear, hit, near, hit. After a report, the list must surface
+        // the two hits first (in their load order), then the near, then the clear.
+        let designs = vec![
+            design(0, "clear"),
+            design(1, "hit-a"),
+            design(2, "near"),
+            design(3, "hit-b"),
+        ];
+        let hardware = HardwareContacts(Some(vec![
+            violation(0, HardwareSeverity::Clear),
+            violation(1, HardwareSeverity::Hit),
+            violation(2, HardwareSeverity::Near),
+            violation(3, HardwareSeverity::Hit),
+        ]));
+
+        let order: Vec<&str> = sort_designs_by_severity(&designs, &hardware)
+            .iter()
+            .map(|d| d.info.source_name.as_str())
+            .collect();
+        // Hits first (stable: hit-a before hit-b), then near, then clear.
+        assert_eq!(order, vec!["hit-a", "hit-b", "near", "clear"]);
+    }
+
+    #[test]
+    fn design_sort_rank_orders_hit_above_near_above_clear() {
+        assert!(
+            design_sort_rank(DesignBadge::Hit { coils: 1 })
+                > design_sort_rank(DesignBadge::Near { coils: 1 })
+        );
+        assert!(
+            design_sort_rank(DesignBadge::Near { coils: 1 }) > design_sort_rank(DesignBadge::Clear)
+        );
+        assert!(design_sort_rank(DesignBadge::Clear) > design_sort_rank(DesignBadge::Checking));
+        assert!(design_sort_rank(DesignBadge::Checking) > design_sort_rank(DesignBadge::Hidden));
+    }
+
+    #[test]
+    fn middle_ellipsize_keeps_head_and_extension_tail() {
+        // A long viewer-sidecar filename is shortened in the middle, keeping the
+        // informative head and the `.json` tail; never longer than the budget.
+        let name = "MR=0.905-TF=0.34-LW=0.0005-Order=2.viewer.json";
+        let short = middle_ellipsize(name, 26);
+        assert!(short.chars().count() <= 26, "got {short:?}");
+        assert!(short.contains('…'));
+        assert!(short.starts_with("MR=0.905"), "head preserved: {short:?}");
+        assert!(
+            short.ends_with(".json"),
+            "extension tail preserved: {short:?}"
+        );
+    }
+
+    #[test]
+    fn middle_ellipsize_leaves_short_names_untouched_and_never_splits_codepoints() {
+        // Within budget: returned verbatim.
+        assert_eq!(middle_ellipsize("coils.csv", 26), "coils.csv");
+        // A multibyte name is counted by scalar values, so it is never split mid-char
+        // and the result is valid UTF-8 of the expected length.
+        let multibyte = "αβγδεζηθικλμνξοπρστυφχψω";
+        let short = middle_ellipsize(multibyte, 7);
+        assert_eq!(short.chars().count(), 7);
+        assert!(short.contains('…'));
+    }
+
+    #[test]
+    fn empty_design_list_names_the_bundled_default() {
+        // The honest empty state: no JSON design loaded means the bundled sample is
+        // what's on screen, so the list says so rather than claiming emptiness.
+        assert_eq!(
+            crate::state::BUNDLED_DEFAULT_SOURCE_NAME,
+            "Bundled sample_coils.csv (default)"
+        );
+    }
+
+    // The scroll-vs-zoom mutual exclusion is enforced by two real systems: the camera
+    // half (`gate_camera_over_ui`) is exercised by a live-`App` test in `camera.rs`;
+    // the scroll-math half is covered by `clamp_scroll_y`/`scroll_offset_*` below.
+
+    #[test]
+    fn clamp_scroll_y_pins_to_the_scrollable_range() {
+        // Content taller than the viewport scrolls within [0, content - viewport];
+        // a delta past either end clamps, never overshooting.
+        let viewport = 100.0;
+        let content = 250.0; // max offset 150
+        assert_eq!(clamp_scroll_y(0.0, 40.0, viewport, content), 40.0);
+        assert_eq!(clamp_scroll_y(140.0, 40.0, viewport, content), 150.0); // clamps high
+        assert_eq!(clamp_scroll_y(10.0, -40.0, viewport, content), 0.0); // clamps low
+                                                                         // Content shorter than the viewport never scrolls (max offset is 0).
+        assert_eq!(clamp_scroll_y(0.0, 40.0, 100.0, 60.0), 0.0);
+    }
+
+    #[test]
+    fn scroll_offset_is_unit_aware_and_inverts_wheel_direction() {
+        // Wheel up (positive y) scrolls content toward the top (negative offset);
+        // line deltas scale by the row height, pixel (trackpad) deltas pass through.
+        let line_up = AccumulatedMouseScroll {
+            unit: MouseScrollUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+        };
+        assert_eq!(scroll_offset_pixels(&line_up), -SCROLL_LINE_HEIGHT);
+        let pixel_down = AccumulatedMouseScroll {
+            unit: MouseScrollUnit::Pixel,
+            delta: Vec2::new(0.0, -12.0),
+        };
+        assert_eq!(scroll_offset_pixels(&pixel_down), 12.0);
+    }
+
+    #[test]
+    fn progress_dots_cycle_through_four_frames() {
+        // The "computing" indicator cycles "" → "." → ".." → "..." with time.
+        assert_eq!(progress_dots(0.0), "");
+        assert_eq!(progress_dots(PROGRESS_DOT_PERIOD_SECS * 1.5), ".");
+        assert_eq!(progress_dots(PROGRESS_DOT_PERIOD_SECS * 2.5), "..");
+        assert_eq!(progress_dots(PROGRESS_DOT_PERIOD_SECS * 3.5), "...");
+        // Wraps back to empty on the fourth boundary.
+        assert_eq!(progress_dots(PROGRESS_DOT_PERIOD_SECS * 4.5), "");
+    }
+
+    #[test]
+    fn interference_severity_uses_the_same_thresholds_as_the_dots() {
+        let params = Params::default();
+        let mut itf = InterferenceReport {
+            coil_coil: Vec::new(),
+            coil_vessel: Vec::new(),
+            coil_shell: Vec::new(),
+            cc_min_mm: 100.0,
+            cc_min_pair: [String::new(), String::new()],
+            vessel_min_mm: 100.0,
+            shell_min_mm: 100.0,
+        };
+        assert_eq!(interference_severity(&itf, &params), Severity::Ok);
+        // Coil-coil under the contract limit is a caution.
+        itf.cc_min_mm = (params.cc_limit_mm as f32) - 1.0;
+        assert_eq!(interference_severity(&itf, &params), Severity::Near);
+        // Any real overlap (gap ≤ 0) is a hit.
+        itf.vessel_min_mm = 0.0;
+        assert_eq!(interference_severity(&itf, &params), Severity::Hit);
+    }
+
+    /// A clearance report with explicit figures, for the headline-text test.
+    fn clearance(cc_min: f64, outboard_fits: bool) -> ClearanceReport {
+        ClearanceReport {
+            per: Vec::new(),
+            cc_min,
+            cc_pair: [String::new(), String::new()],
+            cc_loc: None,
+            cc_asbuilt: cc_min - 5.0,
+            wall_min: 30.0,
+            outboard_fits,
+            shell_min: 20.0,
+            shell_asbuilt: 15.0,
+        }
+    }
+
+    #[test]
+    fn headline_text_flags_outboard_misfit() {
+        let fits = headline_text(&clearance(50.0, true));
+        assert!(fits.contains("Coil-coil (centerline)   50 mm"));
+        assert!(!fits.contains("can't fit outboard"));
+        let misfit = headline_text(&clearance(50.0, false));
+        assert!(misfit.contains("can't fit outboard"));
+    }
+
+    #[test]
+    fn violation_toggle_maps_each_control_to_its_own_field() {
+        for toggle in [
+            ViolationToggle::IsolateHits,
+            ViolationToggle::NearMisses,
+            ViolationToggle::ViolationsOnly,
+        ] {
+            let mut filter = ViolationFilter::default();
+            assert!(!toggle.is_on(&filter));
+            toggle.flip(&mut filter);
+            assert!(toggle.is_on(&filter), "{:?} should read back on", toggle);
+            // Flipping one control must not move the other two.
+            let others_set = [
+                ViolationToggle::IsolateHits,
+                ViolationToggle::NearMisses,
+                ViolationToggle::ViolationsOnly,
+            ]
+            .into_iter()
+            .filter(|t| *t != toggle)
+            .any(|t| t.is_on(&filter));
+            assert!(!others_set, "{:?} leaked into another field", toggle);
+        }
+    }
 
     #[test]
     fn design_load_target_default_names_supported_inputs() {

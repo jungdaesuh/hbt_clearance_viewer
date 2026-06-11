@@ -17,6 +17,7 @@ path = "src/main.rs"
 # Default features include the WebGL2 backend (kept for the eventual wasm build);
 # webgpu is intentionally NOT enabled.
 bevy = { workspace = true }
+bevy_editor_cam = "0.8"
 hbt-clearance-core = { path = "../core" }
 rfd = "0.17.2"
 serde = { workspace = true }

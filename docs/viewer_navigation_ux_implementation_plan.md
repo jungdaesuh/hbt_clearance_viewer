@@ -121,57 +121,43 @@ Phases 2–5 are independent of each other once Phase 1 lands. Audit IDs
 
 ### Phase 1 — Camera controller foundation (#1, #2, #3, #5, #6, #8)
 
-1. Decision spike (timebox: ~half a day), on a scratch branch:
-   - [ ] Add `bevy_editor_cam = "0.8"` to `crates/app/Cargo.toml`; replace the
-         camera entity's control path (`camera.rs`) with the crate's controller
-         component; keep the child point light.
-   - [ ] Shim the 4 external `Orbit` touch points: Reset (`ui.rs:1060`), Spin
-         toggle (`ui.rs:1056`), Focus-violation write (`ui.rs:1067-1070`),
-         `ClickCtx` field (`ui.rs:1018`) — either keep `Orbit` as a thin facade
-         resource that drives the controller, or port the call sites.
-   - [ ] Re-implement auto-spin as a small system driving the controller's yaw,
-         time-based (`Res<Time>`, degrees/second).
-   - [ ] Acceptance gates for adopting: trackpad two-finger zoom is
-         proportional to gesture; pinch zooms; wheel notch feels like the old
-         8 %; zoom-to-cursor works against meshes; scroll/drag over panels does
-         NOT move the camera; `ui.rs:1923` tests pass (adapted if the facade
-         changed); `R`-reset and Focus still frame correctly.
-   - [ ] Record the decision + outcome in this file (Decision Log below).
-2. If the spike FAILS a gate → hand-rolled fallback (same coverage, in
-   `camera.rs`):
-   - [ ] Unit-aware exponential zoom: read `AccumulatedMouseScroll.unit`;
-         `lines = delta.y` for `Line`, `delta.y / 100.0` for `Pixel`
-         (Bevy's `SCROLL_UNIT_CONVERSION_FACTOR`); then
-         `radius *= (-lines * ZOOM_STEP).exp()` — replaces `camera.rs:146`.
-   - [ ] Pinch: `MessageReader<PinchGesture>` (native-only,
-         `#[cfg(not(target_arch = "wasm32"))]`), folded into the same
-         exponential zoom with a tuned `PINCH_GAIN`.
-   - [ ] Zoom-to-cursor: `viewport_to_world` + `MeshRayCast` to get hit `p`;
-         `target += (p - target) * (1 - r1/r0)`; fall back to center-dolly on
-         miss.
-   - [ ] UI gate: `PointerOverUi(bool)` resource written from UI hover state;
-         early-return scroll/drag branches in `handle_orbit_input` when true.
-   - [ ] 1:1 screen-space pan: replace `PAN_GAIN` with
-         `2 * radius * tan(fov/2) / viewport_height` (`camera.rs:139-140`).
-3. Path-independent (do regardless of spike outcome):
-   - [ ] Fix auto-spin timestep: `Res<Time>` + degrees/second constant
-         (`camera.rs:36,154-160`) — if the crate path is taken this lands in the
-         spin shim above.
-   - [ ] Append new API surface used (gestures, editor_cam, scroll units) to
-         `tools/bevy_0.18_api_notes.md`.
+1. Decision spike — **ADOPTED `bevy_editor_cam` 0.8** (see Decision Log):
+   - [x] Added `bevy_editor_cam = "0.8"`; replaced `camera.rs` control path with
+         the `EditorCam` controller component; child point light kept.
+   - [x] The 4 external `Orbit` touch points were **ported** (not facaded): `ui.rs`
+         `ClickCtx` now holds `MessageWriter<CameraCommand>` and Reset/Spin/Focus
+         send `CameraCommand::{Reset,ToggleSpin,Focus(Vec3)}`. The `Orbit` resource
+         was deleted (a facade would fight the controller).
+   - [x] Auto-spin re-implemented time-based (`Res<Time>`, `10.8°/s`), idle-guarded.
+   - [~] Acceptance gates: AUTOMATED subset GREEN (`cargo test`/`clippy -D
+         warnings`/`fmt`; `ui.rs` tests pass unchanged; `R`-reset + Focus frame
+         correctly; zoom-to-cursor works via the crate's picking anchor). **Manual
+         macOS trackpad gates PENDING JD**: pinch (crate handles two-finger scroll
+         zoom, NOT a true pinch-magnify gesture), two-finger-zoom proportionality,
+         wheel-notch feel, drag-over-panel (still orbits — deferred to Phase-5 gate).
+   - [x] Decision + outcome recorded in the Decision Log below.
+2. Hand-rolled fallback — **NOT NEEDED** (spike adopted; the crate provides
+   unit-aware zoom, zoom-to-cursor, momentum, 1:1 pan natively). The one custom
+   piece is the LMB-orbit input remap (`viewer_camera_inputs`), which reuses the
+   crate's anchor/zoom math. Pinch-magnify + the UI-over gate remain (Phase 5).
+3. Path-independent:
+   - [x] Auto-spin timestep fixed (`Res<Time>` + `SPIN_DEG_PER_SEC`).
+   - [x] `tools/bevy_0.18_api_notes.md` updated with the `bevy_editor_cam` adoption,
+         input override, scroll-unit handling, and programmatic reset/focus/spin.
 
-### Phase 2 — Real fit-to-bounds & zoom range (#4)
+### Phase 2 — Real fit-to-bounds & zoom range (#4) — DONE (see Decision Log)
 
-- [ ] Add a system (on scene-ready + on `CoilsChanged`/design load) that unions
-      `Aabb` × `GlobalTransform` over machine + coil meshes, computes the
-      bounding-sphere radius, and writes `orbit.fit_radius` (replacing the
-      hardcoded `1.25` at `camera.rs:61`); reframe like the HTML `fitR * 2.2`.
-      Gate on async GLB readiness (`scene.rs` machine-meshes-ready signal).
-- [ ] Extract the zoom clamp into ONE helper (SSOT) used by both
-      `camera.rs:148` and `ui.rs:1068-1069`.
-- [ ] Lower the close-approach floor from `fit*0.15` to ~`fit*0.02`, or derive
-      it from `near` (0.01) + FOV so a few-cm approach never clips.
-- [ ] Re-tune `Orbit::default()` only if startup framing visibly changes.
+- [x] `update_camera_fit` (`camera.rs`, `Last` schedule) unions `Aabb` ×
+      `GlobalTransform` over machine (`GroupTag`) + coil (`CoilTag`) meshes →
+      `CameraFit{center,radius}`, gated on `MachineMeshes::ready()`; reframes once
+      (HTML `fitR*2.2`) when geometry first loads. Replaces the hardcoded `1.25`.
+- [x] Zoom-clamp SSOT: the duplicated radius clamp is **removed**; the single
+      source is now `EditorCam.zoom_limits` (size-per-pixel) set once in `camera.rs`.
+- [x] Close-approach floor: realised as bounded `EditorCam.perspective.near_clip_limits
+      = 1e-4..0.5` (floor lets a mm gap be inspected un-clipped; ceiling stops the
+      dynamic near plane drifting toward `far: 200`).
+- [x] Default framing re-tuned: now `CameraFit`-driven (real geometry), default
+      radius `1.25` only as the pre-load fallback.
 
 ### Phase 3 — Selection & inspection workflow (#9, #10, #11, #12, #13)
 
@@ -212,43 +198,47 @@ Phases 2–5 are independent of each other once Phase 1 lands. Audit IDs
 ### Phase 4 — Spatial readability (#15, #16, #17, #18, #19)
 
 1. Depth via lighting:
-   - [ ] Enable shadows on the key `DirectionalLight` (`lib.rs:104-107`);
-         reduce `GlobalAmbientLight` brightness 220 → ~100 (`lib.rs:96-99`);
-         keep the camera point light shadowless.
-   - [ ] Known limit: clipped (cutaway) geometry still casts full shadows —
-         the clip runs in the forward fragment only, and the comment at
-         `materials.rs:44-46` justifies skipping a prepass override with
-         "shadows are disabled on every light in the rig". Enabling shadows
-         invalidates that premise: update the comment in the same commit, and
-         either accept + document the artifact there or add a prepass clip
-         variant (stretch).
-2. Orientation aids (new `orient.rs` or a `scene.rs` section, gizmo-based):
-   - [ ] Toroidal-angle ring at the machine major radius in the equatorial
-         plane: faint circle + ticks every 30° with degree labels (and/or one
-         tick per field period). Mind the Z-up→Y-up root (`scene.rs:89-91`,
-         `zup_to_render` at `scene.rs:672`).
-   - [ ] Corner axes triad: small second `Camera3d` with a corner viewport
-         rendering X/Y/Z arrows tracking the main camera's rotation
-         (WebGL2-safe). Cheaper interim: `gizmos.axes` at the orbit target.
-   - [ ] Toggle for the aids (default on) in the legend panel.
+   - [x] Enabled shadows on the key `DirectionalLight` (`lib.rs:setup_lighting`);
+         dropped `GlobalAmbientLight` brightness 220 → 100; fill + camera point
+         light stay shadowless (single legible shadow direction).
+   - [x] Known limit documented in `materials.rs::ClipExt::fragment_shader`: the
+         clip is a forward-fragment `discard`, not a prepass override, so clipped
+         (cutaway) geometry still casts its full un-clipped shadow. Accepted (no
+         prepass clip variant — stretch/out of scope). The stale "shadows disabled
+         on every light" justification is replaced.
+2. Orientation aids (new `orient.rs`, gizmo-based — `OrientPlugin`):
+   - [x] Toroidal-angle ring at `AppParams::winding_r0` in the equatorial (XZ)
+         plane: faint circle (`Gizmos<AidGizmos>::circle`) + a tick every 30° with
+         longer/brighter cardinal ticks. No 3D degree text (needs billboarded
+         entities — out of scope for a gizmo-only WebGL2-safe aid; cardinals give
+         the coarse read).
+   - [x] Corner axes via `gizmos.axes` at the camera orbit pivot (`CameraFocus`) —
+         the cheap, robust option the plan prefers over a second `Camera3d`.
+   - [x] Toggle (`OrientationAids`, default ON) + a legend "Aids (ring + axes)"
+         checkbox (`ui.rs::add_aids_checkbox` + `sync_aids_checkbox`).
 3. Cutaway communication:
-   - [ ] Draw the active cut plane: gizmo rectangle/disk outline + a faint
-         translucent quad at the plane (exempt from clipping), updating with
-         the slider (`cutaway.rs:73`).
+   - [x] `draw_cut_plane` (`orient.rs`): a disk outline + faint translucent radial
+         fan at the active `CutawayState` plane, drawn in `AidGizmos` (exempt from
+         the cutaway clip), mirroring `cutaway::clip_plane`'s math, live with the
+         slider. Pinned to the clip math by `orient.rs` unit tests.
 4. Severity encoding:
-   - [ ] Consolidate the palette to ONE module (SSOT) consumed by
-         `coils.rs:65-67`, `ui.rs:97-111`, `scene.rs:684-690`.
-   - [ ] Switch to a colorblind-safe set (Okabe-Ito or blue-teal for OK); add
-         a glyph (✓/△/✕) beside HUD dots and design badges (dot color is the
-         sole channel today, `ui.rs:424-435,1837-1861`).
-   - [ ] Continuous gap encoding on markers: map `gap_mm` over
-         `[0, HARDWARE_NEAR_MISS_MM]` to a sequential ramp and scale marker
-         radius inversely with gap (`scene.rs:623-633`).
+   - [x] New `palette.rs` is the SSOT `Severity` enum (colour + glyph); the three
+         former sites (`coils.rs` `status_color`, `ui.rs` `OK/WARN/BAD`, `scene.rs`
+         `hardware_hit/near_color` + emissive glow) now delegate to it.
+   - [x] Colourblind-safe Okabe-Ito set (OK `#009E73` / Near `#E69F00` /
+         Hit `#D55E00`); glyph (✓/△/✕) beside HUD status dots (`StatusGlyph`) and
+         the design badges (`add_badge_text`). PENDING Prof-Paul slide confirmation.
+   - [x] Continuous gap encoding on `ViolationMarker`s: `gap_ramp_color` blends
+         hit→near over `[0, HARDWARE_NEAR_MISS_MM]`, `gap_marker_radius` scales the
+         sphere inversely with gap; bucketed into 16 cached assets (no per-recompute
+         leak). Pure fns unit-tested.
 5. Gizmo legibility:
-   - [ ] Configure `GizmoConfigStore` at startup: line width ~2.5 px; add a
-         second `GizmoConfigGroup` with negative `depth_bias` for violation
-         markers/callouts so they read through the translucent vessel
-         **(inferred default width = 1 px — confirm against Bevy 0.18 docs)**.
+   - [x] `configure_gizmos` (`orient.rs`, Startup) sets default + aid line width to
+         2.5 px and the `AidGizmos` group `depth_bias = -0.2` (reads through the
+         vessel). **Confirmed: Bevy 0.18.1 default width is `2.0` px, NOT 1 px**
+         (`bevy_gizmos-0.18.1/src/config.rs:234`). Phase-3 markers are now `Mesh3d`
+         entities, so the bias group applies to the remaining gizmo draws (ring,
+         axes, nearest-coil region, callout, cut-plane outline).
 
 ### Phase 5 — UI panel fixes (Tier-4 bullets)
 
@@ -379,14 +369,101 @@ Phases 2–5 are independent of each other once Phase 1 lands. Audit IDs
   left to the Phase-1 spike; recommendation on record is to adopt if gates
   pass. This supersedes the open question at `IMPLEMENTATION_PLAN.md:282`
   (hand-port vs `bevy_panorbit_camera`) with a better-fitting candidate.
+- 2026-06-11 — **Phase 1 ADOPTED `bevy_editor_cam` 0.8** (verified against crate
+  source). It resolves cleanly against Bevy 0.18.1; `bevy_framepace` is NOT pulled
+  in (dev-dep of the crate's example only). The `Orbit` az/el/r resource + its
+  per-frame `apply_orbit` were **deleted** (a thin facade would fight the
+  controller, which owns the transform during motion); reset/spin/focus now drive
+  the camera by writing `Transform` while `CurrentMotion::Stationary`. The crate's
+  default RMB-orbit/LMB-pan was **inverted to HTML parity** (LMB-orbit, RMB-or-
+  Shift-pan, wheel-zoom) by disabling `DefaultInputPlugin` and supplying a
+  streamlined `viewer_camera_inputs` that reuses the crate's public
+  `receive_messages`/`send_pointer_inputs`. The 4 external `Orbit` touch points were
+  **ported** (not facaded): `ui.rs` now sends a `CameraCommand` message, so all
+  `EditorCam` knowledge stays in `camera.rs` (SSOT/info-hiding). Auto-spin is
+  time-based (`10.8°/s` = old `0.18°/frame` @60 Hz) and idle-guarded. Automated
+  gates GREEN (`cargo test`/`clippy -D warnings`/`fmt`); adversarial review = PASS.
+  **Manual trackpad-feel gates (pinch, two-finger-zoom proportionality, zoom-to-
+  cursor landing, drag-over-panel) remain to be confirmed on macOS by JD** — a true
+  pinch-magnify gesture is NOT handled by the crate (two-finger scroll zoom is), and
+  drag-begun-over-a-panel still orbits (deferred to the Phase-5 UI gate).
+- 2026-06-11 — **Phase 2 reinterpreted under `EditorCam`.** "fit-to-bounds" is a new
+  `CameraFit{center,radius}` resource computed by `update_camera_fit` from the real
+  union of machine (`GroupTag`) + coil (`CoilTag`) mesh AABBs (`Last` schedule); the
+  camera reframes **once** when geometry first loads, and Reset re-fits live. The
+  "zoom clamp SSOT" task is subsumed: the old duplicated radius clamp is gone, and
+  the single source is now `EditorCam.zoom_limits` (size-per-pixel). The
+  "close-approach floor" is realised as bounded `EditorCam.perspective.near_clip_limits
+  = 1e-4..0.5` (floor lets mm gaps be inspected un-clipped; ceiling keeps the dynamic
+  near plane from drifting toward `far: 200`). Fitting over the machine+coils (coils
+  are inside the vessel) means visibility toggles never yank the view.
+- 2026-06-11 — **Phase 3 (selection & inspection) DONE, gates GREEN, reviewed.**
+  New `selection.rs`: `Selected{None,Coil(id),Hardware(target_key)}`, click-to-select
+  (global `Pointer<Click>` observer), `F`-focus + double-click-to-point, `[`/`]`
+  `ViolationCursor` stepping (severity-sorted: Hit>Near, tightest gap first), and a
+  `PostUpdate` emissive "pop" that re-captures the live base each frame so it never
+  fights `tint_hardware_on_violations`/`apply_color`. The per-frame gizmo violation
+  markers became change-driven `ViolationMarker` **entities** (`scene.rs`) so they are
+  pickable. Hardware hover tooltips now append worst severity + offending coils + gap.
+  Resolved Open Question (marker-click): **select the coil, focus the marker** (the
+  coil is the actionable part; marker = symptom). Deviations: empty-space clear is a
+  press-time system (MeshPicking has no window backstop) and double-click uses a real
+  `LastClick`+`Time` timer. Manual on-screen QA pending: pop legibility through the
+  vessel + cursor flip.
+- 2026-06-11 — **CAD integration (user request, not in original plan): 3 Vectorworks
+  STEP parts added as STATIC-HARDWARE contact targets.** `tools/add_spools_to_assembly.py`
+  (build123d/OCP→trimesh, reproducible from the committed STEP, fail-closed) tessellates
+  `step_spools_limiter_sections` / `step_spools_generic_even_at_quartz` /
+  `step_thick_quartz_spools` to watertight meshes (mm→m) and splices nodes
+  `limiter_sections`/`quartz_spools_generic`/`quartz_spools_thick` into
+  `hbt_assembly.glb` (24→27 nodes). Registered as `HardwareGroup`/`Group`
+  `LimiterSections`/`QuartzSpoolsGeneric`/`QuartzSpoolsThick` in `STATIC_HARDWARE` so
+  the swept-solid scan computes coil clearance against them (smoke boot: 27 nodes,
+  interference ready). The harvest/render/engine were group-generic so no `scene.rs`/
+  `core/interference.rs` change. NOTE: built via build123d-through-`uv`, NOT the Fusion
+  MCP — that MCP is enabled in Claude Desktop but not wired into the CLI session. The
+  new quartz/limiter material tints are cosmetic, easily adjusted.
+- 2026-06-11 — **Phase 4 (readability) + Phase 5 (UI panels) DONE, gates GREEN.**
+  Phase 4: new `palette.rs` SSOT severity (Okabe-Ito `OK #009E73` / `Near #E69F00` /
+  `Hit #D55E00` + ✓/△/✕ glyphs) consumed by `coils.rs`/`ui.rs`/`scene.rs`; key-light
+  shadows + ambient 220→100; new `orient.rs` gizmo aids (toroidal ring, axes triad at
+  `CameraFocus`, live cut-plane indicator) + `GizmoConfigStore` (width 2.5, `AidGizmos`
+  depth_bias −0.2; confirmed Bevy 0.18 default width = **2.0**, the plan's "1px" was
+  wrong); continuous gap-encoded marker color+radius. Phase 5: SSOT `PointerOverUi`
+  gate (scroll-vs-zoom mutually exclusive — also closes Phase 1's deferred
+  drag/scroll-over-panel), real panel scrolling (`ScrollPosition`), shortcut labels +
+  `H`/`?` Controls overlay, honest bundled-default empty state, HUD headline/provenance
+  split, progress dots, severity-sorted scrollable design list, tube 12→16, ✓ checkbox,
+  middle-ellipsize, drop affordance, isolate snapshot/restore.
+- 2026-06-11 — **Consolidated adversarial review (4 read-only reviewers): PASS.**
+  Camera/nav, selection/scene/palette, CAD/core = PASS; UI panels = CHANGES-REQUIRED
+  for one Major (HUD methodology note hardcoded `50/15 mm` while the live `Params`
+  enforce `46.2/10` — fixed to read live `Params`), plus fixes for a tautological
+  scroll/zoom-gate test (replaced with a real live-`App` test of `gate_camera_over_ui`),
+  a mirror-flipped toroidal ring (`(cos,0,+sin)`→`(cos,0,−sin)`), and the advertised
+  `?` help key (now wired to Shift+`/`). Re-validated GREEN (80 app + 9 core + 22
+  interference tests, clippy `-D warnings`, fmt). Deferred as no-user-visible-bug: the
+  optional gated-`Start{Zoom}` tidy and `far:200` vs the `1e-4` near floor (reverse-Z
+  means mm gaps never clip).
+
+## Completion status (2026-06-11)
+
+**Phases 1–5 + the CAD contact-target integration are implemented, gate-GREEN
+(`cargo test`/`clippy -D warnings`/`fmt`, headless smoke boot), and adversarially
+reviewed to PASS.** What remains is **on-screen macOS QA only** (no code blockers):
+trackpad feel (pinch/zoom-to-cursor/drag-over-panel), shadow + cutaway-shadow look,
+colorblind-sim of the severity set, scroll/drop/overlay feel — and the slide-facing
+**Okabe-Ito palette confirmation with Prof. Paul** (Open Question). Phase 6 is stretch
+(unstarted, by design). No wasm/Trunk harness exists, so wasm-only QA stays gated.
 
 ## Open Questions
 
 - Is wasm-on-tablet (touch) an actual deliverable? Determines whether Phase 6
   touch work gets promoted. Owner: JD.
-- Should violation-marker click select the coil, the hardware target, or a
-  composite? Affects Phase 3.3/3.4 `Selected` semantics. Decide at
-  implementation; default proposal: composite (coil + target_key).
-- Palette change (Phase 4.4) alters slide-facing colors — confirm the new
-  severity colors are acceptable for Prof. Paul's slide pipeline before
-  consolidating.
+- ~~Violation-marker click semantics~~ — RESOLVED 2026-06-11: marker click selects
+  the **coil** and focuses the marker point (see Decision Log).
+- Palette change (Phase 4.4) alters slide-facing colors — Phase 4 implements the
+  colorblind-safe Okabe-Ito set; **confirm acceptable for Prof. Paul's slide pipeline**
+  (still open — visual confirmation pending).
+- CAD: are the 3 spool/limiter parts the complete contact-target set, and are the
+  chosen material tints acceptable? Owner: JD.

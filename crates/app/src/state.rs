@@ -14,6 +14,7 @@ use hbt_clearance_core::{
     HardwareGroup, HardwareSeverity, HardwareViolation, InterferenceReport, MachineShapes, Params,
 };
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Installs the shared resources at startup: default `Params` (overlaid by the
@@ -32,6 +33,7 @@ impl Plugin for StatePlugin {
             .init_resource::<MachineMeshes>()
             .init_resource::<Interference>()
             .init_resource::<HardwareContacts>()
+            .init_resource::<ViolationFilter>()
             .init_resource::<CadDeviation>()
             .init_resource::<ReportComputeStatus>()
             .init_resource::<LoadedJsonDesigns>()
@@ -145,6 +147,23 @@ pub struct Interference(pub Option<InterferenceReport>);
 #[derive(Resource, Debug, Clone, Default)]
 pub struct HardwareContacts(pub Option<Vec<HardwareViolation>>);
 
+/// Display options for the hardware-violation overlay — the single source of truth
+/// for the three tools-panel toggles:
+/// - `show_violations_only`: filter the loaded-design list to designs in violation
+///   (the panel only; scene geometry is unaffected).
+/// - `show_near_misses`: tint hardware and draw markers for near-misses (within the
+///   `HARDWARE_NEAR_MISS_MM` band) as well as hits. Off by default, so only true
+///   overlaps (`Hit`) are highlighted.
+/// - `isolate_hits`: hide every coil and hardware group that is not part of an
+///   actual overlap, spotlighting the offending coils and the parts they touch. A
+///   transient override — leaving isolate restores groups to their default visibility.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViolationFilter {
+    pub show_violations_only: bool,
+    pub show_near_misses: bool,
+    pub isolate_hits: bool,
+}
+
 /// Centerline-to-CAD STEP surface deviation for the current coils. `None` until
 /// the CAD banana GLB is loaded and harvested for the current coil set.
 #[derive(Resource, Debug, Clone, Default)]
@@ -184,11 +203,18 @@ pub struct LoadedDesignInfo {
     pub validation_max_mm: Option<f64>,
 }
 
+/// HUD/list label for the boot state, where no design has been loaded and the
+/// viewer is showing the bundled `sample_coils.csv`. Honest empty state: the
+/// viewer is never truly empty (the sample dataset is always present), so the
+/// "nothing loaded" sentinel names the default rather than claiming emptiness.
+pub const BUNDLED_DEFAULT_SOURCE_NAME: &str = "Bundled sample_coils.csv (default)";
+
 impl LoadedDesignInfo {
+    /// The boot / no-design-loaded state: the bundled sample dataset is showing.
     pub fn none() -> Self {
         Self {
-            source_name: "No Boozer JSON loaded".to_string(),
-            source_kind: "none".to_string(),
+            source_name: BUNDLED_DEFAULT_SOURCE_NAME.to_string(),
+            source_kind: "bundled_default".to_string(),
             coil_count: 0,
             mesh_triangle_count: 0,
             contract_family: None,
@@ -385,6 +411,35 @@ pub fn design_violation_summary(
     })
 }
 
+/// Scene coil ids (`json{N}:…`) the latest report flags as overlapping hardware
+/// (`HardwareSeverity::Hit`). Empty while no report has run. Drives hit-isolation:
+/// only these coils stay visible when [`ViolationFilter::isolate_hits`] is set.
+pub fn hit_coil_ids(hardware: &HardwareContacts) -> BTreeSet<String> {
+    let Some(contacts) = hardware.0.as_ref() else {
+        return BTreeSet::new();
+    };
+    contacts
+        .iter()
+        .filter(|contact| contact.severity() == HardwareSeverity::Hit)
+        .map(|contact| contact.coil.clone())
+        .collect()
+}
+
+/// Static-hardware `target_key`s with at least one overlapping coil in the latest
+/// report. Empty while no report has run. A hardware group stays visible under
+/// hit-isolation iff its [`Group::target_key`] is in this set.
+pub fn hit_target_keys(hardware: &HardwareContacts) -> BTreeSet<String> {
+    let Some(contacts) = hardware.0.as_ref() else {
+        return BTreeSet::new();
+    };
+    contacts
+        .iter()
+        .flat_map(|contact| contact.targets.iter())
+        .filter(|target| target.contact.overlapping)
+        .map(|target| target.target_key.clone())
+        .collect()
+}
+
 /// Tags render-artifact-generated meshes so per-design toggles can hide them.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadedDesignEntityTag {
@@ -514,13 +569,17 @@ pub enum Group {
     FramePieces,
     Sample,
     Banana,
+    LimiterSections,
+    QuartzSpoolsGeneric,
+    QuartzSpoolsThick,
+    Umbilic,
     CadCoil,
     GeneratedCoil,
 }
 
 impl Group {
     /// All groups, for building per-group UI toggles.
-    pub const ALL: [Group; 10] = [
+    pub const ALL: [Group; 14] = [
         Group::Vessel,
         Group::Shells,
         Group::Sensors,
@@ -529,6 +588,10 @@ impl Group {
         Group::FramePieces,
         Group::Sample,
         Group::Banana,
+        Group::LimiterSections,
+        Group::QuartzSpoolsGeneric,
+        Group::QuartzSpoolsThick,
+        Group::Umbilic,
         Group::CadCoil,
         Group::GeneratedCoil,
     ];
@@ -543,6 +606,10 @@ impl Group {
             HardwareGroup::FramePieces => Group::FramePieces,
             HardwareGroup::Sample => Group::Sample,
             HardwareGroup::Banana => Group::Banana,
+            HardwareGroup::LimiterSections => Group::LimiterSections,
+            HardwareGroup::QuartzSpoolsGeneric => Group::QuartzSpoolsGeneric,
+            HardwareGroup::QuartzSpoolsThick => Group::QuartzSpoolsThick,
+            HardwareGroup::Umbilic => Group::Umbilic,
             HardwareGroup::CadCoil => Group::CadCoil,
             HardwareGroup::GeneratedCoil => Group::GeneratedCoil,
         }
@@ -558,6 +625,10 @@ impl Group {
             Group::FramePieces => HardwareGroup::FramePieces,
             Group::Sample => HardwareGroup::Sample,
             Group::Banana => HardwareGroup::Banana,
+            Group::LimiterSections => HardwareGroup::LimiterSections,
+            Group::QuartzSpoolsGeneric => HardwareGroup::QuartzSpoolsGeneric,
+            Group::QuartzSpoolsThick => HardwareGroup::QuartzSpoolsThick,
+            Group::Umbilic => HardwareGroup::Umbilic,
             Group::CadCoil => HardwareGroup::CadCoil,
             Group::GeneratedCoil => HardwareGroup::GeneratedCoil,
         }
@@ -632,6 +703,33 @@ impl Group {
             },
             Group::Sample => opaque(Color::srgb_u8(0xd9, 0xc0, 0x8a), 1.0),
             Group::Banana => opaque(Color::srgb_u8(0x8a, 0xa0, 0xc0), 1.0),
+            // Limiter sections: machined metallic grey, opaque like the frame pieces.
+            Group::LimiterSections => StandardMaterial {
+                base_color: Color::srgb_u8(0x8a, 0x93, 0xa3),
+                metallic: 0.5,
+                perceptual_roughness: 0.4,
+                ..default()
+            },
+            // Quartz spools: pale translucent blue-white (quartz), so the rings read
+            // through to the structure behind them. Blended like the vessel/shells.
+            Group::QuartzSpoolsGeneric => StandardMaterial {
+                base_color: Color::srgb_u8(0xcf, 0xe0, 0xff).with_alpha(0.50),
+                metallic: 0.1,
+                perceptual_roughness: 0.3,
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            },
+            // Thick quartz spools: a warmer pale tint to distinguish them from the
+            // generic ring while keeping the translucent quartz read.
+            Group::QuartzSpoolsThick => StandardMaterial {
+                base_color: Color::srgb_u8(0xe6, 0xe0, 0xff).with_alpha(0.55),
+                metallic: 0.1,
+                perceptual_roughness: 0.3,
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            },
+            // Umbilic duct (teal), opaque like the other vacuum-system structure.
+            Group::Umbilic => opaque(Color::srgb_u8(0x2a, 0xa1, 0x98), 0.95),
             Group::CadCoil => StandardMaterial {
                 base_color: Color::srgb_u8(0xf0, 0xc4, 0x38).with_alpha(0.72),
                 metallic: 0.35,
@@ -703,6 +801,10 @@ pub fn nice_label(name: &str) -> String {
         "frame_piece_end" => "Frame piece - end",
         "banana_frame_channel" => "Banana - frame channel",
         "banana_collars" => "Banana - collars",
+        "limiter_sections" => "Limiter sections",
+        "quartz_spools_generic" => "Quartz spools - generic ring",
+        "quartz_spools_thick" => "Quartz spools - thick",
+        "umbilic" => "Umbilic circle",
         _ => return title_case(name),
     };
     mapped.to_string()
@@ -749,7 +851,8 @@ mod tests {
 
     #[test]
     fn node_map_covers_every_known_node() {
-        // The 23 GLB nodes (HTML MANIFEST names) plus the two new banana nodes all map.
+        // The assembly GLB nodes (HTML MANIFEST names), the two banana nodes, and the
+        // three spliced-in Vectorworks STEP parts (limiter + quartz spools) all map.
         for name in [
             "vessel_large_ports",
             "vessel_small_ports",
@@ -774,6 +877,9 @@ mod tests {
             "frame_piece_end",
             "banana_frame_channel",
             "banana_collars",
+            "limiter_sections",
+            "quartz_spools_generic",
+            "quartz_spools_thick",
             "banana_coil_1",
             "generated_coil_1",
         ] {
@@ -804,10 +910,14 @@ mod tests {
     }
 
     #[test]
-    fn is_static_hardware_excludes_only_coil_overlay_layers() {
-        // Every group is a hardware target except the two coil-overlay layers.
+    fn is_static_hardware_excludes_overlays_and_umbilic() {
+        // Every group is a contact target except the two coil-overlay layers and the
+        // context-only umbilic, which render but are never scanned for hits.
         for group in Group::ALL {
-            let expected = !matches!(group, Group::CadCoil | Group::GeneratedCoil);
+            let expected = !matches!(
+                group,
+                Group::CadCoil | Group::GeneratedCoil | Group::Umbilic
+            );
             assert_eq!(
                 group.is_static_hardware(),
                 expected,
@@ -816,6 +926,10 @@ mod tests {
         }
         assert!(!Group::CadCoil.is_static_hardware());
         assert!(!Group::GeneratedCoil.is_static_hardware());
+        assert!(!Group::Umbilic.is_static_hardware());
+        // The umbilic still renders (default-visible, maps from its node).
+        assert!(Group::Umbilic.default_visible());
+        assert_eq!(Group::from_node_name("umbilic"), Some(Group::Umbilic));
         assert!(Group::Banana.is_static_hardware());
     }
 
@@ -985,6 +1099,57 @@ mod tests {
         // No report computed yet → None (consumers show no badge/tint change, not
         // a false "clear").
         assert_eq!(design_violation_summary(&HardwareContacts(None), 0), None);
+    }
+
+    #[test]
+    fn hit_helpers_select_only_overlapping_coils_and_keys() {
+        use hbt_clearance_core::{Contact, HardwareTargetContact};
+        let target = |key: &str, overlapping: bool| HardwareTargetContact {
+            target_key: key.to_string(),
+            target_label: key.to_string(),
+            contact: Contact {
+                gap_mm: if overlapping { 0.0 } else { 3.0 },
+                witness: None,
+                overlapping,
+            },
+            severity: if overlapping {
+                HardwareSeverity::Hit
+            } else {
+                HardwareSeverity::Near
+            },
+            marker: None,
+        };
+        // banana_003 overlaps sensors (and is near remc); banana_002 is near vessel
+        // only; banana_005 is clear.
+        let report = HardwareContacts(Some(vec![
+            HardwareViolation {
+                coil: "json1:banana_003".to_string(),
+                targets: vec![target("sensors", true), target("remc", false)],
+            },
+            HardwareViolation {
+                coil: "json1:banana_002".to_string(),
+                targets: vec![target("vessel", false)],
+            },
+            HardwareViolation {
+                coil: "json1:banana_005".to_string(),
+                targets: Vec::new(),
+            },
+        ]));
+
+        let hits = hit_coil_ids(&report);
+        assert_eq!(hits.len(), 1);
+        assert!(hits.contains("json1:banana_003"));
+
+        // Only the overlapping target key is returned; near-only keys are excluded.
+        let keys = hit_target_keys(&report);
+        assert_eq!(keys.len(), 1);
+        assert!(keys.contains("sensors"));
+        assert!(!keys.contains("remc"));
+        assert!(!keys.contains("vessel"));
+
+        // No report computed yet → empty sets, never a panic.
+        assert!(hit_coil_ids(&HardwareContacts(None)).is_empty());
+        assert!(hit_target_keys(&HardwareContacts(None)).is_empty());
     }
 
     #[test]

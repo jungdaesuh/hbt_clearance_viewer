@@ -68,19 +68,33 @@ impl Plugin for CsvPlugin {
         app.add_message::<OpenDesignDialogRequest>()
             .init_resource::<DynamicGeneratedCoils>()
             .init_resource::<DesignDialogState>()
+            .init_resource::<DropHover>()
             .insert_non_send_resource(LoadedDesignChannel::new())
             .add_systems(Update, request_dialog_on_shortcut);
 
         #[cfg(not(target_arch = "wasm32"))]
         app.add_systems(
             Update,
-            (open_dialog, accept_dropped_files, drain_loaded_design),
+            (
+                open_dialog,
+                track_drop_hover,
+                accept_dropped_files,
+                drain_loaded_design,
+            ),
         );
 
         #[cfg(target_arch = "wasm32")]
         app.add_systems(Update, (open_dialog, drain_loaded_design));
     }
 }
+
+/// Whether a file is currently being dragged over the window (native drag-drop).
+/// Set by [`track_drop_hover`] from the `FileDragAndDrop::Hovered*` events and read
+/// by `ui::update_drop_affordance` to highlight the load target and show "Drop to
+/// load". The single source of truth for the in-flight-drag affordance; cleared on
+/// drop or cancel. Web carries no hover events, so it stays `false` there.
+#[derive(Resource, Debug, Clone, Copy, Default)]
+pub struct DropHover(pub bool);
 
 /// Buffered request to open the "Load design" file dialog.
 ///
@@ -208,6 +222,38 @@ async fn load_file_from_dialog(
             source_path.display()
         )),
     }
+}
+
+/// Drive the [`DropHover`] affordance flag (native): a `HoveredFile` sets it, a
+/// `HoveredFileCanceled` or `DroppedFile` clears it. Read once per frame and only
+/// written on a real change so the UI reflection (`ui::update_drop_affordance`)
+/// stays change-detected. Runs before [`accept_dropped_files`] consumes the drop.
+#[cfg(not(target_arch = "wasm32"))]
+fn track_drop_hover(mut drags: MessageReader<FileDragAndDrop>, mut hover: ResMut<DropHover>) {
+    let Some(target) = drop_hover_target(drags.read()) else {
+        return;
+    };
+    if hover.0 != target {
+        hover.0 = target;
+    }
+}
+
+/// The [`DropHover`] value implied by a frame's drag events, or `None` when no event
+/// changes it. A `HoveredFile` means a drag is in flight (`true`); a cancel or a drop
+/// ends it (`false`). The last event in the frame wins. Pure over the events, so the
+/// hover state machine is unit-tested without a window.
+#[cfg(not(target_arch = "wasm32"))]
+fn drop_hover_target<'a>(events: impl Iterator<Item = &'a FileDragAndDrop>) -> Option<bool> {
+    let mut target = None;
+    for event in events {
+        target = match event {
+            FileDragAndDrop::HoveredFile { .. } => Some(true),
+            FileDragAndDrop::HoveredFileCanceled { .. } | FileDragAndDrop::DroppedFile { .. } => {
+                Some(false)
+            }
+        };
+    }
+    target
 }
 
 /// Handle files dropped onto the window (native). Native `FileDragAndDrop`
@@ -653,6 +699,33 @@ mod tests {
     static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     #[test]
+    fn drop_hover_target_tracks_in_flight_drag() {
+        let window = Entity::PLACEHOLDER;
+        let hovered = FileDragAndDrop::HoveredFile {
+            window,
+            path_buf: PathBuf::from("x.json"),
+        };
+        let canceled = FileDragAndDrop::HoveredFileCanceled { window };
+        let dropped = FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: PathBuf::from("x.json"),
+        };
+
+        // No events this frame → no change.
+        assert_eq!(drop_hover_target([].iter()), None);
+        // A hover means a drag is in flight.
+        assert_eq!(drop_hover_target([&hovered].into_iter()), Some(true));
+        // A cancel or a drop ends it.
+        assert_eq!(drop_hover_target([&canceled].into_iter()), Some(false));
+        assert_eq!(drop_hover_target([&dropped].into_iter()), Some(false));
+        // The last event in a frame wins (hover then drop → cleared).
+        assert_eq!(
+            drop_hover_target([&hovered, &dropped].into_iter()),
+            Some(false)
+        );
+    }
+
+    #[test]
     fn dropped_viewer_artifact_loads_coils_and_generated_meshes() {
         let artifact_path = write_temp_design(BOOZER_ARTIFACT);
         let mut app = drop_test_app();
@@ -804,7 +877,11 @@ mod tests {
         app.update();
 
         let loaded_design = app.world().resource::<LoadedDesignInfo>();
-        assert_eq!(loaded_design.source_name, "No Boozer JSON loaded");
+        // A rejected load preserves the boot state — the bundled default source.
+        assert_eq!(
+            loaded_design.source_name,
+            crate::state::BUNDLED_DEFAULT_SOURCE_NAME
+        );
         assert_eq!(app.world().resource::<Coils>().0.len(), 0);
         assert!(app
             .world()

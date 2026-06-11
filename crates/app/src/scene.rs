@@ -18,9 +18,12 @@
 //! [`Interference`] in sync with the coils.
 
 use crate::materials::{clip_material, ClipMaterial};
+use crate::orient::AidGizmos;
+use crate::palette::Severity;
 use crate::state::{
-    nice_label, AppParams, CadDeviation, Clearance, Coils, CoilsChanged, Group, GroupTag,
-    HardwareContacts, Interference, MachineMeshes, MachineRoot, PartLabel, ReportComputeStatus,
+    hit_target_keys, nice_label, AppParams, CadDeviation, Clearance, Coils, CoilsChanged, Group,
+    GroupTag, HardwareContacts, Interference, MachineMeshes, MachineRoot, PartLabel,
+    ReportComputeStatus, ViolationFilter,
 };
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::{Gltf, GltfMesh, GltfNode};
@@ -43,13 +46,16 @@ pub struct ScenePlugin;
 impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ReportComputeWorker>()
+            .init_resource::<ViolationMarkerAssets>()
             .add_systems(Startup, setup_root_and_load)
             .add_systems(
                 Update,
                 (
                     spawn_machine_when_loaded,
                     tint_hardware_on_violations,
-                    draw_hardware_violation_markers,
+                    apply_group_isolation,
+                    respawn_violation_markers,
+                    draw_nearest_coil_regions,
                 ),
             )
             .add_systems(PreUpdate, recompute_reports);
@@ -493,17 +499,21 @@ fn start_report_job(
 fn tint_hardware_on_violations(
     hardware: Res<HardwareContacts>,
     coils: Res<Coils>,
+    filter: Res<ViolationFilter>,
     tags: Query<(&GroupTag, &MeshMaterial3d<ClipMaterial>)>,
     mut materials: ResMut<Assets<ClipMaterial>>,
 ) {
-    if !hardware.is_changed() && !coils.is_changed() {
+    if !hardware.is_changed() && !coils.is_changed() && !filter.is_changed() {
         return;
     }
     for (tag, handle) in &tags {
         if !tag.0.is_static_hardware() {
             continue;
         }
-        let severity = target_severity(&hardware, &coils, tag.0.target_key());
+        let severity = effective_severity(
+            target_severity(&hardware, &coils, tag.0.target_key()),
+            filter.show_near_misses,
+        );
         let Some(material) = materials.get_mut(&handle.0) else {
             continue;
         };
@@ -515,8 +525,8 @@ fn tint_hardware_on_violations(
             HardwareSeverity::Clear => base.base_color.with_alpha(alpha),
         };
         base.emissive = match severity {
-            HardwareSeverity::Hit => LinearRgba::rgb(0.85, 0.05, 0.05),
-            HardwareSeverity::Near => LinearRgba::rgb(0.55, 0.32, 0.02),
+            HardwareSeverity::Hit => severity_glow(Severity::Hit),
+            HardwareSeverity::Near => severity_glow(Severity::Near),
             HardwareSeverity::Clear => base.emissive,
         };
         material.base = base;
@@ -546,58 +556,317 @@ fn target_severity(
     severity
 }
 
-fn draw_hardware_violation_markers(
+/// Collapse a `Near` severity to `Clear` when near-misses are hidden, so the tint
+/// and markers highlight only true overlaps by default. `Hit`/`Clear` pass through.
+fn effective_severity(severity: HardwareSeverity, show_near_misses: bool) -> HardwareSeverity {
+    match severity {
+        HardwareSeverity::Near if !show_near_misses => HardwareSeverity::Clear,
+        other => other,
+    }
+}
+
+/// Hide every hardware group that no coil overlaps while `ViolationFilter::isolate_hits`
+/// is on, leaving only the contacted parts (vessel/sensors/solenoid/… that a coil hits)
+/// visible alongside the isolated coils (`coils::apply_view`). This temporarily owns
+/// group visibility: on the *entry* edge it snapshots each group's prior visibility,
+/// and on exit it restores exactly that snapshot — so toggling isolate on and off is
+/// transparent, returning the user's hand-set group toggles rather than resetting them
+/// to defaults. `applied` tracks the on/off edge so a report recompute while *not*
+/// isolating never clobbers the user's manual toggles.
+fn apply_group_isolation(
+    filter: Res<ViolationFilter>,
+    hardware: Res<HardwareContacts>,
+    mut groups: Query<(&GroupTag, &mut Visibility)>,
+    mut applied: Local<bool>,
+    mut prior_visibility: Local<HashMap<Group, Visibility>>,
+) {
+    if filter.isolate_hits {
+        // Wait for a report before blanking the machine; re-apply on entry and
+        // whenever the toggle or the contact set changes.
+        if hardware.0.is_none() {
+            return;
+        }
+        if *applied && !filter.is_changed() && !hardware.is_changed() {
+            return;
+        }
+        // Snapshot the user's group visibility on the entry edge only, so a report
+        // recompute mid-isolation doesn't overwrite the pre-isolation state to restore.
+        if !*applied {
+            *prior_visibility = groups.iter().map(|(tag, vis)| (tag.0, *vis)).collect();
+        }
+        let hit_keys = hit_target_keys(&hardware);
+        for (tag, mut visibility) in &mut groups {
+            let keep = tag.0.is_static_hardware() && hit_keys.contains(tag.0.target_key());
+            *visibility = if keep {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+        }
+        *applied = true;
+    } else if *applied {
+        for (tag, mut visibility) in &mut groups {
+            // Restore the pre-isolation visibility; fall back to the default for any
+            // group that wasn't in the snapshot (none, in practice).
+            *visibility = prior_visibility
+                .get(&tag.0)
+                .copied()
+                .unwrap_or_else(|| tag.0.default_visibility());
+        }
+        prior_visibility.clear();
+        *applied = false;
+    }
+}
+
+/// A clickable hit-region (approx.) marker spawned at a coil↔hardware violation's
+/// witness midpoint. `pub` so `selection` can resolve a marker click to its coil and
+/// focus the marker. The position is the centre of the parry marker witness (a
+/// ≤256-sample surface projection for hits, the closest-points pair for near
+/// misses), so it reads as "hit region (approx.)", never an exact contact point.
+#[derive(Component, Debug, Clone)]
+pub struct ViolationMarker {
+    /// Scene coil id this violation belongs to (the actionable, movable part).
+    pub coil: String,
+    /// Stable static-hardware target key the coil contacts.
+    pub target_key: &'static str,
+}
+
+/// Number of discrete steps the continuous gap ramp is quantised into for asset
+/// caching. A marker's colour + radius vary continuously with its gap (the pure
+/// [`gap_marker_radius`] / [`gap_ramp_color`] below); we bucket them into a bounded
+/// set of (mesh, material) handles so the despawn-respawn never leaks a fresh asset
+/// per recompute. 16 steps over the 5 mm near band is finer than the eye resolves.
+const GAP_RAMP_BUCKETS: usize = 16;
+
+/// Marker sphere radius (m) at zero gap (a hard overlap) — the largest a marker
+/// gets. A near-miss at the [`HARDWARE_NEAR_MISS_MM`] edge shrinks to
+/// [`VIOLATION_MARKER_MIN_RADIUS_M`], so closer contacts read as bigger, brighter
+/// dots (radius scales inversely with gap). The hit size matches the old fixed
+/// marker so a contact is unchanged on screen.
+const VIOLATION_MARKER_MAX_RADIUS_M: f32 = 0.014;
+/// Marker sphere radius (m) at the near-miss band edge — the smallest a marker gets.
+const VIOLATION_MARKER_MIN_RADIUS_M: f32 = 0.006;
+
+/// Shared marker render assets, built once: one unlit sphere mesh + unlit material
+/// per gap bucket. Unlit `StandardMaterial` (not `ClipMaterial`) so the cutaway
+/// never clips a marker and it stays readable through the translucent vessel, and
+/// the ramp colour reads exactly regardless of scene lighting. Bucket 0 = zero gap
+/// (worst), bucket `GAP_RAMP_BUCKETS-1` = the near-miss edge (mildest).
+#[derive(Resource, Default)]
+struct ViolationMarkerAssets {
+    buckets: Option<Vec<MarkerBucket>>,
+}
+
+#[derive(Clone)]
+struct MarkerBucket {
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+}
+
+/// The marker asset cache + the mesh/material tables it builds into, bundled so the
+/// spawn system stays within clippy's argument budget.
+#[derive(SystemParam)]
+struct MarkerAssetsCtx<'w> {
+    cache: ResMut<'w, ViolationMarkerAssets>,
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+}
+
+impl MarkerAssetsCtx<'_> {
+    /// The cached (mesh, material) handle for a contact `gap_mm`, building the whole
+    /// bucket table once on first use. The gap is quantised to a bucket, then the
+    /// bucket's continuous-ramp colour + inverse-gap radius are realised as assets.
+    fn bucket_for(&mut self, gap_mm: f32) -> MarkerBucket {
+        let meshes = &mut self.meshes;
+        let materials = &mut self.materials;
+        let buckets = self.cache.buckets.get_or_insert_with(|| {
+            (0..GAP_RAMP_BUCKETS)
+                .map(|i| {
+                    // Sample each bucket at its midpoint gap so the ramp is centred.
+                    let gap = bucket_gap_mm(i);
+                    let color = gap_ramp_color(gap);
+                    MarkerBucket {
+                        mesh: meshes.add(Sphere::new(gap_marker_radius(gap))),
+                        material: materials.add(StandardMaterial {
+                            base_color: color,
+                            emissive: color.to_linear(),
+                            unlit: true,
+                            ..default()
+                        }),
+                    }
+                })
+                .collect()
+        });
+        buckets[gap_bucket(gap_mm)].clone()
+    }
+}
+
+/// Quantise a contact `gap_mm` to a ramp bucket index in `[0, GAP_RAMP_BUCKETS)`.
+/// `0 mm` (a hard overlap) → bucket 0; the [`HARDWARE_NEAR_MISS_MM`] edge → the last
+/// bucket. Clamped so an out-of-band gap can't index past the table.
+fn gap_bucket(gap_mm: f32) -> usize {
+    let t = (gap_mm / HARDWARE_NEAR_MISS_MM).clamp(0.0, 1.0);
+    ((t * GAP_RAMP_BUCKETS as f32) as usize).min(GAP_RAMP_BUCKETS - 1)
+}
+
+/// The representative gap (mm) at a bucket's midpoint — the value the bucket's colour
+/// + radius are sampled at, so the ramp is centred on each step rather than its edge.
+fn bucket_gap_mm(bucket: usize) -> f32 {
+    (bucket as f32 + 0.5) / GAP_RAMP_BUCKETS as f32 * HARDWARE_NEAR_MISS_MM
+}
+
+/// Marker radius (m) for a contact `gap_mm`: linearly interpolated from
+/// [`VIOLATION_MARKER_MAX_RADIUS_M`] at zero gap down to
+/// [`VIOLATION_MARKER_MIN_RADIUS_M`] at the [`HARDWARE_NEAR_MISS_MM`] edge — so a
+/// closer (worse) contact draws a bigger sphere. Pure; unit-tested.
+fn gap_marker_radius(gap_mm: f32) -> f32 {
+    let t = (gap_mm / HARDWARE_NEAR_MISS_MM).clamp(0.0, 1.0);
+    VIOLATION_MARKER_MAX_RADIUS_M
+        + t * (VIOLATION_MARKER_MIN_RADIUS_M - VIOLATION_MARKER_MAX_RADIUS_M)
+}
+
+/// Sequential gap ramp colour: a contact `gap_mm` blends from the [`Severity::Hit`]
+/// swatch at zero gap to the [`Severity::Near`] swatch at the
+/// [`HARDWARE_NEAR_MISS_MM`] edge, so a marker's hue alone communicates how close the
+/// contact is along the SSOT severity palette (hit→near). Pure; unit-tested.
+fn gap_ramp_color(gap_mm: f32) -> Color {
+    let t = (gap_mm / HARDWARE_NEAR_MISS_MM).clamp(0.0, 1.0);
+    let hit = Severity::Hit.color().to_linear();
+    let near = Severity::Near.color().to_linear();
+    Color::LinearRgba(LinearRgba::rgb(
+        hit.red + t * (near.red - hit.red),
+        hit.green + t * (near.green - hit.green),
+        hit.blue + t * (near.blue - hit.blue),
+    ))
+}
+
+/// Despawn-and-respawn the violation-marker entities whenever the contact report
+/// changes (or the near-miss filter flips), so the markers are real pickable
+/// entities — not per-frame gizmos — yet still cost nothing on a steady-state frame
+/// (the contact resource only updates on a recompute). Each marker is spawned at its
+/// witness midpoint in the render frame, tagged with the coil + target so a click
+/// resolves to the coil and a focus lands on the marker. The near-miss gate matches
+/// the tint: hidden near-misses spawn no marker.
+fn respawn_violation_markers(
     hardware: Res<HardwareContacts>,
     coils: Res<Coils>,
-    mut gizmos: Gizmos,
+    filter: Res<ViolationFilter>,
+    mut assets: MarkerAssetsCtx,
+    existing: Query<Entity, With<ViolationMarker>>,
+    mut commands: Commands,
 ) {
+    if !hardware.is_changed() && !filter.is_changed() && !coils.is_changed() {
+        return;
+    }
+    for entity in &existing {
+        commands.entity(entity).despawn();
+    }
     let Some(violations) = hardware.0.as_ref() else {
         return;
     };
     for violation in violations
         .iter()
-        .filter(|violation| violation.severity() != HardwareSeverity::Clear)
+        .filter(|violation| coils.0.iter().any(|coil| coil.id == violation.coil))
     {
-        let Some(coil) = coils.0.iter().find(|coil| coil.id == violation.coil) else {
-            continue;
-        };
         for target in &violation.targets {
             let Some(marker) = target.marker else {
                 continue;
             };
-            let color = match target.severity() {
-                HardwareSeverity::Hit => hardware_hit_color(),
-                HardwareSeverity::Near => hardware_near_color(),
-                HardwareSeverity::Clear => continue,
+            let Some(target_key) = static_target_key(&target.target_key) else {
+                continue;
             };
-            let center = [
-                (marker.on_a[0] + marker.on_b[0]) * 0.5,
-                (marker.on_a[1] + marker.on_b[1]) * 0.5,
-                (marker.on_a[2] + marker.on_b[2]) * 0.5,
-            ];
-            gizmos.sphere(zup_to_render(center), 0.014, color);
-            draw_nearest_coil_region(&mut gizmos, coil, center, color);
+            // The near-miss gate still owns whether a marker exists at all; the gap
+            // ramp then sets its colour + size continuously. A hit's gap is 0 mm
+            // (overlap), so it lands in bucket 0 — the biggest, most-saturated marker.
+            if matches!(
+                effective_severity(target.severity(), filter.show_near_misses),
+                HardwareSeverity::Clear
+            ) {
+                continue;
+            }
+            let bucket = assets.bucket_for(target.contact.gap_mm);
+            commands.spawn((
+                Mesh3d(bucket.mesh),
+                MeshMaterial3d(bucket.material),
+                Transform::from_translation(zup_to_render(witness_midpoint(&marker))),
+                ViolationMarker {
+                    coil: violation.coil.clone(),
+                    target_key,
+                },
+            ));
         }
     }
 }
 
+/// Resolve a contact's `String` target key to its `&'static str`, or `None` for a
+/// non-static-hardware key (impossible for a real contact). `pub(crate)` so the
+/// marker tag and `selection`'s click/cursor resolver share one key set (SSOT) — a
+/// `ViolationMarker.target_key` and a `Selected::Hardware` key are always one of
+/// these, so they compare correctly.
+pub(crate) fn static_target_key(key: &str) -> Option<&'static str> {
+    HardwareGroup::STATIC_HARDWARE
+        .into_iter()
+        .map(|group| group.key())
+        .find(|&static_key| static_key == key)
+}
+
+/// Midpoint of a marker witness (`(on_a + on_b) / 2`), in the Z-up metre frame.
+fn witness_midpoint(witness: &hbt_clearance_core::Witness) -> [f32; 3] {
+    [
+        (witness.on_a[0] + witness.on_b[0]) * 0.5,
+        (witness.on_a[1] + witness.on_b[1]) * 0.5,
+        (witness.on_a[2] + witness.on_b[2]) * 0.5,
+    ]
+}
+
+/// Neutral callout tint for the nearest-coil region lines: a faint white that reads
+/// against both the hit-red and near-amber marker spheres (which already carry the
+/// severity colour), so the region trace needs no per-marker severity of its own.
+fn coil_region_color() -> Color {
+    Color::srgb_u8(0xff, 0xff, 0xff).with_alpha(0.6)
+}
+
+/// Per-frame gizmo callout: for each spawned violation marker, trace the nearest
+/// span of its coil's centerline (the "you are here on the coil" cue). Reads the
+/// marker *entities* (SSOT for which violations are shown and where), so it stays in
+/// lockstep with the near-miss gate and the despawn-respawn without re-deriving the
+/// contact set.
+fn draw_nearest_coil_regions(
+    markers: Query<(&ViolationMarker, &Transform)>,
+    coils: Res<Coils>,
+    // The `AidGizmos` group (negative `depth_bias`) so the region trace reads through
+    // the translucent vessel alongside the marker it annotates.
+    mut gizmos: Gizmos<AidGizmos>,
+) {
+    for (marker, transform) in &markers {
+        let Some(coil) = coils.0.iter().find(|coil| coil.id == marker.coil) else {
+            continue;
+        };
+        draw_nearest_coil_region(
+            &mut gizmos,
+            coil,
+            transform.translation,
+            coil_region_color(),
+        );
+    }
+}
+
 fn draw_nearest_coil_region(
-    gizmos: &mut Gizmos,
+    gizmos: &mut Gizmos<AidGizmos>,
     coil: &hbt_clearance_core::Coil,
-    marker: [f32; 3],
+    marker: Vec3,
     color: Color,
 ) {
     if coil.points.len() < 2 {
         return;
     }
-    let marker = Vec3::from_array(marker);
     let nearest = coil
         .points
         .iter()
         .enumerate()
         .min_by(|(_, a), (_, b)| {
-            let da = (point64_to_vec3(**a) - marker).length_squared();
-            let db = (point64_to_vec3(**b) - marker).length_squared();
+            let da = (zup_to_render64(**a) - marker).length_squared();
+            let db = (zup_to_render64(**b) - marker).length_squared();
             da.total_cmp(&db)
         })
         .map(|(index, _)| index)
@@ -614,24 +883,38 @@ fn draw_nearest_coil_region(
     }
 }
 
-fn zup_to_render(point: [f32; 3]) -> Vec3 {
+/// The Z-up metre frame → Y-up render frame map for a single point (the
+/// `MachineRoot` rotation applied to a bare point). `pub(crate)` so `selection`
+/// reuses the one conversion instead of cloning the rotation constant a third time
+/// (SSOT; `ui.rs` keeps its own copy only because it must not depend on `scene`).
+pub(crate) fn zup_to_render(point: [f32; 3]) -> Vec3 {
     Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Vec3::from_array(point)
 }
 
-fn zup_to_render64(point: [f64; 3]) -> Vec3 {
+pub(crate) fn zup_to_render64(point: [f64; 3]) -> Vec3 {
     zup_to_render([point[0] as f32, point[1] as f32, point[2] as f32])
 }
 
-fn point64_to_vec3(point: [f64; 3]) -> Vec3 {
-    Vec3::new(point[0] as f32, point[1] as f32, point[2] as f32)
+/// The emissive glow for a tinted hardware group: the severity colour dimmed to a
+/// subtle self-illumination (so the part reads "energised" without washing out the
+/// PBR shading). Derived from the one [`Severity`] palette so the glow always tracks
+/// the swatch colour (SSOT). `GLOW_SCALE` keeps it a glow, not a flat fill.
+fn severity_glow(severity: Severity) -> LinearRgba {
+    const GLOW_SCALE: f32 = 0.6;
+    let c = severity.color().to_linear();
+    LinearRgba::rgb(
+        c.red * GLOW_SCALE,
+        c.green * GLOW_SCALE,
+        c.blue * GLOW_SCALE,
+    )
 }
 
 fn hardware_hit_color() -> Color {
-    Color::srgb_u8(0xef, 0x5b, 0x5b)
+    Severity::Hit.color()
 }
 
 fn hardware_near_color() -> Color {
-    Color::srgb_u8(0xe8, 0xb1, 0x3a)
+    Severity::Near.color()
 }
 
 /// Accumulates Bevy mesh primitives into one [`geom::Mesh`], applying each
@@ -690,6 +973,194 @@ mod tests {
     use bevy::tasks::TaskPoolBuilder;
     use hbt_clearance_core::{Coil, CoilSet, Params};
     use std::time::Duration;
+
+    #[test]
+    fn effective_severity_demotes_near_only_when_hidden() {
+        // Hidden near-misses (default): Near collapses to Clear, Hit/Clear pass.
+        assert_eq!(
+            effective_severity(HardwareSeverity::Near, false),
+            HardwareSeverity::Clear
+        );
+        assert_eq!(
+            effective_severity(HardwareSeverity::Hit, false),
+            HardwareSeverity::Hit
+        );
+        // Shown near-misses: every severity passes through unchanged.
+        assert_eq!(
+            effective_severity(HardwareSeverity::Near, true),
+            HardwareSeverity::Near
+        );
+        assert_eq!(
+            effective_severity(HardwareSeverity::Hit, true),
+            HardwareSeverity::Hit
+        );
+    }
+
+    /// A one-coil report whose only target overlaps the sensor arrays.
+    fn report_with_sensor_hit() -> HardwareContacts {
+        use hbt_clearance_core::{Contact, HardwareTargetContact};
+        HardwareContacts(Some(vec![HardwareViolation {
+            coil: "banana_003".to_string(),
+            targets: vec![HardwareTargetContact {
+                target_key: "sensors".to_string(),
+                target_label: "Sensor arrays".to_string(),
+                contact: Contact {
+                    gap_mm: 0.0,
+                    witness: None,
+                    overlapping: true,
+                },
+                severity: HardwareSeverity::Hit,
+                marker: None,
+            }],
+        }]))
+    }
+
+    #[test]
+    fn group_isolation_hides_uncontacted_then_restores_on_exit() {
+        let mut app = App::new();
+        app.insert_resource(ViolationFilter::default())
+            .insert_resource(report_with_sensor_hit())
+            .add_systems(Update, apply_group_isolation);
+        let sensors = app
+            .world_mut()
+            .spawn((GroupTag(Group::Sensors), Visibility::Inherited))
+            .id();
+        let shells = app
+            .world_mut()
+            .spawn((GroupTag(Group::Shells), Visibility::Inherited))
+            .id();
+
+        // Not isolating: the system leaves visibility to the per-group toggles.
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(shells).unwrap(),
+            Visibility::Inherited
+        );
+
+        // Isolate on: the contacted group stays, the uncontacted group hides.
+        app.world_mut()
+            .resource_mut::<ViolationFilter>()
+            .isolate_hits = true;
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(sensors).unwrap(),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(shells).unwrap(),
+            Visibility::Hidden
+        );
+
+        // Isolate off: every group is restored to its default visibility once.
+        app.world_mut()
+            .resource_mut::<ViolationFilter>()
+            .isolate_hits = false;
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(shells).unwrap(),
+            Group::Shells.default_visibility()
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(sensors).unwrap(),
+            Group::Sensors.default_visibility()
+        );
+    }
+
+    #[test]
+    fn group_isolation_restores_prior_visibility_not_default_on_exit() {
+        // The user hand-hides Shells (whose default is visible) before isolating.
+        // Leaving isolate must restore exactly that prior (hidden) state, not reset
+        // Shells back to its default-visible — the snapshot/restore contract.
+        let mut app = App::new();
+        app.insert_resource(ViolationFilter::default())
+            .insert_resource(report_with_sensor_hit())
+            .add_systems(Update, apply_group_isolation);
+        let sensors = app
+            .world_mut()
+            .spawn((GroupTag(Group::Sensors), Visibility::Inherited))
+            .id();
+        // Shells: default-visible, but the user manually hid it.
+        let shells = app
+            .world_mut()
+            .spawn((GroupTag(Group::Shells), Visibility::Hidden))
+            .id();
+        app.update();
+
+        app.world_mut()
+            .resource_mut::<ViolationFilter>()
+            .isolate_hits = true;
+        app.update();
+        // Isolation shows the contacted sensors, hides everything else.
+        assert_eq!(
+            *app.world().get::<Visibility>(sensors).unwrap(),
+            Visibility::Inherited
+        );
+
+        app.world_mut()
+            .resource_mut::<ViolationFilter>()
+            .isolate_hits = false;
+        app.update();
+        // Shells returns to the user's prior HIDDEN state, NOT default-visible.
+        assert_eq!(
+            *app.world().get::<Visibility>(shells).unwrap(),
+            Visibility::Hidden
+        );
+        assert_ne!(
+            *app.world().get::<Visibility>(shells).unwrap(),
+            Group::Shells.default_visibility()
+        );
+    }
+
+    #[test]
+    fn group_isolation_waits_for_a_report_before_hiding() {
+        let mut app = App::new();
+        app.insert_resource(ViolationFilter {
+            isolate_hits: true,
+            ..Default::default()
+        })
+        .insert_resource(HardwareContacts(None))
+        .add_systems(Update, apply_group_isolation);
+        let shells = app
+            .world_mut()
+            .spawn((GroupTag(Group::Shells), Visibility::Inherited))
+            .id();
+
+        // Isolate is on but no report exists yet → the machine is not blanked.
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(shells).unwrap(),
+            Visibility::Inherited
+        );
+    }
+
+    #[test]
+    fn group_isolation_leaves_visibility_alone_when_never_isolating() {
+        // With isolate off, a report recompute must NOT touch group visibility —
+        // otherwise it would clobber the user's manual per-group toggles. This pins
+        // the `*applied` edge guard in `apply_group_isolation`.
+        let mut app = App::new();
+        app.insert_resource(ViolationFilter::default()) // isolate_hits = false
+            .insert_resource(report_with_sensor_hit())
+            .add_systems(Update, apply_group_isolation);
+        let manually_hidden = app
+            .world_mut()
+            .spawn((GroupTag(Group::Shells), Visibility::Hidden))
+            .id();
+        app.update();
+
+        // Simulate a contact-report recompute landing (marks `HardwareContacts`
+        // changed) while the user is not isolating.
+        app.world_mut()
+            .resource_mut::<HardwareContacts>()
+            .set_changed();
+        app.update();
+
+        // The manually hidden group stays hidden — it was never restored to default.
+        assert_eq!(
+            *app.world().get::<Visibility>(manually_hidden).unwrap(),
+            Visibility::Hidden
+        );
+    }
 
     #[test]
     fn report_recompute_runs_off_main_thread() {
@@ -862,6 +1333,56 @@ mod tests {
             target_severity(&hardware, &visible, "vessel"),
             HardwareSeverity::Hit
         );
+    }
+
+    #[test]
+    fn gap_marker_radius_shrinks_with_gap() {
+        // Inverse-with-gap: a hard overlap (0 mm) is the biggest marker, the
+        // near-band edge the smallest, and a mid gap sits strictly between.
+        let zero = gap_marker_radius(0.0);
+        let edge = gap_marker_radius(HARDWARE_NEAR_MISS_MM);
+        let mid = gap_marker_radius(HARDWARE_NEAR_MISS_MM * 0.5);
+        assert!((zero - VIOLATION_MARKER_MAX_RADIUS_M).abs() < 1e-6);
+        assert!((edge - VIOLATION_MARKER_MIN_RADIUS_M).abs() < 1e-6);
+        assert!(edge < mid && mid < zero, "radius must fall monotonically");
+        // Out-of-band gaps clamp to the edge size (never smaller, never negative).
+        assert!((gap_marker_radius(HARDWARE_NEAR_MISS_MM * 2.0) - edge).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gap_ramp_color_runs_hit_to_near() {
+        // The ramp endpoints are exactly the SSOT severity swatches, and a mid gap
+        // is a genuine blend (each channel strictly between the two endpoints where
+        // they differ), so hue alone tracks how close the contact is.
+        let hit = Severity::Hit.color().to_linear();
+        let near = Severity::Near.color().to_linear();
+        let at0 = gap_ramp_color(0.0).to_linear();
+        let at_edge = gap_ramp_color(HARDWARE_NEAR_MISS_MM).to_linear();
+        assert!((at0.red - hit.red).abs() < 1e-6 && (at0.blue - hit.blue).abs() < 1e-6);
+        assert!((at_edge.red - near.red).abs() < 1e-6 && (at_edge.green - near.green).abs() < 1e-6);
+        let mid = gap_ramp_color(HARDWARE_NEAR_MISS_MM * 0.5).to_linear();
+        // Hit red > Near red (vermillion vs orange in linear) → mid red strictly between.
+        let (lo, hi) = (near.red.min(hit.red), near.red.max(hit.red));
+        assert!(mid.red > lo && mid.red < hi, "mid is a real blend");
+    }
+
+    #[test]
+    fn gap_bucket_maps_band_into_table() {
+        // 0 mm → first bucket, the band edge → last bucket, all in range.
+        assert_eq!(gap_bucket(0.0), 0);
+        assert_eq!(gap_bucket(HARDWARE_NEAR_MISS_MM), GAP_RAMP_BUCKETS - 1);
+        // Out-of-band clamps into the table (never panics on index).
+        assert_eq!(
+            gap_bucket(HARDWARE_NEAR_MISS_MM * 10.0),
+            GAP_RAMP_BUCKETS - 1
+        );
+        assert_eq!(gap_bucket(-1.0), 0);
+        for b in 0..GAP_RAMP_BUCKETS {
+            assert!(
+                gap_bucket(bucket_gap_mm(b)) == b,
+                "bucket midpoint round-trips"
+            );
+        }
     }
 
     fn cube_mesh(center: [f32; 3], half: f32) -> geom::Mesh {
