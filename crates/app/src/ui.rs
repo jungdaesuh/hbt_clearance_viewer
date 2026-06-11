@@ -295,13 +295,16 @@ struct AidsCheckGlyph;
 #[derive(Component, Debug, Clone, Copy)]
 struct CutawaySliderRow;
 
-/// The HUD headline `Text` (the contract-gap clearance lines); rewritten each frame.
+/// The HUD headline `Text` (the contract-gap clearance lines); rewritten by
+/// `update_hud` when its inputs change.
 #[derive(Component, Debug, Clone, Copy)]
 struct HudText;
 
 /// The HUD's TRUE-interference + CAD-overlay `Text`, kept separate from the headline
 /// so its colour can track the worst interference severity (the same red/amber/green
-/// thresholds as the dots) instead of staying neutral. Rewritten each frame.
+/// thresholds as the dots) instead of staying neutral. Rewritten by `update_hud`
+/// when its inputs change (per frame only while a report is pending, for the
+/// "computing…" animation).
 #[derive(Component, Debug, Clone, Copy)]
 struct HudInterferenceText;
 
@@ -2416,46 +2419,81 @@ type GlyphFilter = (
     Without<HudProvenanceText>,
 );
 
-/// Rewrite the HUD from the live reports each frame, split into three blocks: the
+/// Rewrite the HUD from the live reports, split into three blocks: the
 /// **headline** contract-gap lines (with the coloured status dots/glyphs beside
 /// them), the **TRUE-interference / CAD-overlay** block coloured by the worst
 /// interference severity (same red/amber/green thresholds as the dots), and the
 /// collapsible **provenance** sub-panel. Mirrors the HTML `updateHUD` figures.
+///
+/// Runs every frame but only *writes* when an input resource changed — a `Text`
+/// write marks `Changed<Text>` even for identical content, which forces Bevy to
+/// re-shape and re-extract the node, so quiet frames must leave the HUD
+/// untouched. The one animated exception: while a report is pending the
+/// interference block runs per frame so its "computing…" ellipsis advances
+/// (writes still land only when the dots string ticks over, ≈3 Hz).
 fn update_hud(mut hud_params: HudParams) {
     write_provenance(&mut hud_params);
 
+    let headline_changed = hud_params.coils.is_changed()
+        || hud_params.clearance.is_changed()
+        || hud_params.params.is_changed();
+
     if hud_params.coils.0.is_empty() {
-        set_hud_text(&mut hud_params.hud, "No visible Boozer JSON design");
-        set_interference_text(&mut hud_params.interference_text, String::new(), DIM);
-        for (_, mut bg) in hud_params.dots.iter_mut() {
-            bg.0 = DIM;
-        }
-        for (_, mut text, mut color) in hud_params.glyphs.iter_mut() {
-            text.0 = " ".to_string();
-            color.0 = DIM;
+        if headline_changed {
+            set_hud_text(&mut hud_params.hud, "No visible Boozer JSON design");
+            set_interference_text(&mut hud_params.interference_text, String::new(), DIM);
+            for (_, mut bg) in hud_params.dots.iter_mut() {
+                if bg.0 != DIM {
+                    bg.0 = DIM;
+                }
+            }
+            for (_, mut text, mut color) in hud_params.glyphs.iter_mut() {
+                if text.0 != " " {
+                    text.0 = " ".to_string();
+                }
+                if color.0 != DIM {
+                    color.0 = DIM;
+                }
+            }
         }
         return;
     }
 
-    let headline = headline_text(&hud_params.clearance.0);
-    set_hud_text(&mut hud_params.hud, &headline);
+    if headline_changed {
+        let headline = headline_text(&hud_params.clearance.0);
+        set_hud_text(&mut hud_params.hud, &headline);
 
-    write_interference_block(&mut hud_params);
-
-    let c = &hud_params.clearance.0;
-    // Dot bands, ported verbatim from the HTML thresholds. The contract limits are
-    // read from the live `AppParams` (SSOT) — the HTML reads `PARAMS.cc_limit_mm` /
-    // `PARAMS.coil_plasma_limit_mm`, so this tracks the active run rather than a
-    // freshly-constructed default. Each dot's `Severity` drives BOTH the dot colour
-    // and the redundant glyph beside it (colourblind-safe).
-    let params = &hud_params.params.0;
-    for (dot, mut bg) in hud_params.dots.iter_mut() {
-        bg.0 = dot_severity(dot, c, params).color();
+        let c = &hud_params.clearance.0;
+        // Dot bands, ported verbatim from the HTML thresholds. The contract limits are
+        // read from the live `AppParams` (SSOT) — the HTML reads `PARAMS.cc_limit_mm` /
+        // `PARAMS.coil_plasma_limit_mm`, so this tracks the active run rather than a
+        // freshly-constructed default. Each dot's `Severity` drives BOTH the dot colour
+        // and the redundant glyph beside it (colourblind-safe).
+        let params = &hud_params.params.0;
+        for (dot, mut bg) in hud_params.dots.iter_mut() {
+            let color = dot_severity(dot, c, params).color();
+            if bg.0 != color {
+                bg.0 = color;
+            }
+        }
+        for (glyph, mut text, mut color) in hud_params.glyphs.iter_mut() {
+            let severity = dot_severity(&glyph.0, c, params);
+            if text.0 != severity.glyph() {
+                text.0 = severity.glyph().to_string();
+            }
+            if color.0 != severity.color() {
+                color.0 = severity.color();
+            }
+        }
     }
-    for (glyph, mut text, mut color) in hud_params.glyphs.iter_mut() {
-        let severity = dot_severity(&glyph.0, c, params);
-        text.0 = severity.glyph().to_string();
-        color.0 = severity.color();
+
+    if hud_params.report_status.pending
+        || hud_params.report_status.is_changed()
+        || hud_params.interference.is_changed()
+        || hud_params.cad_deviation.is_changed()
+        || headline_changed
+    {
+        write_interference_block(&mut hud_params);
     }
 }
 
@@ -2480,22 +2518,32 @@ fn headline_text(c: &hbt_clearance_core::ClearanceReport) -> String {
     )
 }
 
-/// Set the headline `Text` (a no-op if the node is missing, e.g. in a headless test).
+/// Set the headline `Text` (a no-op if the node is missing, e.g. in a headless
+/// test, or if the body is unchanged — an identical write would still mark
+/// `Changed<Text>` and force a pointless re-shape).
 fn set_hud_text(hud: &mut Query<&mut Text, HeadlineFilter>, body: &str) {
     if let Ok(mut text) = hud.single_mut() {
-        text.0 = body.to_string();
+        if text.0 != body {
+            text.0 = body.to_string();
+        }
     }
 }
 
-/// Set the TRUE-interference block's text + colour.
+/// Set the TRUE-interference block's text + colour, skipping unchanged writes
+/// (this is what holds the pending "computing…" animation to the ≈3 Hz dot
+/// cadence instead of re-marking the `Text` every frame).
 fn set_interference_text(
     query: &mut Query<(&mut Text, &mut TextColor), InterferenceFilter>,
     body: String,
     color: Color,
 ) {
     if let Ok((mut text, mut text_color)) = query.single_mut() {
-        text.0 = body;
-        text_color.0 = color;
+        if text.0 != body {
+            text.0 = body;
+        }
+        if text_color.0 != color {
+            text_color.0 = color;
+        }
     }
 }
 
@@ -2553,7 +2601,13 @@ fn write_interference_block(hud_params: &mut HudParams) {
 }
 
 /// Build + write the collapsible provenance block from the loaded-design info.
+/// Skipped unless the design or its load status changed — the block's content is
+/// static between loads, so quiet frames must not rebuild the string or re-mark
+/// its `Text`.
 fn write_provenance(hud_params: &mut HudParams) {
+    if !hud_params.loaded_design.is_changed() && !hud_params.load_status.is_changed() {
+        return;
+    }
     let mut body = String::new();
     append_loaded_design(
         &mut body,
@@ -2561,7 +2615,9 @@ fn write_provenance(hud_params: &mut HudParams) {
         &hud_params.load_status,
     );
     if let Ok(mut text) = hud_params.provenance_text.single_mut() {
-        text.0 = body;
+        if text.0 != body {
+            text.0 = body;
+        }
     }
 }
 
@@ -2835,6 +2891,79 @@ mod tests {
         assert_eq!(progress_dots(PROGRESS_DOT_PERIOD_SECS * 3.5), "...");
         // Wraps back to empty on the fourth boundary.
         assert_eq!(progress_dots(PROGRESS_DOT_PERIOD_SECS * 4.5), "");
+    }
+
+    #[test]
+    fn hud_leaves_text_unmarked_on_frames_where_no_input_changed() {
+        // A `Text` write marks `Changed<Text>` even for identical content, which makes
+        // Bevy re-shape + re-extract the node every frame. Drive the real `update_hud`
+        // over three frames: frame 1 populates (everything just spawned), frame 2 must
+        // not re-mark ANY HUD node (no input changed), and frame 3 must write again
+        // after a coil-set change (the gate is a gate, not an off-switch).
+        #[derive(Resource, Default)]
+        struct ChangedPerFrame(Vec<usize>);
+
+        type HudNodeChanged = Or<(Changed<Text>, Changed<TextColor>, Changed<BackgroundColor>)>;
+
+        fn probe(changed: Query<Entity, HudNodeChanged>, mut log: ResMut<ChangedPerFrame>) {
+            log.0.push(changed.iter().count());
+        }
+
+        let mut app = App::new();
+        let params = AppParams(Params::default());
+        let coils = Coils(hbt_clearance_core::CoilSet::default());
+        let clearance_report = Clearance(hbt_clearance_core::compute(&coils.0, &params.0));
+        app.insert_resource(params)
+            .insert_resource(coils)
+            .insert_resource(clearance_report)
+            .insert_resource(CadOverlayInfo {
+                step_exported_at_utc: String::new(),
+                mesh_nodes_total: 0,
+                mesh_triangles_total: 0,
+                max_reference_bbox_delta_mm: 0.0,
+            })
+            .insert_resource(LoadedDesignInfo::none())
+            .init_resource::<Interference>()
+            .init_resource::<CadDeviation>()
+            .init_resource::<DesignLoadStatus>()
+            .init_resource::<ReportComputeStatus>()
+            .init_resource::<Time>()
+            .init_resource::<ChangedPerFrame>();
+        app.world_mut().spawn((Text::default(), HudText));
+        app.world_mut()
+            .spawn((Text::default(), TextColor::default(), HudInterferenceText));
+        app.world_mut().spawn((Text::default(), HudProvenanceText));
+        app.world_mut()
+            .spawn((StatusDot::CoilCoil, BackgroundColor::default()));
+        app.world_mut().spawn((
+            StatusGlyph(StatusDot::CoilCoil),
+            Text::default(),
+            TextColor::default(),
+        ));
+        app.add_systems(Update, (update_hud, probe).chain());
+
+        app.update();
+        app.update();
+        app.world_mut().resource_mut::<Coils>().0 =
+            hbt_clearance_core::CoilSet::from_coils(vec![hbt_clearance_core::Coil {
+                id: "PF1".to_string(),
+                points: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            }]);
+        app.update();
+
+        let log = &app.world().resource::<ChangedPerFrame>().0;
+        assert!(
+            log[0] > 0,
+            "first frame must populate the HUD (got {log:?})"
+        );
+        assert_eq!(
+            log[1], 0,
+            "no input changed, so no HUD node may be re-marked (got {log:?})"
+        );
+        assert!(
+            log[2] > 0,
+            "a coil-set change must rewrite the HUD (got {log:?})"
+        );
     }
 
     #[test]

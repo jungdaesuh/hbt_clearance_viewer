@@ -19,10 +19,26 @@ parry3d = "0.28"
 # GLB ingest for the interference integration test ONLY (core stays IO-free).
 gltf = "1"
 
-# Release builds of the (eventual) wasm/desktop app want small + fast; the core
-# crate is pure logic so this mostly matters once the Bevy app crate lands.
+# Native release builds want speed: the hot paths are parry3d contact/distance
+# queries in the interference engine and the Bevy frame loop, so we follow the
+# Bevy guidance (opt-level 3 + fat LTO, bevy-cheatbook pitfalls/performance).
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+# The (eventual) wasm/web build wants small downloads instead — build it with
+# `cargo build --profile wasm-release` (bevy-cheatbook wasm size-opt).
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+
+# Dev builds: compile our own crates fast, but optimize dependencies (Bevy,
+# parry3d) once so the dev viewer runs at usable frame rates — the standard
+# Bevy dev setup. First build after this change recompiles all deps.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
