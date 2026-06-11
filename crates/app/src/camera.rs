@@ -643,7 +643,7 @@ fn fly_speed_wheel(
         wheel.clear();
         return;
     }
-    let notches: f32 = wheel.read().map(|event| event.y.signum()).sum();
+    let notches: f32 = wheel.read().map(wheel_notches).sum();
     if notches == 0.0 {
         return;
     }
@@ -652,6 +652,18 @@ fn fly_speed_wheel(
         fit.radius * FLY_SPEED_MAX_MULT,
     );
     speed.0 = Some(next);
+}
+
+/// One wheel event's worth in notches, unit-aware. Mouse wheels report `Line`
+/// (±1 per click); macOS trackpads report `Pixel` deltas in bursts of dozens of
+/// small events per flick — counting each as a full notch would slam the speed to
+/// its clamp in one gesture. ~150 px ≈ one notch, the same equivalence
+/// `bevy_editor_cam`'s zoom input uses on this very stream.
+fn wheel_notches(event: &MouseWheel) -> f32 {
+    match event.unit {
+        bevy::input::mouse::MouseScrollUnit::Line => event.y,
+        bevy::input::mouse::MouseScrollUnit::Pixel => event.y / 150.0,
+    }
 }
 
 /// World-space-bounds query over the machine + coil meshes, aliased to satisfy clippy's
@@ -821,6 +833,44 @@ mod tests {
                 "pitch {pitch} round-tripped to {pitch_out}"
             );
         }
+    }
+
+    #[test]
+    fn wheel_notches_are_unit_aware_so_a_trackpad_flick_is_not_dozens_of_notches() {
+        // A mouse-wheel click is one notch; a macOS trackpad flick arrives as many
+        // small Pixel-unit events (~150 px ≈ one notch). Counting each pixel event
+        // as a full notch (the old `signum()` bug) made one flick slam FlySpeed to
+        // its clamp.
+        use bevy::input::mouse::MouseScrollUnit;
+        let line = MouseWheel {
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: 1.0,
+            window: Entity::PLACEHOLDER,
+        };
+        assert_eq!(wheel_notches(&line), 1.0);
+        let pixel = MouseWheel {
+            unit: MouseScrollUnit::Pixel,
+            x: 0.0,
+            y: 15.0,
+            window: Entity::PLACEHOLDER,
+        };
+        assert!((wheel_notches(&pixel) - 0.1).abs() < 1e-6);
+        // A 30-event trackpad burst of 5 px each ≈ one notch, not 30.
+        let burst: f32 = (0..30)
+            .map(|_| {
+                wheel_notches(&MouseWheel {
+                    unit: MouseScrollUnit::Pixel,
+                    x: 0.0,
+                    y: 5.0,
+                    window: Entity::PLACEHOLDER,
+                })
+            })
+            .sum();
+        assert!(
+            (burst - 1.0).abs() < 1e-6,
+            "burst summed to {burst} notches"
+        );
     }
 
     #[test]
