@@ -97,7 +97,7 @@ that fix (generated STEP should overlay coincident with simsopt).
 
 3. **Phase 2 — Rust: render STEP as a distinct, toggleable layer**
    - [x] `crates/app/src/scene.rs`: add `bananas: Handle<Gltf>` to `MachineAsset`; load `bananas_from_step.glb` in `setup_root_and_load`; gate `spawn_machine_when_loaded` on both assets; chain `bananas.named_nodes` into the spawn loop.
-   - [x] `crates/app/src/state.rs`: introduce a dedicated `Group::CadCoil` (own shade + own toggle, distinct from the simsopt coils and from `Group::Banana` frame hardware). Update `ALL` (`[Group; 8]`→`[Group; 9]`), `label`, `material`, `default_visible`, and add `n if n.starts_with("banana_coil_") => Some(Group::CadCoil)` to `from_node_name`.
+   - [x] `crates/app/src/state.rs`: introduce a dedicated `Group::CadCoil` (own shade + own toggle, distinct from the simsopt coils and from `Group::Banana` frame/collar context geometry). Update `ALL` (`[Group; 8]`→`[Group; 9]`), `label`, `material`, `default_visible`, and add `n if n.starts_with("banana_coil_") => Some(Group::CadCoil)` to `from_node_name`.
    - [x] Update the `node_map_covers_every_known_node` test to include `"banana_coil_1"`.
    - [x] Verify the simsopt coil layer (CSV) and CAD layer (STEP) are visually distinguishable and independently toggleable; confirm the CAD-coil group is excluded from the vessel/shell interference harvest.
 
@@ -133,7 +133,7 @@ that fix (generated STEP should overlay coincident with simsopt).
   coil before trusting an inferred transform.
 - Risk: `scene.rs` hardcodes a single GLB; the `spawned` latch + `MachineMeshes` harvest could mishandle a second asset.
   Mitigation: chain `named_nodes` into the existing one-shot spawn; ensure `Group::CadCoil` is not matched by the vessel/shell harvest arms.
-- Risk: reusing `Group::Banana` would conflate CAD coils with the frame-channel/collars hardware.
+- Risk: reusing `Group::Banana` would conflate CAD coils with the frame-channel/collars context geometry.
   Mitigation: dedicated `Group::CadCoil` variant with its own toggle/material.
 - Risk: the Fusion MCP is not reproducible in CI → converter not automatable.
   Mitigation: treat the converter as a local one-shot asset generator; commit the resulting GLB + `frame_contract.json`; long-term replace Fusion import with a kernel-based converter (build123d/OpenCASCADE) tied to the generative fix.

@@ -663,9 +663,8 @@ impl Group {
     }
 
     /// Whether this group is static machine hardware that loaded coils must not
-    /// collide with — every group except the two coil-overlay layers (`CadCoil`,
-    /// the yellow CAD reference, and `GeneratedCoil`, the sim overlay). SSOT for the
-    /// harvest inclusion set the contact check builds its target surface from.
+    /// collide with. Render-only context groups still map and draw, but the shared
+    /// core inventory decides whether the contact check harvests them.
     pub fn is_static_hardware(&self) -> bool {
         self.hardware_group().is_static_hardware()
     }
@@ -910,13 +909,11 @@ mod tests {
     }
 
     #[test]
-    fn is_static_hardware_excludes_overlays_and_umbilic() {
-        // Every group is a contact target except the two coil-overlay layers and the
-        // context-only umbilic, which render but are never scanned for hits.
+    fn is_static_hardware_excludes_render_only_groups() {
         for group in Group::ALL {
             let expected = !matches!(
                 group,
-                Group::CadCoil | Group::GeneratedCoil | Group::Umbilic
+                Group::Banana | Group::CadCoil | Group::GeneratedCoil | Group::Umbilic
             );
             assert_eq!(
                 group.is_static_hardware(),
@@ -924,13 +921,18 @@ mod tests {
                 "{group:?} hardware classification"
             );
         }
+        assert!(!Group::Banana.is_static_hardware());
         assert!(!Group::CadCoil.is_static_hardware());
         assert!(!Group::GeneratedCoil.is_static_hardware());
         assert!(!Group::Umbilic.is_static_hardware());
-        // The umbilic still renders (default-visible, maps from its node).
+        // Render-only context still maps; visibility policy is separate from contact policy.
+        assert!(!Group::Banana.default_visible());
+        assert_eq!(
+            Group::from_node_name("banana_frame_channel"),
+            Some(Group::Banana)
+        );
         assert!(Group::Umbilic.default_visible());
         assert_eq!(Group::from_node_name("umbilic"), Some(Group::Umbilic));
-        assert!(Group::Banana.is_static_hardware());
     }
 
     #[test]

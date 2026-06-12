@@ -42,13 +42,12 @@ impl HardwareGroup {
         HardwareGroup::GeneratedCoil,
     ];
 
-    /// Hardware targets loaded coils must not collide with. `Banana` is the
-    /// existing frame/collar hardware from the assembly GLB, not the yellow CAD
-    /// banana coil overlay. The limiter sections and the two quartz-spool rings are
-    /// Vectorworks STEP parts spliced in by `tools/add_spools_to_assembly.py`. CAD/
-    /// generated coil overlays and the `Umbilic` part are rendered for context only
-    /// and are intentionally excluded from the contact set.
-    pub const STATIC_HARDWARE: [HardwareGroup; 11] = [
+    /// Hardware targets loaded coils must not collide with. Legacy banana
+    /// frame/collar nodes, CAD/generated coil overlays, and the `Umbilic` part are
+    /// rendered for context only and are intentionally excluded from this contact
+    /// set. The limiter sections and the two quartz-spool rings are Vectorworks
+    /// STEP parts spliced in by `tools/add_spools_to_assembly.py`.
+    pub const STATIC_HARDWARE: [HardwareGroup; 10] = [
         HardwareGroup::Vessel,
         HardwareGroup::Shells,
         HardwareGroup::Sensors,
@@ -56,7 +55,6 @@ impl HardwareGroup {
         HardwareGroup::Remc,
         HardwareGroup::FramePieces,
         HardwareGroup::Sample,
-        HardwareGroup::Banana,
         HardwareGroup::LimiterSections,
         HardwareGroup::QuartzSpoolsGeneric,
         HardwareGroup::QuartzSpoolsThick,
@@ -131,14 +129,9 @@ impl HardwareGroup {
         }
     }
 
-    /// Whether this group is part of the static hardware keep-out target set. The
-    /// two coil-overlay layers (`CadCoil`, `GeneratedCoil`) and the context-only
-    /// `Umbilic` part render but are never contact targets.
+    /// Whether this group is part of the static hardware keep-out target set.
     pub fn is_static_hardware(&self) -> bool {
-        !matches!(
-            self,
-            HardwareGroup::CadCoil | HardwareGroup::GeneratedCoil | HardwareGroup::Umbilic
-        )
+        HardwareGroup::STATIC_HARDWARE.contains(self)
     }
 
     /// Map a GLB node name to the owning group.
@@ -160,15 +153,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn static_targets_exclude_reference_overlays_and_umbilic() {
-        for group in HardwareGroup::ALL {
-            assert_eq!(
+    fn static_targets_exclude_render_only_groups() {
+        for group in HardwareGroup::STATIC_HARDWARE {
+            assert!(
                 group.is_static_hardware(),
-                !matches!(
-                    group,
-                    HardwareGroup::CadCoil | HardwareGroup::GeneratedCoil | HardwareGroup::Umbilic
-                )
+                "{group:?} should be a contact target"
             );
+        }
+        for group in [
+            HardwareGroup::Banana,
+            HardwareGroup::Umbilic,
+            HardwareGroup::CadCoil,
+            HardwareGroup::GeneratedCoil,
+        ] {
+            assert!(!group.is_static_hardware(), "{group:?} should render only");
         }
         assert_eq!(
             HardwareGroup::STATIC_HARDWARE.map(|group| group.key()),
@@ -180,7 +178,6 @@ mod tests {
                 "remc",
                 "frame",
                 "sample",
-                "banana-frame",
                 "limiter",
                 "quartz-spools-generic",
                 "quartz-spools-thick"
@@ -203,7 +200,12 @@ mod tests {
             HardwareGroup::from_node_name("generated_coil_10"),
             Some(HardwareGroup::GeneratedCoil)
         );
-        // The umbilic still maps (so it renders) even though it is not a contact target.
+        // Render-only hardware still maps even though it is not a contact target.
+        assert_eq!(
+            HardwareGroup::from_node_name("banana_frame_channel"),
+            Some(HardwareGroup::Banana)
+        );
+        assert!(!HardwareGroup::Banana.is_static_hardware());
         assert_eq!(
             HardwareGroup::from_node_name("umbilic"),
             Some(HardwareGroup::Umbilic)

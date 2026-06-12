@@ -42,11 +42,12 @@ be updated as code lands, not treated as a static design note.
 
 - The viewer app lives at
   `/Users/suhjungdae/code/columbia/CAD/banana_coils/hbt_clearance_viewer`.
-- `crates/app/src/state.rs::MachineMeshes` now stores `hardware:
-  Vec<(String, geom::Mesh)>`, one static-hardware target mesh per `Group` label.
-- `crates/app/src/state.rs::Group::is_static_hardware()` includes every group
-  except `CadCoil` and `GeneratedCoil`; `Group::Banana` is real hardware
-  (`banana_frame_channel` / `banana_collars`) and is included.
+- `crates/app/src/state.rs::MachineMeshes` stores shared `MachineShapes`
+  built from `HardwareGroup::STATIC_HARDWARE`, plus CAD coil overlay meshes.
+- `crates/app/src/state.rs::Group::is_static_hardware()` delegates to
+  `HardwareGroup::STATIC_HARDWARE`. `Group::Banana` still maps from
+  `banana_frame_channel` / `banana_collars` and renders as context, but is not a
+  contact target.
 - `crates/core/src/interference.rs::hardware_contacts(...)` computes per-coil
   boolean overlap against named hardware targets using parry
   `query::intersection_test`.
@@ -65,22 +66,13 @@ be updated as code lands, not treated as a static design note.
   `PartLabel` to static hardware render entities, but there is no target-key to
   render-entity index yet for hardware tinting or click-to-focus.
 - `crates/core/examples/hardware_contact_report.rs` is the machine-readable
-  raw contact reporter. Its `hits` count includes every target in its `GROUPS`
-  table: vessel, shells, sensors, solenoid, REMC, frame, sample, and
-  banana-frame. On
-  `/Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json`,
-  it returns `schema_version=1`, raw `hits=5`, and `total_coils=10`.
-- Downstream solver keep-out handoffs may apply a narrower policy than the raw
-  viewer reporter. `/Users/suhjungdae/code/columbia/autoresearch/program_cw_poloidal_legacy_fix_signs.md`
-  treats the remaining `banana-frame` contact as legacy-mount noise while the
-  real in-vessel keep-out cloud is Mirnov sensor arrays, solenoid mounts, and
-  REMC mounts; applying that policy to the M7 fixture gives 4 real-cloud hit
-  coils, because `banana_001` touches only `banana-frame`.
-- `hardware_contact_report.rs` and `hardware_phase_scan.rs` currently duplicate
-  the static-hardware node table that the viewer derives from `Group::ALL` /
-  `Group::is_static_hardware()`. They are intended to mirror the viewer, but no
-  parity test currently proves that the reporter, phase scan, and viewer harvest
-  stay in sync.
+  raw contact reporter. Its `hits` count follows the shared
+  `HardwareGroup::STATIC_HARDWARE` inventory: vessel, shells, sensors, solenoid,
+  REMC, frame, sample, limiter sections, and quartz spools. The legacy
+  `banana-frame` nodes still render for context but are excluded from the contact
+  target set so they cannot create false hit coils.
+- `hardware_contact_report.rs`, `hardware_phase_scan.rs`, and the viewer harvest
+  all consume the shared `HardwareGroup::STATIC_HARDWARE` target inventory.
 - Known bug: when a loaded design is hidden, the recomputed report excludes its
   coils but the row can still show `clear` because zero current contacts are
   treated as a clear result instead of "not evaluated".
@@ -121,7 +113,8 @@ of contradictory UI.
   the frame-contract regression below exists.
 - Contact checks should include static hardware even if that hardware group is
   visually hidden.
-- `Group::Banana` is hardware, not a yellow CAD reference coil.
+- `Group::Banana` is legacy frame/collar context geometry, not a yellow CAD
+  reference coil and not a static contact target.
 - Red means actual binary contact/overlap. Amber, if added, means positive
   clearance below an explicit threshold.
 - A visible "penetration" number is out of scope until the geometry backend can
@@ -171,17 +164,18 @@ of contradictory UI.
    - [ ] Add a reporter/phase-scan/viewer target parity test, or move the static
      target table to a shared source that the viewer harvest, `hardware_phase_scan`,
      and `hardware_contact_report` all consume.
-   - [ ] Replace or augment `MachineMeshes.hardware: Vec<(String, geom::Mesh)>`
-     with a target type carrying `Group`, group label, `PartLabel`, and mesh.
+   - [ ] Extend the shared static-target shape records with `Group`, group label,
+     `PartLabel`, and mesh provenance.
    - [ ] Keep a grouped aggregate only if needed for performance, but keep the
      part-level labels available for UI and tinting.
    - [ ] Update `scene.rs::spawn_gltf_nodes` so the same node label that drives
      `PartLabel` also identifies the collision target.
-   - [ ] Keep the `CadCoil` / `GeneratedCoil` exclusion at the `Group` predicate,
-     not scattered through UI or material code.
+   - [ ] Keep the Banana / Umbilic / `CadCoil` / `GeneratedCoil` exclusions at
+     the shared hardware inventory predicate, not scattered through UI or
+     material code.
    - [ ] Add tests proving sensors, solenoid, REMC, vessel/shell, frame, sample,
-     and `Group::Banana` produce hardware targets, while CAD/generated coil
-     overlays do not.
+     limiter sections, and quartz spools produce hardware targets, while
+     `Group::Banana` and CAD/generated coil overlays do not.
 
 4. Add impacted hardware tint/outline.
    - [ ] Track spawned static hardware render entities by hardware target key
@@ -267,22 +261,25 @@ command explicitly changes directory.
   ```sh
   cargo run -p hbt-clearance-core --example hardware_contact_report -- /Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json
   ```
-  returned `schema_version=1`, raw `hits=5`, and `total_coils=10`. This proves
-  the current reporter output for that fixture only; it does not prove promotion
-  readiness before target-parity and frame-contract regressions exist.
+  returned `schema_version=1`, raw `hits=8`, `total_coils=10`, no
+  `banana-frame` entry in `hardware_groups`, and no `banana-frame` target rows.
+  This proves the current reporter output for that fixture only; it does not
+  prove promotion readiness before target-parity and frame-contract regressions
+  exist.
 - [x] Exact release-mode reporter check:
   ```sh
   cargo run --release -q -p hbt-clearance-core --example hardware_contact_report -- /Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json
   ```
-  returned `schema_version=1`, raw `hits=5`, and `total_coils=10`. This proves
-  the release binary matches the current raw reporter semantics only; it does
-  not close the target-parity or frame-contract gates.
+  returned `schema_version=1`, raw `hits=8`, `total_coils=10`, no
+  `banana-frame` entry in `hardware_groups`, and no `banana-frame` target rows.
+  This proves the release binary matches the current raw reporter semantics
+  only; it does not close the target-parity or frame-contract gates.
 - [ ] Regression: toggling a contacting loaded design off removes red coloring and
   does not show `clear` for that hidden row.
 - [ ] Regression: a visible clear loaded design shows clear only after an
   evaluated report exists.
 - [ ] Regression: hardware target harvest includes all static hardware groups and
-  excludes `CadCoil` / `GeneratedCoil`.
+  excludes Banana / Umbilic / `CadCoil` / `GeneratedCoil`.
 - [ ] Regression: reporter, phase scan, and viewer target mapping stay in sync
   across group labels and node names.
 - [ ] Regression: hardware-contact frame contract proves loaded coil centerlines,
@@ -295,10 +292,11 @@ command explicitly changes directory.
 - [ ] Manual native QA: drag/drop these two viewer JSON artifacts, toggle them
   independently, and verify contact badges, scene alarms, and report latency:
   - `/Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json`
-    should show raw `5/10 hit` in the current viewer/reporter semantics; applying
-    the solver keep-out real-cloud subset gives 4 hit coils.
+    should show raw `8/10 hit` with no `banana-frame` target rows in the current
+    viewer/reporter semantics.
   - `/Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/M17b_keepout_w2e5/mpol=10-ntor=10-b5944e3d/surf_opt_boozer_surface.viewer.json`
-    should show raw `9/10 hit` in the current viewer/reporter semantics.
+    should show raw `8/10 hit` with no `banana-frame` target rows in the current
+    viewer/reporter semantics.
 - [ ] Manual native QA after each rendering-path change:
   ```sh
   HBT_SMOKE=1 HBT_SMOKE_FRAMES=180 cargo run -p hbt-clearance-app
@@ -341,10 +339,10 @@ command explicitly changes directory.
   Mitigation: keep the raw-vs-policy distinction explicit; downstream gating
   must state which hardware subset it counts.
 
-- Risk: Reporter and phase-scan target tables drift from the viewer's
-  `Group::is_static_hardware()` harvest.
-  Mitigation: add a parity test or shared target table before relying on the
-  reporter as a buildability oracle.
+- Risk: Rendered group mappings drift from the shared
+  `HardwareGroup::STATIC_HARDWARE` contact inventory.
+  Mitigation: keep the shared target-table coverage test current before relying
+  on the reporter as a buildability oracle.
 
 - Risk: Contact checks are run in the wrong frame.
   Mitigation: add a frame-contract regression for loaded centerlines, generated
@@ -381,8 +379,8 @@ command explicitly changes directory.
 - Who owns the amber near-clearance threshold, and what exact value/units should
   the viewer use?
 - Should vessel/shell contacts appear in the same `Hardware violations` panel as
-  sensors/solenoid/REMC/frame/sample/banana, or should vessel/shell keep their
-  existing interference-report presentation?
+  sensors/solenoid/REMC/frame/sample/limiter/quartz spools, or should
+  vessel/shell keep their existing interference-report presentation?
 - What is the acceptable default for overlap markers before exact hit-region
   evidence exists: target bounds center, nearest coil centerline segment, or no
   marker until segment-level evidence lands?

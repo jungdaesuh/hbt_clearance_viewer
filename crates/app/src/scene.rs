@@ -268,10 +268,9 @@ fn spawn_gltf_nodes(
 
         for primitive in &gltf_mesh.primitives {
             // Harvest triangles in the physical frame (node transform only). The
-            // per-group `hardware` surfaces take every static-hardware group by
-            // membership (not `HarvestKind`), so `Group::Banana` is captured from
-            // whichever GLB carries it; the vessel + shells groups double as the
-            // interference report's structures.
+            // per-group `hardware` surfaces take only the shared static contact
+            // inventory; render-only context groups such as `Group::Banana` still
+            // map and draw, but are skipped here.
             if group.is_static_hardware() {
                 if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
                     harvested
@@ -316,9 +315,8 @@ fn spawn_gltf_nodes(
 struct MeshHarvest {
     cad_coils: Vec<(String, geom::Mesh)>,
     /// One surface per static-hardware group — the coil↔hardware contact targets.
-    /// Accumulated across all GLBs by group membership, so `Group::Banana` is
-    /// captured wherever it ships; the per-group split lets the contact report
-    /// name which hardware a coil touches.
+    /// Accumulated across all GLBs by shared contact-inventory membership; the
+    /// per-group split lets the contact report name which hardware a coil touches.
     hardware: HashMap<Group, MeshAccum>,
 }
 
