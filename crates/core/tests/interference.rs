@@ -26,17 +26,24 @@ use hbt_clearance_core::{
 /// An axis-aligned cube `geom::Mesh` of side `size` (m), min-corner at `origin`,
 /// wound outward, as 12 triangles over 8 vertices.
 fn cube(origin: [f32; 3], size: f32) -> Mesh {
+    cuboid(origin, [size, size, size])
+}
+
+/// An axis-aligned closed box `geom::Mesh` with per-axis extents `size` (m),
+/// min-corner at `origin`, wound outward — `cube` with anisotropic extents,
+/// for plate-like fixtures.
+fn cuboid(origin: [f32; 3], size: [f32; 3]) -> Mesh {
     let [ox, oy, oz] = origin;
-    let s = size;
+    let [sx, sy, sz] = size;
     let positions = vec![
-        [ox, oy, oz],             // 0
-        [ox + s, oy, oz],         // 1
-        [ox + s, oy + s, oz],     // 2
-        [ox, oy + s, oz],         // 3
-        [ox, oy, oz + s],         // 4
-        [ox + s, oy, oz + s],     // 5
-        [ox + s, oy + s, oz + s], // 6
-        [ox, oy + s, oz + s],     // 7
+        [ox, oy, oz],                // 0
+        [ox + sx, oy, oz],           // 1
+        [ox + sx, oy + sy, oz],      // 2
+        [ox, oy + sy, oz],           // 3
+        [ox, oy, oz + sz],           // 4
+        [ox + sx, oy, oz + sz],      // 5
+        [ox + sx, oy + sy, oz + sz], // 6
+        [ox, oy + sy, oz + sz],      // 7
     ];
     // Outward-wound (CCW seen from outside) faces: -z, +z, -y, +y, -x, +x.
     let indices = vec![
@@ -297,6 +304,144 @@ mod hardware_contact_probe {
             hardware_violations_with_coil_meshes(&coil_meshes, &hardware, HARDWARE_NEAR_MISS_MM);
 
         assert_eq!(supplied, canonical);
+    }
+}
+
+/// Per-region contact records on `HardwareTargetContact` (Phase 2 of the
+/// hit-point enumeration plan): connected overlap regions with penetration
+/// depths, pinned on asset-free closed, outward-wound fixtures whose region
+/// count, locations, and depths are known analytically.
+mod contact_region_probe {
+    use hbt_clearance_core::{
+        hardware_violations_with_coil_meshes, hardware_violations_with_threshold, tube, Coil,
+        CoilSet, HardwareSeverity, HardwareTarget, Params,
+    };
+
+    use super::{cube, cuboid};
+
+    fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    /// A closed tube ring piercing a thin plate twice must report exactly two
+    /// contact regions, one per pass, each located at its analytic crossing.
+    #[test]
+    fn tube_crossing_plate_twice_yields_two_regions_at_the_crossings() {
+        // Circular centerline of radius 0.5 m in the xz-plane swept into a
+        // closed tube of radius 0.05 m; the plate spans z ∈ [-0.005, 0.005],
+        // so the ring pierces it near (0.5, 0, 0) and (-0.5, 0, 0).
+        let centerline: Vec<[f64; 3]> = (0..96)
+            .map(|k| {
+                let theta = k as f64 / 96.0 * std::f64::consts::TAU;
+                [0.5 * theta.cos(), 0.0, 0.5 * theta.sin()]
+            })
+            .collect();
+        let coil_meshes = vec![("json1:ring".to_string(), tube(&centerline, 0.05, 24))];
+        let plate = cuboid([-1.0, -0.2, -0.005], [2.0, 0.4, 0.01]);
+        let hardware = vec![HardwareTarget::new("plate", "Plate", plate)];
+
+        let report = hardware_violations_with_coil_meshes(&coil_meshes, &hardware, 5.0);
+
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].severity(), HardwareSeverity::Hit);
+        let record = &report[0].targets[0];
+        assert!(record.contact.overlapping);
+        assert_eq!(
+            record.regions.len(),
+            2,
+            "two plate passes must yield two regions, got {:?}",
+            record.regions
+        );
+        // Exactly one region per analytic pierce point, within a tube radius
+        // plus the crossing band's axial extent (≤ 0.1 m).
+        for expected in [[0.5_f32, 0.0, 0.0], [-0.5, 0.0, 0.0]] {
+            let near = record
+                .regions
+                .iter()
+                .filter(|region| distance(region.representative, expected) < 0.1)
+                .count();
+            assert_eq!(
+                near, 1,
+                "expected exactly one region near {expected:?}, got {:?}",
+                record.regions
+            );
+        }
+        // Full pierce through the 10 mm plate: the deepest tube vertices sit
+        // on the ring at the plate mid-plane, 5 mm from either face.
+        for region in &record.regions {
+            assert!(
+                (region.deepest_mm - 5.0).abs() < 0.2,
+                "pierce depth should be ~plate half-thickness (5 mm), got {} mm",
+                region.deepest_mm
+            );
+        }
+        // The hit marker is anchored at one of the region representatives.
+        let marker = record.marker.expect("hit carries a marker");
+        assert!(
+            record
+                .regions
+                .iter()
+                .any(|region| region.representative == marker.on_a),
+            "hit marker must sit on a region representative"
+        );
+    }
+
+    /// A 20 mm coil cube penetrating 3 mm into the unit target cube reports a
+    /// single region whose depth matches the analytic 3 mm overlap.
+    #[test]
+    fn cube_overlap_depth_matches_analytic_three_mm() {
+        // Coil cube x ∈ [0.997, 1.017] vs target x ∈ [0, 1]: 3 mm overlap slab,
+        // so the deepest coil vertices sit 3 mm inside the target's x = 1 face.
+        let coil_meshes = vec![("json1:probe".to_string(), cube([0.997, 0.4, 0.4], 0.02))];
+        let hardware = vec![HardwareTarget::new(
+            "cube",
+            "Cube",
+            cube([0.0, 0.0, 0.0], 1.0),
+        )];
+
+        let report = hardware_violations_with_coil_meshes(&coil_meshes, &hardware, 5.0);
+
+        let record = &report[0].targets[0];
+        assert!(record.contact.overlapping);
+        assert_eq!(
+            record.regions.len(),
+            1,
+            "one overlap slab must yield one region, got {:?}",
+            record.regions
+        );
+        let depth = record.deepest_mm().expect("hit must report a depth");
+        assert!(
+            (depth - 3.0).abs() < 0.05,
+            "expected ~3 mm penetration, got {depth} mm"
+        );
+        assert_eq!(depth, record.regions[0].deepest_mm);
+    }
+
+    /// Near misses never carry regions — region extraction is hit-only.
+    #[test]
+    fn near_miss_record_keeps_regions_empty() {
+        let coils = CoilSet::from_coils(vec![Coil {
+            id: "json1:near".to_string(),
+            points: vec![[1.4, 0.5, 0.5], [1.5, 0.5, 0.5], [1.6, 0.5, 0.5]],
+        }]);
+        let hardware = vec![HardwareTarget::new(
+            "cube",
+            "Cube",
+            cube([0.0, 0.0, 0.0], 1.0),
+        )];
+
+        let report =
+            hardware_violations_with_threshold(&coils, &Params::default(), &hardware, 1000.0);
+
+        let record = &report[0].targets[0];
+        assert_eq!(record.severity(), HardwareSeverity::Near);
+        assert!(!record.contact.overlapping);
+        assert!(
+            record.regions.is_empty(),
+            "near misses must not carry regions: {:?}",
+            record.regions
+        );
+        assert_eq!(record.deepest_mm(), None);
     }
 }
 

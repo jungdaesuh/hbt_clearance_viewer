@@ -32,21 +32,27 @@
 //!   are disjoint but within the search margin; it is `None` when they intersect
 //!   (no single closest pair) or lie beyond the margin.
 //!
-//! ### On signed penetration depth
+//! ### On penetration depth and contact regions
 //! parry 0.28's default dispatcher routes trimesh↔trimesh through the
 //! composite-shape path for all of `intersection_test` / `distance` /
 //! `closest_points` / `contact`, so none of them returns `Unsupported` here.
-//! We deliberately do **not** report a signed penetration depth: for two thin,
-//! interpenetrating shell surfaces a single scalar "depth" is not well defined
-//! (`query::contact` would return the deepest *leaf-triangle* contact, not a
-//! solid-overlap depth), so claiming one would be dishonest. An overlap is
-//! reported as `overlapping = true` with `gap_mm = 0.0` (parry's touching/
-//! penetrating distance). This is exactly the manufacturing-binding signal the
-//! engine exists to surface: on the canonical HBT-EP set the as-built U-channel
-//! brackets (20 mm deep) bind the vacuum-vessel inner wall, which the coil
-//! centerline sits only ~7 mm inside — the analytic engine already flags this as
-//! `outboard_fits = false`, and here it shows up as a true surface overlap rather
-//! than a fabricated penetration depth.
+//! `gap_mm` still reports `0.0` for an overlap, and `query::contact` is still
+//! not used for depth: it returns the single deepest *leaf-triangle* EPA
+//! contact, which for two thin interpenetrating shells is not a solid-overlap
+//! depth. Instead each coil↔hardware **hit** carries
+//! [`HardwareTargetContact::regions`]: one [`ContactRegion`] per connected
+//! patch of coil triangles crossing the target surface (a thin-wall pass gets
+//! one region; a wall thicker than the coil tessellation's axial spacing may
+//! resolve its entry and exit faces as two regions, each honestly bounded —
+//! the clustering connects crossing triangles only, never the buried span),
+//! each with a representative point on the
+//! coil surface (metres) and `deepest_mm` — the deepest coil vertex of the
+//! penetrating component that region bounds, classified inside/outside via the
+//! target's ORIENTED pseudo-normals and measured to the target surface. On the
+//! canonical HBT-EP set the as-built U-channel brackets (20 mm deep) bind the
+//! vacuum-vessel inner wall, which the coil centerline sits only ~7 mm inside —
+//! the analytic engine already flags this as `outboard_fits = false`, and here
+//! it shows up as true surface-overlap regions with honest depths.
 
 use crate::coils::CoilSet;
 use crate::geom::{self, u_channel_from_params};
@@ -54,8 +60,10 @@ use crate::hardware_targets::HardwareGroup;
 use crate::params::Params;
 
 use parry3d::math::{Pose, Real, Vector};
-use parry3d::query::{self, ClosestPoints, PointQuery};
-use parry3d::shape::{TriMesh, TriMeshBuilderError};
+use parry3d::query::{self, ClosestPoints, PointQuery, PointQueryWithLocation};
+use parry3d::shape::{TriMesh, TriMeshBuilderError, TriMeshFlags};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -164,6 +172,19 @@ pub enum HardwareSeverity {
     Hit,
 }
 
+/// One connected patch of a coil's surface overlapping a hardware target
+/// (see the module docs on penetration depth and contact regions).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContactRegion {
+    /// A point on the region, in **metres** (physical z-up frame): the mean of
+    /// the region's intersecting-coil-triangle centroids, pulled back onto the
+    /// nearest of those triangles so it lies on the coil surface.
+    pub representative: [f32; 3],
+    /// Deepest coil-vertex penetration into the target within the connected
+    /// penetrating component this region bounds, in **millimetres** (≥ 0).
+    pub deepest_mm: f32,
+}
+
 /// One coil↔hardware-target record with witness data when parry can provide it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HardwareTargetContact {
@@ -172,14 +193,30 @@ pub struct HardwareTargetContact {
     pub contact: Contact,
     pub severity: HardwareSeverity,
     /// Marker witness for visual callouts. For disjoint near misses this is the
-    /// closest-points witness; for hits it is a bounded coil-surface projection
-    /// marker near the intersecting region.
+    /// closest-points witness; for hits it is anchored at the deepest region's
+    /// representative (or, if no region was confirmed, a bounded coil-surface
+    /// projection marker near the intersecting region).
     pub marker: Option<Witness>,
+    /// Connected overlap regions, one per contiguous patch of the coil surface
+    /// crossing this target (a thin-wall pass yields one region; the entry and
+    /// exit faces of a wall thicker than the coil tessellation's axial spacing
+    /// may resolve separately — see the module docs); always empty for near
+    /// misses.
+    pub regions: Vec<ContactRegion>,
 }
 
 impl HardwareTargetContact {
     pub fn severity(&self) -> HardwareSeverity {
         self.severity
+    }
+
+    /// Largest [`ContactRegion::deepest_mm`] across this record's regions, in
+    /// **millimetres**; `None` when no regions were extracted (near misses).
+    pub fn deepest_mm(&self) -> Option<f32> {
+        self.regions
+            .iter()
+            .map(|region| region.deepest_mm)
+            .reduce(f32::max)
     }
 }
 
@@ -331,17 +368,13 @@ impl std::error::Error for MeshToTriMeshError {}
 /// Metres → millimetres, matching the analytic engine's reporting unit.
 const M_TO_MM: f32 = 1000.0;
 
-/// Build a parry [`TriMesh`] from a [`geom::Mesh`].
-///
-/// Converts `[f32; 3]` vertices to parry's `Vector` (`glam::Vec3` under the
-/// default `f32` build) and the flat `Vec<u32>` index list to the `Vec<[u32; 3]>`
-/// triangle list `TriMesh::new` expects. Malformed buffers with a trailing
-/// partial triangle are rejected before conversion; dropping those indices would
-/// under-report physical surface area and can hide clearance contacts.
-///
-/// `TriMesh::new` is fallible (it validates the index buffer); the error is
-/// propagated honestly rather than unwrapped.
-pub fn trimesh_from_mesh(mesh: &geom::Mesh) -> Result<TriMesh, MeshToTriMeshError> {
+/// Convert a [`geom::Mesh`] into the vertex/triangle buffers parry's `TriMesh`
+/// constructors expect: `[f32; 3]` vertices to parry's `Vector` (`glam::Vec3`
+/// under the default `f32` build) and the flat `Vec<u32>` index list to a
+/// `Vec<[u32; 3]>` triangle list. A trailing partial triangle is rejected;
+/// dropping those indices would under-report physical surface area and can
+/// hide clearance contacts.
+fn trimesh_buffers(mesh: &geom::Mesh) -> Result<(Vec<Vector>, Vec<[u32; 3]>), MeshToTriMeshError> {
     if mesh.indices.len() % 3 != 0 {
         return Err(MeshToTriMeshError::IncompleteTriangleIndex {
             index_count: mesh.indices.len(),
@@ -358,7 +391,32 @@ pub fn trimesh_from_mesh(mesh: &geom::Mesh) -> Result<TriMesh, MeshToTriMeshErro
         .chunks_exact(3)
         .map(|f| [f[0], f[1], f[2]])
         .collect();
+    Ok((vertices, indices))
+}
+
+/// Build a parry [`TriMesh`] from a [`geom::Mesh`] (see [`trimesh_buffers`] for
+/// the conversion and its partial-triangle rejection).
+///
+/// `TriMesh::new` is fallible (it validates the index buffer); the error is
+/// propagated honestly rather than unwrapped.
+pub fn trimesh_from_mesh(mesh: &geom::Mesh) -> Result<TriMesh, MeshToTriMeshError> {
+    let (vertices, indices) = trimesh_buffers(mesh)?;
     TriMesh::new(vertices, indices).map_err(MeshToTriMeshError::InvalidTriMesh)
+}
+
+/// [`trimesh_from_mesh`] with [`TriMeshFlags::ORIENTED`], for static-hardware
+/// **target** meshes: the flag precomputes pseudo-normals once at build time,
+/// which is what makes `PointProjection::is_inside` winding-derived — the
+/// containment signal [`region_depth_mm`] classifies coil vertices with
+/// (parry3d 0.28.0, `src/query/point/point_composite_shape.rs`). The flag
+/// changes no vertex/index data, so distance/closest-point results are
+/// identical to a plain build. On a non-watertight target the classification
+/// degrades to the nearest-face winding test (still the locally correct sign
+/// for a wall crossing), never to a silent failure.
+fn oriented_target_trimesh(mesh: &geom::Mesh) -> Result<TriMesh, MeshToTriMeshError> {
+    let (vertices, indices) = trimesh_buffers(mesh)?;
+    TriMesh::with_flags(vertices, indices, TriMeshFlags::ORIENTED)
+        .map_err(MeshToTriMeshError::InvalidTriMesh)
 }
 
 /// Relate two world-frame parry triangle meshes within `margin_m` metres, with
@@ -662,7 +720,7 @@ fn hardware_violations_from_trimeshes(
     let targets: Vec<(&HardwareTarget, TriMesh)> = hardware
         .iter()
         .map(|target| {
-            let tm = trimesh_from_mesh(&target.mesh)
+            let tm = oriented_target_trimesh(&target.mesh)
                 .unwrap_or_else(|e| panic!("hardware TriMesh for '{}': {e:?}", target.label));
             (target, tm)
         })
@@ -717,6 +775,26 @@ fn hardware_target_contact(
     if !contact.overlapping && contact.gap_mm > near_threshold_mm {
         return None;
     }
+    let regions = if contact.overlapping {
+        contact_regions(coil_tm, hw)
+    } else {
+        Vec::new()
+    };
+    // Hits anchor the marker at the deepest region's representative — the
+    // point panels and 3D callouts should single out. A hit with no confirmed
+    // region (a touching pair whose per-triangle GJK never crosses) and every
+    // near miss keep the legacy closest-points/projection marker.
+    let marker = regions
+        .iter()
+        .max_by(|a, b| a.deepest_mm.total_cmp(&b.deepest_mm))
+        .map(|deepest| Witness {
+            on_a: deepest.representative,
+            on_b: hw
+                .project_local_point(Vector::from(deepest.representative), false)
+                .point
+                .to_array(),
+        })
+        .or_else(|| contact_marker(coil_tm, hw, contact));
     Some(HardwareTargetContact {
         target_key: target_key.to_string(),
         target_label: target_label.to_string(),
@@ -726,8 +804,207 @@ fn hardware_target_contact(
         } else {
             HardwareSeverity::Near
         },
-        marker: contact_marker(coil_tm, hw, contact),
+        marker,
+        regions,
     })
+}
+
+/// Connected coil-surface overlap regions for one intersecting coil↔target
+/// pair, ordered by smallest coil-triangle id (deterministic across runs).
+/// `target_tm` must be built by [`oriented_target_trimesh`].
+///
+/// ## Decision record (parry3d 0.28.0, registry source, 2026-06-11)
+/// Candidate pairs come from each coil triangle's AABB queried against the
+/// target's **prebuilt** BVH (`TriMesh::bvh()` + `Bvh::intersect_aabb`,
+/// `src/partitioning/bvh/bvh_queries.rs:203`), each confirmed with the public
+/// triangle↔triangle `query::intersection_test` GJK dispatch — O(coil_tris ×
+/// log target_tris), no BVH rebuilds. The plan's alternatives were rejected on
+/// source inspection: `transformation::intersect_meshes` is a full CSG boolean
+/// that requires watertight inputs and allocates a whole output mesh, and its
+/// `triangle_triangle_intersection` helper is `pub(crate)` — not callable.
+/// Confirmed coil triangles are clustered into connected regions by union–find
+/// over shared coil vertex *indices* (the U-channel/tube generators emit
+/// indexed shared vertices, so index identity is mesh adjacency).
+fn contact_regions(coil_tm: &TriMesh, target_tm: &TriMesh) -> Vec<ContactRegion> {
+    assert!(
+        target_tm.pseudo_normals_if_oriented().is_some(),
+        "contact_regions requires an ORIENTED target TriMesh (see oriented_target_trimesh)"
+    );
+
+    let id = Pose::IDENTITY;
+    let coil_indices = coil_tm.indices();
+    let crossing: Vec<u32> = (0..coil_indices.len() as u32)
+        .filter(|&tri_id| {
+            let tri = coil_tm.triangle(tri_id);
+            target_tm
+                .bvh()
+                .intersect_aabb(&tri.local_aabb())
+                .any(|target_tri| {
+                    query::intersection_test(&id, &tri, &id, &target_tm.triangle(target_tri))
+                        .expect(
+                        "triangle↔triangle intersection_test is supported by the default dispatcher",
+                    )
+                })
+        })
+        .collect();
+    if crossing.is_empty() {
+        return Vec::new();
+    }
+
+    // Union–find over shared vertex indices clusters the crossing triangles.
+    let mut slots = UnionFind::new(crossing.len());
+    let mut slot_by_vertex: HashMap<u32, usize> = HashMap::new();
+    for (slot, &tri_id) in crossing.iter().enumerate() {
+        for &vertex in &coil_indices[tri_id as usize] {
+            match slot_by_vertex.entry(vertex) {
+                Entry::Occupied(seen) => slots.union(slot, *seen.get()),
+                Entry::Vacant(first) => {
+                    first.insert(slot);
+                }
+            }
+        }
+    }
+    let mut clusters_by_root: HashMap<usize, Vec<u32>> = HashMap::new();
+    for (slot, &tri_id) in crossing.iter().enumerate() {
+        clusters_by_root
+            .entry(slots.find(slot))
+            .or_default()
+            .push(tri_id);
+    }
+    // `crossing` ascends, so each cluster's first entry is its smallest id;
+    // sorting by it pins region order (HashMap iteration order is not stable).
+    let mut clusters: Vec<Vec<u32>> = clusters_by_root.into_values().collect();
+    clusters.sort_unstable_by_key(|cluster| cluster[0]);
+
+    let tris_by_vertex = coil_vertex_adjacency(coil_tm);
+    clusters
+        .iter()
+        .map(|cluster| ContactRegion {
+            representative: cluster_representative(coil_tm, cluster),
+            deepest_mm: region_depth_mm(coil_tm, target_tm, cluster, &tris_by_vertex),
+        })
+        .collect()
+}
+
+/// Coil-mesh vertex→triangles adjacency, indexed by vertex id.
+fn coil_vertex_adjacency(coil_tm: &TriMesh) -> Vec<Vec<u32>> {
+    let mut tris_by_vertex = vec![Vec::new(); coil_tm.vertices().len()];
+    for (tri_id, tri) in coil_tm.indices().iter().enumerate() {
+        for &vertex in tri {
+            tris_by_vertex[vertex as usize].push(tri_id as u32);
+        }
+    }
+    tris_by_vertex
+}
+
+/// Representative point ON one region, in **metres**: the mean of the
+/// cluster's triangle centroids, pulled back onto the nearest cluster triangle
+/// (the raw mean of a band wrapping a tube sits inside the tube, so the
+/// pull-back keeps the marker on the coil surface).
+fn cluster_representative(coil_tm: &TriMesh, cluster: &[u32]) -> [f32; 3] {
+    let centroid_mean = cluster
+        .iter()
+        .map(|&tri_id| {
+            let tri = coil_tm.triangle(tri_id);
+            (tri.a + tri.b + tri.c) / 3.0
+        })
+        .sum::<Vector>()
+        / cluster.len() as f32;
+    cluster
+        .iter()
+        .map(|&tri_id| {
+            coil_tm
+                .triangle(tri_id)
+                .project_local_point(centroid_mean, false)
+                .point
+        })
+        .min_by(|a, b| {
+            (*a - centroid_mean)
+                .length_squared()
+                .total_cmp(&(*b - centroid_mean).length_squared())
+        })
+        .expect("contact_regions never emits an empty cluster")
+        .to_array()
+}
+
+/// Max penetration of the coil into the target for one region, in
+/// **millimetres** (≥ 0): a breadth-first walk from the region's triangles
+/// over coil vertex adjacency; every visited vertex is classified
+/// inside/outside the ORIENTED target (pseudo-normal containment) and inside
+/// vertices score their distance to the target surface. Only inside vertices
+/// keep expanding, so the walk covers exactly the penetrating component the
+/// region bounds and stops at its surface-crossing ring.
+///
+/// Honest limits, not fabrications: vertex sampling under-reports slivers
+/// shallower than the coil tessellation (a triangle corner poking through
+/// between vertices scores 0), and a non-watertight target degrades the
+/// inside test to the nearest-face winding sign.
+fn region_depth_mm(
+    coil_tm: &TriMesh,
+    target_tm: &TriMesh,
+    cluster: &[u32],
+    tris_by_vertex: &[Vec<u32>],
+) -> f32 {
+    let coil_vertices = coil_tm.vertices();
+    let coil_indices = coil_tm.indices();
+    let mut visited = vec![false; coil_vertices.len()];
+    let mut frontier: VecDeque<u32> = VecDeque::new();
+    for &tri_id in cluster {
+        for &vertex in &coil_indices[tri_id as usize] {
+            if !visited[vertex as usize] {
+                visited[vertex as usize] = true;
+                frontier.push_back(vertex);
+            }
+        }
+    }
+
+    let mut deepest_m: f32 = 0.0;
+    while let Some(vertex) = frontier.pop_front() {
+        let point = coil_vertices[vertex as usize];
+        let (projection, _) = target_tm.project_local_point_and_get_location(point, true);
+        if !projection.is_inside {
+            continue;
+        }
+        deepest_m = deepest_m.max((point - projection.point).length());
+        for &tri_id in &tris_by_vertex[vertex as usize] {
+            for &neighbour in &coil_indices[tri_id as usize] {
+                if !visited[neighbour as usize] {
+                    visited[neighbour as usize] = true;
+                    frontier.push_back(neighbour);
+                }
+            }
+        }
+    }
+    deepest_m * M_TO_MM
+}
+
+/// Minimal union–find over dense slot indices (path-halving find, naive
+/// union) — just enough to cluster crossing triangles without a new crate.
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(len: usize) -> UnionFind {
+        UnionFind {
+            parent: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, mut slot: usize) -> usize {
+        while self.parent[slot] != slot {
+            self.parent[slot] = self.parent[self.parent[slot]];
+            slot = self.parent[slot];
+        }
+        slot
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (root_a, root_b) = (self.find(a), self.find(b));
+        if root_a != root_b {
+            self.parent[root_a] = root_b;
+        }
+    }
 }
 
 /// One static-hardware target with its parry [`TriMesh`] prebuilt.
@@ -802,7 +1079,7 @@ impl MachineShapes {
     /// targets, which the interference report is defined over.
     pub fn build(hardware: &[HardwareTarget]) -> Result<MachineShapes, MachineShapesError> {
         let targets = par_map(hardware, |target| {
-            let trimesh = trimesh_from_mesh(&target.mesh).map_err(|error| {
+            let trimesh = oriented_target_trimesh(&target.mesh).map_err(|error| {
                 MachineShapesError::InvalidTargetMesh {
                     label: target.label.clone(),
                     error,
