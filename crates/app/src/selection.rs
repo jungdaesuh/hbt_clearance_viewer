@@ -305,9 +305,9 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
         return;
     }
 
-    // A static-hardware mesh selects that hardware target. A non-selectable hit (a
-    // CAD/generated overlay coil, the context-only umbilic) leaves the selection
-    // alone.
+    // A static-hardware mesh selects that hardware target. A non-selectable hit
+    // (legacy banana frame, CAD/generated overlay coil, context-only umbilic)
+    // leaves the selection alone.
     if let Ok(group) = targets.groups.get(entity) {
         if group.0.is_static_hardware() {
             click.propagate(false);
@@ -670,9 +670,9 @@ mod tests {
     #[test]
     fn static_target_key_resolves_only_real_hardware() {
         assert_eq!(static_target_key("vessel"), Some("vessel"));
-        assert_eq!(static_target_key("banana-frame"), Some("banana-frame"));
         // Overlay/context groups are never contact targets, so their keys do not
         // resolve — the cursor skips any stray entry naming them.
+        assert_eq!(static_target_key("banana-frame"), None);
         assert_eq!(static_target_key("cad-coils"), None);
         assert_eq!(static_target_key("umbilic"), None);
         assert_eq!(static_target_key("not-a-key"), None);

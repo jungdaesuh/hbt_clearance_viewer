@@ -859,13 +859,13 @@ fn shared_static_hardware_targets_cover_assembly_glb() {
             HardwareGroup::Remc => (106_540, 92_000),
             HardwareGroup::FramePieces => (9_868, 12_000),
             HardwareGroup::Sample => (22_096, 31_512),
-            HardwareGroup::Banana => (2_048, 4_096),
             HardwareGroup::LimiterSections => (2_584, 5_192),
             HardwareGroup::QuartzSpoolsGeneric => (3_200, 6_400),
             HardwareGroup::QuartzSpoolsThick => (1_200, 2_400),
-            HardwareGroup::Umbilic | HardwareGroup::CadCoil | HardwareGroup::GeneratedCoil => {
-                unreachable!()
-            }
+            HardwareGroup::Banana
+            | HardwareGroup::Umbilic
+            | HardwareGroup::CadCoil
+            | HardwareGroup::GeneratedCoil => unreachable!(),
         };
         assert_eq!(
             mesh.positions.len(),
@@ -950,6 +950,57 @@ fn viewer_artifact_generated_solids_and_hardware_share_identity_metre_frame() {
         generated_to_vessel_m.is_finite() && (0.0..=3.0).contains(&generated_to_vessel_m),
         "generated solid/vessel identity distance {generated_to_vessel_m} m outside machine scale"
     );
+}
+
+#[test]
+fn viewer_artifact_report_path_excludes_render_only_hardware() {
+    let artifact =
+        parse_boozer_render_artifact(BOOZER_ARTIFACT_JSON).expect("viewer artifact parses");
+    let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
+    let hardware: Vec<HardwareTarget> = HardwareGroup::STATIC_HARDWARE
+        .iter()
+        .map(|group| {
+            HardwareTarget::new(
+                group.key(),
+                group.label(),
+                extract_meshes(&document, &buffers, group.exact_node_names()),
+            )
+        })
+        .collect();
+
+    let report_keys: Vec<&str> = hardware.iter().map(|target| target.key.as_str()).collect();
+    assert_eq!(
+        report_keys,
+        [
+            "vessel",
+            "shells",
+            "sensors",
+            "solenoid",
+            "remc",
+            "frame",
+            "sample",
+            "limiter",
+            "quartz-spools-generic",
+            "quartz-spools-thick"
+        ],
+        "report-style hardware groups must be exactly the static contact inventory"
+    );
+    assert!(
+        !report_keys.contains(&"banana-frame"),
+        "banana-frame is render-only context and must not appear in reporter hardware_groups"
+    );
+
+    let contacts = hardware_violations(&artifact.to_coil_set(), &artifact.to_params(), &hardware);
+    for contact in &contacts {
+        assert!(
+            contact
+                .targets
+                .iter()
+                .all(|target| target.target_key != "banana-frame"),
+            "{} must not report banana-frame contact targets",
+            contact.coil
+        );
+    }
 }
 
 #[test]
