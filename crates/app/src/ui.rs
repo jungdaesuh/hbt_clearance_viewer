@@ -14,6 +14,8 @@
 //! primary camera; no separate UI camera is spawned). Clicks/drags arrive as
 //! `Pointer` observer events (`UiPickingPlugin` ships in `DefaultPlugins`).
 
+use std::collections::BTreeSet;
+
 use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::picking::hover::HoverMap;
@@ -27,6 +29,8 @@ use crate::csv_load::{DropHover, OpenDesignDialogRequest};
 use crate::materials::ClipMaterial;
 use crate::orient::OrientationAids;
 use crate::palette::Severity;
+use crate::scene::ViolationMarker;
+use crate::selection::{FocusedViolation, Selected};
 use crate::state::{
     design_violation_summary, AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils,
     CoilsChanged, ColorMode, CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus,
@@ -34,7 +38,10 @@ use crate::state::{
     LoadedDesignId, LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns, MachineMeshes,
     ReportComputeStatus, ViewMode, ViolationFilter,
 };
-use hbt_clearance_core::{HardwareSeverity, HardwareTargetContact, Params};
+use hbt_clearance_core::{
+    HardwareGroup, HardwareSeverity, HardwareTargetContact, HardwareViolation, Params,
+    HARDWARE_NEAR_MISS_MM,
+};
 
 /// Installs the UI: one startup spawn of the whole tree, plus the per-frame
 /// systems that reflect resource state back into the widgets (segmented
@@ -47,6 +54,7 @@ impl Plugin for UiPlugin {
             .init_resource::<PointerOverUi>()
             .init_resource::<ControlsOverlayVisible>()
             .init_resource::<ProvenanceVisible>()
+            .init_resource::<ExpandedViolationTargets>()
             .add_systems(Startup, spawn_ui)
             // The UI-over-pointer flag is the SSOT both `scroll_panels` (this
             // module) and the camera gate (`camera.rs`) read so one wheel event
@@ -70,6 +78,7 @@ impl Plugin for UiPlugin {
                     sync_violation_toggles,
                     sync_aids_checkbox,
                     sync_loaded_design_list,
+                    sync_selection_inspector,
                     sync_controls_overlay,
                     sync_fly_badge,
                     update_drop_affordance,
@@ -90,6 +99,30 @@ struct ControlsOverlayVisible(bool);
 /// toggle. Consumed by [`sync_provenance_panel`].
 #[derive(Resource, Debug, Clone, Copy, Default)]
 struct ProvenanceVisible(bool);
+
+/// The set of `(design, target)` panel rows the user has expanded to see their
+/// per-coil contacts. The open-state lives here, not on the row entities, because
+/// [`sync_loaded_design_list`] despawns/respawns every row on each report change —
+/// per-entity state would evaporate. Keyed by `(design id, report target key)`.
+#[derive(Resource, Debug, Clone, Default)]
+struct ExpandedViolationTargets(BTreeSet<(LoadedDesignId, String)>);
+
+impl ExpandedViolationTargets {
+    /// Whether this design's row for `target_key` is currently expanded.
+    fn is_expanded(&self, design_id: LoadedDesignId, target_key: &str) -> bool {
+        // `BTreeSet` has no borrowed-tuple lookup, so the key is rebuilt; the set is
+        // single-digits long (only expanded rows live here), so this is cheap.
+        self.0.contains(&(design_id, target_key.to_string()))
+    }
+
+    /// Flip one design/target row's open-state.
+    fn toggle(&mut self, design_id: LoadedDesignId, target_key: String) {
+        let key = (design_id, target_key);
+        if !self.0.remove(&key) {
+            self.0.insert(key);
+        }
+    }
+}
 
 /// Whether the mouse pointer is currently over any UI node. The single source of
 /// truth gate between panel scrolling and scene zoom: [`scroll_panels`] only
@@ -143,15 +176,21 @@ fn clamp_scroll_y(current: f32, delta: f32, viewport: f32, content: f32) -> f32 
 /// Route this frame's wheel delta to the hovered scrollable panel's
 /// [`ScrollPosition`], clamped to its range. Gated on [`PointerOverUi`] so it only
 /// fires over a panel — the camera's zoom is disabled in the same state, so a wheel
-/// notch scrolls the panel XOR zooms the scene (the SSOT mutual exclusion). Finds
-/// the hovered scroll node by walking the mouse pointer's hover hits for the (one)
-/// `overflow: scroll_y` panel; mirrors the canonical `bevy_ui` scroll example, minus
-/// its event-propagation indirection (our panels never nest scroll regions).
+/// notch scrolls the panel XOR zooms the scene (the SSOT mutual exclusion).
+///
+/// The hovered hit is almost never the scroll container itself: UI nodes block
+/// lower picks by default, so a row / button / text child under the cursor hides
+/// the container behind it from the [`HoverMap`]. The canonical `bevy_ui` scroll
+/// example reaches the container by letting `Pointer<Scroll>` bubble up the
+/// hierarchy; this system does the equivalent walk explicitly
+/// ([`scrollable_ancestor`]) so the wheel works over the whole panel area, not just
+/// the bare slivers of container background between rows.
 fn scroll_panels(
     over_ui: Res<PointerOverUi>,
     mode: Res<CameraMode>,
     scroll: Res<AccumulatedMouseScroll>,
     hover_map: Res<HoverMap>,
+    parents: Query<&ChildOf>,
     mut scrollables: Query<(&mut ScrollPosition, &Node, &ComputedNode)>,
 ) {
     // In fly mode the wheel is the speed control and the cursor is locked+hidden —
@@ -164,17 +203,37 @@ fn scroll_panels(
     };
     let delta = scroll_offset_pixels(&scroll);
     for entity in hits.keys() {
-        let Ok((mut position, node, computed)) = scrollables.get_mut(*entity) else {
+        let Some(target) = scrollable_ancestor(*entity, &parents, &scrollables) else {
             continue;
         };
-        if node.overflow.y != OverflowAxis::Scroll {
+        let Ok((mut position, _, computed)) = scrollables.get_mut(target) else {
             continue;
-        }
+        };
         let inverse_scale = computed.inverse_scale_factor();
         let viewport = computed.size().y * inverse_scale;
         let content = computed.content_size().y * inverse_scale;
         position.y = clamp_scroll_y(position.y, delta, viewport, content);
         return;
+    }
+}
+
+/// The nearest `overflow: scroll_y` node at or above `entity` in the UI tree, or
+/// `None` when no ancestor scrolls (e.g. a button in a fixed panel). Nested scroll
+/// regions resolve to the innermost one — the same precedence event bubbling gives.
+fn scrollable_ancestor(
+    entity: Entity,
+    parents: &Query<&ChildOf>,
+    scrollables: &Query<(&mut ScrollPosition, &Node, &ComputedNode)>,
+) -> Option<Entity> {
+    let mut current = entity;
+    loop {
+        if scrollables
+            .get(current)
+            .is_ok_and(|(_, node, _)| node.overflow.y == OverflowAxis::Scroll)
+        {
+            return Some(current);
+        }
+        current = parents.get(current).ok()?.parent();
     }
 }
 
@@ -248,8 +307,10 @@ const SMALL_FONT: f32 = 11.0;
 // --- Action / marker components ---------------------------------------------
 
 /// The control's effect when clicked. One enum keeps every click handler routed
-/// through a single observer (SSOT) instead of one observer kind per button.
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
+/// through a single observer (SSOT) instead of one observer kind per button. Not
+/// `Copy` because two variants carry owned strings (a report target key, a
+/// preformatted coordinate line); the handler clones the action per click.
+#[derive(Component, Debug, Clone, PartialEq)]
 enum Action {
     SetView(ViewMode),
     SetColor(ColorMode),
@@ -267,6 +328,19 @@ enum Action {
     ToggleControls,
     /// Collapse/expand the HUD's loaded-design provenance sub-panel.
     ToggleProvenance,
+    /// Expand/collapse one design's per-coil contacts for one hardware target,
+    /// keyed by the report's `(design id, target key)` in [`ExpandedViolationTargets`].
+    ToggleViolationTarget {
+        design_id: LoadedDesignId,
+        target_key: String,
+    },
+    /// Fly the camera to one contact point (report z-up frame) and log its
+    /// preformatted machine-coordinate line so it is selectable from the terminal
+    /// (the no-dependency "copy" fallback).
+    FocusContactPoint {
+        point: [f32; 3],
+        line: String,
+    },
 }
 
 /// A draggable slider track; the action says which resource the `[0,1]` value drives.
@@ -283,7 +357,7 @@ enum SliderKind {
 struct SliderFill(SliderKind);
 
 /// Tags a segmented button so the highlight sync can compare it to live state.
-#[derive(Component, Debug, Clone, Copy)]
+#[derive(Component, Debug, Clone)]
 struct SegmentOf(Action);
 
 /// Tags a checkbox's glyph `Text` so its visibility tracks the group's state.
@@ -487,7 +561,7 @@ const CONTROLS_HELP: [(&str, &str); 9] = [
     ("Right-drag / Shift-drag", "Pan"),
     ("Wheel / pinch", "Zoom to cursor"),
     ("F", "Frame selection"),
-    ("[ / ]", "Prev / next violation"),
+    ("[ / ]", "Prev / next contact point"),
     ("Space", "Toggle auto-spin"),
     ("C", "Fly mode (WASD+QE, wheel speed, Esc exits)"),
     ("R", "Reset view"),
@@ -894,14 +968,23 @@ fn spawn_provenance_subpanel(commands: &mut Commands, panel: Entity) {
 /// Top-right tools: design load/drop target plus camera buttons.
 fn spawn_tools(commands: &mut Commands) {
     let panel = commands
-        .spawn(panel_node(Node {
-            position_type: PositionType::Absolute,
-            top: px(12.0),
-            right: px(12.0),
-            width: px(PANEL_WIDTH),
-            row_gap: px(7.0),
-            ..default()
-        }))
+        .spawn((
+            panel_node(Node {
+                position_type: PositionType::Absolute,
+                top: px(12.0),
+                right: px(12.0),
+                width: px(PANEL_WIDTH),
+                row_gap: px(7.0),
+                // A window too short for the whole panel scrolls it instead of
+                // letting children paint past the border (the legend panel's
+                // pattern). The design list keeps its own inner scroll region;
+                // `scrollable_ancestor` routes the wheel to the innermost one.
+                max_height: percent(94.0),
+                overflow: Overflow::scroll_y(),
+                ..default()
+            }),
+            ScrollPosition::default(),
+        ))
         .id();
 
     add_design_load_target(commands, panel);
@@ -909,11 +992,17 @@ fn spawn_tools(commands: &mut Commands) {
     add_violation_toggle(commands, panel, ViolationToggle::NearMisses);
     add_violation_toggle(commands, panel, ViolationToggle::ViolationsOnly);
     add_loaded_design_list(commands, panel);
+    add_selection_inspector(commands, panel);
 
     let bar = commands
         .spawn(Node {
             flex_direction: FlexDirection::Row,
+            // The four buttons' min-content widths can exceed the panel interior
+            // (their labels wrap to two lines already); wrapping the bar keeps the
+            // last button inside the border instead of painting past it.
+            flex_wrap: FlexWrap::Wrap,
             column_gap: px(6.0),
+            row_gap: px(6.0),
             width: percent(100.0),
             ..default()
         })
@@ -1083,7 +1172,7 @@ fn add_segmented(commands: &mut Commands, parent: Entity, options: &[(&str, Acti
         .insert(ChildOf(parent))
         .id();
 
-    for &(label, action) in options {
+    for (label, action) in options {
         commands
             .spawn((
                 Button,
@@ -1099,9 +1188,9 @@ fn add_segmented(commands: &mut Commands, parent: Entity, options: &[(&str, Acti
                 },
                 BackgroundColor(CONTROL_BG),
                 BorderColor::all(LINE),
-                SegmentOf(action),
+                SegmentOf(action.clone()),
                 children![(
-                    Text::new(label),
+                    Text::new(*label),
                     TextFont {
                         font_size: 11.5,
                         ..default()
@@ -1110,7 +1199,7 @@ fn add_segmented(commands: &mut Commands, parent: Entity, options: &[(&str, Acti
                 )],
             ))
             .insert(ChildOf(row))
-            .observe(on_action_click(action));
+            .observe(on_action_click(action.clone()));
     }
 }
 
@@ -1462,6 +1551,555 @@ fn add_loaded_design_list(commands: &mut Commands, parent: Entity) {
         .insert(ChildOf(parent));
 }
 
+// --- Selection inspector ------------------------------------------------------
+
+/// Wrapper around the selection-inspector caption + row list; hidden while nothing
+/// is selected so the tools panel stays compact.
+#[derive(Component)]
+struct SelectionInspectorSection;
+
+/// The node [`sync_selection_inspector`] rebuilds the per-target rows under.
+#[derive(Component)]
+struct SelectionInspectorList;
+
+fn add_selection_inspector(commands: &mut Commands, parent: Entity) {
+    let section = commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Column,
+                display: Display::None,
+                ..default()
+            },
+            SelectionInspectorSection,
+        ))
+        .insert(ChildOf(parent))
+        .id();
+    add_caption(commands, section, "Selection");
+    // Unclamped: every row (the full 11-target inventory at most) is visible at
+    // once — reading the breakdown must not require scrolling. A window too short
+    // for the whole tools panel scrolls at the panel level instead (see
+    // `spawn_tools`).
+    commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(2.0),
+                margin: UiRect::bottom(px(5.0)),
+                ..default()
+            },
+            SelectionInspectorList,
+        ))
+        .insert(ChildOf(section));
+}
+
+/// Status of one static-hardware target relative to the selected coil. An
+/// unrecorded target is `Clear` by more than the near-miss band — the report only
+/// stores targets that overlap or sit within [`HARDWARE_NEAR_MISS_MM`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TargetRowStatus {
+    /// Overlapping; carries the deepest penetration in mm when the report
+    /// extracted contact regions, `None` for a region-less hit record.
+    Hit(Option<f32>),
+    Near(f32),
+    Clear,
+}
+
+/// The palette severity of an inspector row — [`Severity`]'s derived `Ord` is the
+/// one severity rank (worsening order), so the row sort never drifts from it.
+fn row_severity(status: TargetRowStatus) -> Severity {
+    match status {
+        TargetRowStatus::Hit(_) => Severity::Hit,
+        TargetRowStatus::Near(_) => Severity::Near,
+        TargetRowStatus::Clear => Severity::Ok,
+    }
+}
+
+/// Inspector status for one recorded coil↔target contact, trusting the report's
+/// own severity (the same field the markers and tint are built from) rather than
+/// re-deriving it from the overlap flag.
+fn row_status(target: &HardwareTargetContact) -> TargetRowStatus {
+    match target.severity() {
+        HardwareSeverity::Hit => TargetRowStatus::Hit(target.deepest_mm()),
+        HardwareSeverity::Near => TargetRowStatus::Near(target.contact.gap_mm),
+        HardwareSeverity::Clear => TargetRowStatus::Clear,
+    }
+}
+
+/// Worst-first row ordering shared by both inspector views: by severity, then hits
+/// by descending penetration depth (a depth-less hit sorts last among hits), then
+/// near misses by ascending gap; a stable sort keeps the input order within ties.
+fn target_row_order(a: TargetRowStatus, b: TargetRowStatus) -> std::cmp::Ordering {
+    row_severity(b)
+        .cmp(&row_severity(a))
+        .then_with(|| match (a, b) {
+            (TargetRowStatus::Hit(depth_a), TargetRowStatus::Hit(depth_b)) => {
+                depth_b.unwrap_or(0.0).total_cmp(&depth_a.unwrap_or(0.0))
+            }
+            (TargetRowStatus::Near(gap_a), TargetRowStatus::Near(gap_b)) => gap_a.total_cmp(&gap_b),
+            _ => std::cmp::Ordering::Equal,
+        })
+}
+
+/// Every static-hardware row for one coil, worst-first (hits, then near misses by
+/// ascending gap, then clear targets in inventory order) — so the inspector also
+/// answers "what is this coil *clear* of", which the violation rows alone cannot.
+/// `None` when the report has no entry for the coil (it is still being computed).
+fn coil_target_rows(
+    violations: &[HardwareViolation],
+    coil_id: &str,
+) -> Option<Vec<(HardwareGroup, TargetRowStatus)>> {
+    let violation = violations
+        .iter()
+        .find(|violation| violation.coil == coil_id)?;
+    let mut rows: Vec<(HardwareGroup, TargetRowStatus)> = HardwareGroup::STATIC_HARDWARE
+        .into_iter()
+        .map(|group| {
+            let status = violation
+                .targets
+                .iter()
+                .find(|target| target.target_key == group.key())
+                .map(row_status)
+                .unwrap_or(TargetRowStatus::Clear);
+            (group, status)
+        })
+        .collect();
+    rows.sort_by(|a, b| target_row_order(a.1, b.1));
+    Some(rows)
+}
+
+/// Coils contacting one static-hardware target, worst-first. Clear coils are
+/// omitted — for a hardware part the question is "what touches it".
+fn hardware_contact_rows(
+    violations: &[HardwareViolation],
+    target_key: &str,
+) -> Vec<(String, TargetRowStatus)> {
+    let mut rows: Vec<(String, TargetRowStatus)> = violations
+        .iter()
+        .filter_map(|violation| {
+            violation
+                .targets
+                .iter()
+                .find(|target| target.target_key == target_key)
+                .map(row_status)
+                .filter(|status| *status != TargetRowStatus::Clear)
+                .map(|status| (violation.coil.clone(), status))
+        })
+        .collect();
+    rows.sort_by(|a, b| target_row_order(a.1, b.1));
+    rows
+}
+
+/// Badge text + colour for one inspector row, leading with the severity glyph so
+/// the status is legible without colour. A hit with extracted regions states its
+/// deepest penetration as a negative figure (`✕ -4.2 mm`) — the mirror of a near
+/// miss's positive gap; a region-less hit keeps the plain `✕ hit`. A clear row
+/// states the guarantee as the gap bound (`✓ >5 mm`).
+fn target_status_text(status: TargetRowStatus) -> (String, Color) {
+    match status {
+        TargetRowStatus::Hit(Some(depth_mm)) => {
+            (format!("{} -{depth_mm:.1} mm", Severity::Hit.glyph()), BAD)
+        }
+        TargetRowStatus::Hit(None) => (format!("{} hit", Severity::Hit.glyph()), BAD),
+        TargetRowStatus::Near(gap) => (format!("{} {gap:.1} mm", Severity::Near.glyph()), WARN),
+        TargetRowStatus::Clear => (
+            format!("{} >{HARDWARE_NEAR_MISS_MM:.0} mm", Severity::Ok.glyph()),
+            OK,
+        ),
+    }
+}
+
+/// UI label for a static-hardware target key (falls back to the raw key, which
+/// cannot happen for keys produced by [`crate::state::Group::target_key`]).
+fn hardware_label_for_key(key: &'static str) -> &'static str {
+    HardwareGroup::STATIC_HARDWARE
+        .into_iter()
+        .find(|group| group.key() == key)
+        .map(|group| group.label())
+        .unwrap_or(key)
+}
+
+/// Rebuild the selection inspector when the selection, the violation focus, or the
+/// contact report changes: a selected coil gets its full static-hardware breakdown
+/// (including explicit clear targets), a selected hardware part gets the coils
+/// contacting it, and the `[`/`]`-or-marker-focused target row is called out with
+/// `▶` + accent — so "which hardware does this marker touch" is answered in text.
+fn sync_selection_inspector(
+    mut commands: Commands,
+    selected: Res<Selected>,
+    focused: Res<FocusedViolation>,
+    hardware: Res<HardwareContacts>,
+    status: Res<ReportComputeStatus>,
+    mut sections: Query<&mut Node, With<SelectionInspectorSection>>,
+    lists: Query<Entity, With<SelectionInspectorList>>,
+) {
+    if !selected.is_changed()
+        && !focused.is_changed()
+        && !hardware.is_changed()
+        && !status.is_changed()
+    {
+        return;
+    }
+    let Ok(mut section) = sections.single_mut() else {
+        return;
+    };
+    let Ok(list) = lists.single() else {
+        return;
+    };
+    let desired = if *selected == Selected::None {
+        Display::None
+    } else {
+        Display::Flex
+    };
+    // Compare before writing: a `Mut<Node>` deref-write marks the node changed and
+    // forces a relayout even for the same value, so an idle recompute with nothing
+    // selected must not touch it.
+    let display_changed = section.display != desired;
+    if display_changed {
+        section.display = desired;
+    }
+    if *selected == Selected::None {
+        // Drop the stale rows once on hide; nothing to rebuild while hidden.
+        if display_changed {
+            commands.entity(list).despawn_related::<Children>();
+        }
+        return;
+    }
+    // The report only lacks rows for the selection while a recompute is in flight
+    // — except a stale coil selection surviving a design swap, which an honest
+    // note distinguishes from "still computing".
+    let pending_note = if status.pending {
+        "checking…"
+    } else {
+        "not in the current report"
+    };
+    commands.entity(list).despawn_related::<Children>();
+    match &*selected {
+        Selected::None => {}
+        Selected::Coil(coil_id) => {
+            add_inspector_header(&mut commands, list, coil_id);
+            let violations = hardware.0.as_deref();
+            match violations.and_then(|violations| coil_target_rows(violations, coil_id)) {
+                Some(rows) => {
+                    for (group, status) in rows {
+                        let focused_region = match &focused.0 {
+                            Some((coil, key, region)) if coil == coil_id && *key == group.key() => {
+                                Some(*region)
+                            }
+                            _ => None,
+                        };
+                        add_inspector_row(
+                            &mut commands,
+                            list,
+                            group.label(),
+                            status,
+                            focused_region.is_some(),
+                            InspectorRowAction::SelectHardware(group.key()),
+                        );
+                        // The focused row unrolls its individual contact points —
+                        // one clickable machine-coordinate line per extracted
+                        // region (a single witness line for region-less records),
+                        // from the report's physical frame (never the
+                        // render-frame marker transform).
+                        if let (Some(region), Some(record)) = (
+                            focused_region,
+                            violations.and_then(|violations| {
+                                contact_record(violations, coil_id, group.key())
+                            }),
+                        ) {
+                            add_contact_point_lines(&mut commands, list, record, region);
+                        }
+                    }
+                }
+                None => add_inspector_note(&mut commands, list, pending_note),
+            }
+        }
+        Selected::Hardware(key) => {
+            add_inspector_header(&mut commands, list, hardware_label_for_key(key));
+            match hardware.0.as_deref() {
+                Some(violations) => {
+                    let rows = hardware_contact_rows(violations, key);
+                    if rows.is_empty() {
+                        add_inspector_note(
+                            &mut commands,
+                            list,
+                            &format!("no coil contacts (>{HARDWARE_NEAR_MISS_MM:.0} mm)"),
+                        );
+                    }
+                    for (coil, status) in rows {
+                        let label = middle_ellipsize(&coil, 22);
+                        let is_focused = matches!(
+                            &focused.0,
+                            Some((fcoil, fkey, _)) if *fcoil == coil && fkey == key
+                        );
+                        let region = contact_record(violations, &coil, key)
+                            .map(deepest_region_index)
+                            .unwrap_or(0);
+                        add_inspector_row(
+                            &mut commands,
+                            list,
+                            &label,
+                            status,
+                            is_focused,
+                            InspectorRowAction::SelectCoil {
+                                coil: coil.clone(),
+                                target_key: key,
+                                region,
+                            },
+                        );
+                    }
+                }
+                None => add_inspector_note(&mut commands, list, pending_note),
+            }
+        }
+    }
+}
+
+/// The inspector's first line: what is selected, middle-ellipsized to the panel.
+fn add_inspector_header(commands: &mut Commands, parent: Entity, title: &str) {
+    commands
+        .spawn((
+            Text::new(middle_ellipsize(title, 30)),
+            TextFont {
+                font_size: 11.0,
+                ..default()
+            },
+            TextColor(TXT),
+        ))
+        .insert(ChildOf(parent));
+}
+
+/// What clicking an inspector row selects — the other side of the displayed
+/// contact, so the inspector doubles as drill-around navigation: a coil row
+/// selects that coil and focuses its contact with the inspected hardware
+/// (mirroring a 3D marker click); a hardware row selects that hardware part.
+/// Owned data, because rows are rebuilt from the report on every change.
+#[derive(Component, Clone)]
+enum InspectorRowAction {
+    SelectCoil {
+        coil: String,
+        target_key: &'static str,
+        /// Which contact region the row-level focus lands on — the deepest one
+        /// of the record (`0` when it carries no regions), computed at row-build
+        /// time so the click handler stays report-free.
+        region: usize,
+    },
+    SelectHardware(&'static str),
+}
+
+/// Apply a clicked row's [`InspectorRowAction`]. A coil row also flies the camera
+/// to its contact's spawned marker — the same flight a 3D marker click or a
+/// `[`/`]` step performs — so "show me that contact" is one click from the panel.
+/// A hardware selection leaves the old violation focus to
+/// `selection::clear_stale_violation_focus` (the janitor reacting to the
+/// `Selected` change), keeping the focus writers minimal.
+fn on_inspector_row_click(
+    mut click: On<Pointer<Click>>,
+    rows: Query<&InspectorRowAction>,
+    markers: Query<(&ViolationMarker, &GlobalTransform)>,
+    mut selected: ResMut<Selected>,
+    mut focused: ResMut<FocusedViolation>,
+    mut camera_cmd: MessageWriter<CameraCommand>,
+) {
+    let Ok(action) = rows.get(click.entity) else {
+        return;
+    };
+    click.propagate(false);
+    match action {
+        InspectorRowAction::SelectCoil {
+            coil,
+            target_key,
+            region,
+        } => {
+            *selected = Selected::Coil(coil.clone());
+            focused.0 = Some((coil.clone(), target_key, *region));
+            // No marker spawned (e.g. a near-miss while the overlay hides them):
+            // select + focus still land, the camera just stays put.
+            if let Some((_, transform)) = markers.iter().find(|(marker, _)| {
+                marker.coil == *coil && marker.target_key == *target_key && marker.region == *region
+            }) {
+                camera_cmd.write(CameraCommand::Focus(transform.translation()));
+            }
+        }
+        InspectorRowAction::SelectHardware(key) => {
+            *selected = Selected::Hardware(key);
+        }
+    }
+}
+
+/// Hover affordance for clickable inspector rows — resting fill is transparent
+/// (unlike [`HoverFill`] tool buttons, whose resting fill is `CONTROL_BG`).
+fn on_inspector_row_hover_enter(
+    ev: On<Pointer<Over>>,
+    mut rows: Query<&mut BackgroundColor, With<InspectorRowAction>>,
+) {
+    if let Ok(mut bg) = rows.get_mut(ev.entity) {
+        bg.0 = CONTROL_HOVER;
+    }
+}
+
+fn on_inspector_row_hover_leave(
+    ev: On<Pointer<Out>>,
+    mut rows: Query<&mut BackgroundColor, With<InspectorRowAction>>,
+) {
+    if let Ok(mut bg) = rows.get_mut(ev.entity) {
+        bg.0 = Color::NONE;
+    }
+}
+
+/// One clickable `label …… status` inspector line; the focused violation row leads
+/// with `▶` and the accent colour so it reads as "this is the marker you clicked /
+/// stepped to" without relying on colour alone.
+fn add_inspector_row(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    status: TargetRowStatus,
+    is_focused: bool,
+    action: InspectorRowAction,
+) {
+    let row = commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: px(7.0),
+                padding: UiRect::axes(px(3.0), px(1.0)),
+                border_radius: BorderRadius::all(px(4.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+            action,
+        ))
+        .insert(ChildOf(parent))
+        .observe(on_inspector_row_click)
+        .observe(on_inspector_row_hover_enter)
+        .observe(on_inspector_row_hover_leave)
+        .id();
+    let label_text = if is_focused {
+        format!("▶ {label}")
+    } else {
+        label.to_string()
+    };
+    commands
+        .spawn((
+            Text::new(label_text),
+            TextFont {
+                font_size: 10.5,
+                ..default()
+            },
+            TextColor(if is_focused { ACCENT } else { TXT }),
+        ))
+        .insert(ChildOf(row));
+    let (status_text, status_color) = target_status_text(status);
+    commands
+        .spawn((
+            Text::new(status_text),
+            TextFont {
+                font_size: 10.5,
+                ..default()
+            },
+            TextColor(status_color),
+            // The status never shrinks — a too-long label wraps instead of the
+            // gap figure splitting across lines.
+            Node {
+                flex_shrink: 0.0,
+                ..default()
+            },
+        ))
+        .insert(ChildOf(row));
+}
+
+/// A dim single-line note in place of rows (report pending, or nothing contacts
+/// the selected hardware).
+fn add_inspector_note(commands: &mut Commands, parent: Entity, note: &str) {
+    commands
+        .spawn((
+            Text::new(note),
+            TextFont {
+                font_size: 10.5,
+                ..default()
+            },
+            TextColor(DIM),
+        ))
+        .insert(ChildOf(parent));
+}
+
+/// The focused contact's individual points, indented under its inspector row: one
+/// machine-coordinate line per extracted region (`① R … · φ … · Z …`, the focused
+/// region in accent), or a single unnumbered witness line for a region-less
+/// record. Each line is a small `Button`: clicking flies the camera to that point
+/// and logs the line via `info!` (the no-dependency "copy" fallback).
+fn add_contact_point_lines(
+    commands: &mut Commands,
+    parent: Entity,
+    record: &HardwareTargetContact,
+    focused_region: usize,
+) {
+    if record.regions.is_empty() {
+        let Some(point) = contact_witness_midpoint(record) else {
+            return;
+        };
+        let line = format_machine_coords(machine_coords(point));
+        add_contact_point_line(commands, parent, point, line, true);
+        return;
+    }
+    for (index, region) in record.regions.iter().enumerate() {
+        let point = region.representative;
+        let line = format!(
+            "{} {}",
+            region_glyph(index),
+            format_machine_coords(machine_coords(point))
+        );
+        add_contact_point_line(commands, parent, point, line, index == focused_region);
+    }
+}
+
+/// Ordinal glyph for a contact-region line: circled digits `①`–`⑨` for the first
+/// nine regions, then a plain `10.`-style ordinal (regions per contact are
+/// realistically single digits).
+fn region_glyph(index: usize) -> String {
+    char::from_u32(0x2460 + index as u32)
+        .filter(|_| index < 9)
+        .map(String::from)
+        .unwrap_or_else(|| format!("{}.", index + 1))
+}
+
+/// One clickable contact-point line; the focused region reads in accent so "which
+/// spot is the camera on" is answered without colour-matching markers.
+fn add_contact_point_line(
+    commands: &mut Commands,
+    parent: Entity,
+    point: [f32; 3],
+    line: String,
+    is_focused: bool,
+) {
+    commands
+        .spawn((
+            Button,
+            Node {
+                margin: UiRect::left(px(10.0)),
+                padding: UiRect::axes(px(2.0), px(1.0)),
+                border_radius: BorderRadius::all(px(4.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+            children![(
+                Text::new(line.clone()),
+                TextFont {
+                    font_size: 10.5,
+                    ..default()
+                },
+                TextColor(if is_focused { ACCENT } else { TXT }),
+            )],
+        ))
+        .insert(ChildOf(parent))
+        .observe(on_action_click(Action::FocusContactPoint { point, line }));
+}
+
 /// `Display::Flex` when the check glyph should be shown, `Display::None` otherwise.
 fn glyph_display(checked: bool) -> Display {
     if checked {
@@ -1506,6 +2144,7 @@ struct ClickCtx<'w, 's> {
     orientation_aids: ResMut<'w, OrientationAids>,
     controls_overlay: ResMut<'w, ControlsOverlayVisible>,
     provenance: ResMut<'w, ProvenanceVisible>,
+    expanded_targets: ResMut<'w, ExpandedViolationTargets>,
     hardware: Res<'w, HardwareContacts>,
     design_load: MessageWriter<'w, OpenDesignDialogRequest>,
     coils_changed: MessageWriter<'w, CoilsChanged>,
@@ -1514,11 +2153,12 @@ struct ClickCtx<'w, 's> {
 
 /// Build a click observer that applies `action`. A factory keeps every clickable
 /// widget routed through the one `apply_action` path (SSOT) while still carrying the
-/// per-widget action by value.
+/// per-widget action by value. The action is cloned per click because `Fn` only
+/// borrows its captures and `Action` is no longer `Copy` (it carries owned strings).
 fn on_action_click(action: Action) -> impl Fn(On<Pointer<Click>>, ClickCtx) {
     move |mut ev, mut ctx| {
         ev.propagate(false);
-        apply_action(action, &mut ctx);
+        apply_action(action.clone(), &mut ctx);
     }
 }
 
@@ -1554,6 +2194,17 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
         Action::ToggleOrientationAids => ctx.orientation_aids.0 = !ctx.orientation_aids.0,
         Action::ToggleControls => ctx.controls_overlay.0 = !ctx.controls_overlay.0,
         Action::ToggleProvenance => ctx.provenance.0 = !ctx.provenance.0,
+        // Flip one design/target row's open-state; `sync_loaded_design_list`
+        // rebuilds the rows because it gates on `ExpandedViolationTargets` changing.
+        Action::ToggleViolationTarget {
+            design_id,
+            target_key,
+        } => ctx.expanded_targets.toggle(design_id, target_key),
+        Action::FocusContactPoint { point, line } => {
+            ctx.camera_cmd
+                .write(CameraCommand::Focus(zup_to_render(point)));
+            bevy::log::info!("{line}");
+        }
         Action::FocusDesignViolation(id) => {
             if let Some(target) = focus_point_for_design(&ctx.hardware, id) {
                 ctx.camera_cmd.write(CameraCommand::Focus(target));
@@ -1617,6 +2268,67 @@ fn severity_rank(severity: HardwareSeverity) -> u8 {
 
 fn zup_to_render(point: [f32; 3]) -> Vec3 {
     Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Vec3::from_array(point)
+}
+
+/// Cylindrical machine coordinates `(R metres, φ degrees, Z metres)` of a point in
+/// the report's physical z-up metre frame: `R = √(x²+y²)`, `φ = atan2(y, x)`,
+/// `Z = z`. φ is in `(−180°, 180]` (the `atan2` range) — this sign convention is
+/// **pending confirmation against the HBT-EP bench convention** (Open Questions in
+/// the implementation plan); only the formatting changes if the group uses `0–360°`.
+fn machine_coords(point: [f32; 3]) -> (f32, f32, f32) {
+    let r = point[0].hypot(point[1]);
+    let phi_deg = point[1].atan2(point[0]).to_degrees();
+    (r, phi_deg, point[2])
+}
+
+/// The one-line machine-coordinate readout, e.g. `R 0.920 m · φ 134.2° · Z +0.180 m`
+/// — R/Z to mm precision, φ to a tenth of a degree, Z signed so an above/below-mid
+/// contact reads at a glance. Pure so the format is unit-tested.
+fn format_machine_coords(coords: (f32, f32, f32)) -> String {
+    let (r, phi_deg, z) = coords;
+    format!("R {r:.3} m · φ {phi_deg:.1}° · Z {z:+.3} m")
+}
+
+/// The recorded coil↔target contact for one `(coil, target key)`, or `None` when
+/// the report has no such record. The witness source for the focused coordinate
+/// readout and the region lookup behind row-level focus.
+fn contact_record<'a>(
+    violations: &'a [HardwareViolation],
+    coil_id: &str,
+    target_key: &str,
+) -> Option<&'a HardwareTargetContact> {
+    violations
+        .iter()
+        .find(|violation| violation.coil == coil_id)?
+        .targets
+        .iter()
+        .find(|target| target.target_key == target_key)
+}
+
+/// Index of a record's deepest contact region, `0` when it carries no regions —
+/// the region a row-level focus lands on (the worst spot of that contact).
+fn deepest_region_index(record: &HardwareTargetContact) -> usize {
+    record
+        .regions
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.deepest_mm.total_cmp(&b.1.deepest_mm))
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
+/// The physical-frame (z-up metre) location of one recorded contact: the midpoint of
+/// its witness — the `marker` projection if present, else the closest-points
+/// `contact.witness`. `None` when neither witness exists (no point to report). Read
+/// straight from the report so the coordinate readout never depends on the
+/// render-frame marker transform (which would report rotated coordinates).
+fn contact_witness_midpoint(record: &HardwareTargetContact) -> Option<[f32; 3]> {
+    let witness = record.marker.or(record.contact.witness)?;
+    Some([
+        (witness.on_a[0] + witness.on_b[0]) * 0.5,
+        (witness.on_a[1] + witness.on_b[1]) * 0.5,
+        (witness.on_a[2] + witness.on_b[2]) * 0.5,
+    ])
 }
 
 /// Slider press: jump the value to the click position (HTML range click-to-set).
@@ -1710,10 +2422,10 @@ fn sync_segmented_highlights(
     mut q: Query<(&SegmentOf, &mut BackgroundColor, &mut BorderColor)>,
 ) {
     for (seg, mut bg, mut border) in q.iter_mut() {
-        let active = match seg.0 {
-            Action::SetView(v) => *view == v,
-            Action::SetColor(c) => *color == c,
-            Action::SetCutaway(m) => cutaway.mode == m,
+        let active = match &seg.0 {
+            Action::SetView(v) => *view == *v,
+            Action::SetColor(c) => *color == *c,
+            Action::SetCutaway(m) => cutaway.mode == *m,
             _ => false,
         };
         let (fill, line) = if active {
@@ -2003,14 +2715,17 @@ fn sync_loaded_design_list(
     hardware: Res<HardwareContacts>,
     status: Res<ReportComputeStatus>,
     filter: Res<ViolationFilter>,
+    expanded: Res<ExpandedViolationTargets>,
     lists: Query<Entity, With<LoadedDesignList>>,
 ) {
-    // Rebuild on design changes and when the contact report lands/clears, so each
-    // row's hardware-contact badge stays live with the async check.
+    // Rebuild on design changes, when the contact report lands/clears (so each
+    // row's badge stays live with the async check), and when a target row is
+    // expanded/collapsed (the open-state lives in the resource, not the rows).
     if !loaded_jsons.is_changed()
         && !hardware.is_changed()
         && !status.is_changed()
         && !filter.is_changed()
+        && !expanded.is_changed()
     {
         return;
     }
@@ -2055,8 +2770,11 @@ fn sync_loaded_design_list(
             design_badge(design.visible, summary),
             design
                 .visible
-                .then(|| design_violation_detail(&hardware, design.id))
-                .flatten(),
+                .then(|| design_target_rows(&hardware, design.id))
+                .flatten()
+                .unwrap_or_default(),
+            &hardware,
+            &expanded,
         );
     }
     if visible_rows == 0 {
@@ -2141,18 +2859,138 @@ fn keep_in_violation_filter(visible: bool, summary: Option<DesignViolationSummar
             .unwrap_or(true)
 }
 
-fn design_violation_detail(
+/// One aggregated `label …… status` row in a design's panel entry: the worst
+/// state any of the design's coils is in against one hardware target, with the
+/// number of coils at that state. A target with both hits and near misses shows
+/// the hit side only — the per-coil split is reached by expanding the row. The
+/// `target_key` is the report key, used to key [`ExpandedViolationTargets`] and to
+/// look the per-coil records back up in [`design_coil_rows`].
+struct DesignTargetRow {
+    target_key: String,
+    label: String,
+    status: TargetRowStatus,
+    coils: usize,
+}
+
+/// Every hardware target the design's coils violate, worst-first (hits with the
+/// most coils first, then near misses tightest-first) — the panel's answer to
+/// "what does this design touch", which a single worst-target line cannot give.
+/// `None` while no report has been computed; empty when the design is clear.
+fn design_target_rows(
     hardware: &HardwareContacts,
     design_id: LoadedDesignId,
-) -> Option<String> {
-    let target = worst_target_for_design(hardware, design_id)?;
-    if target.contact.overlapping {
-        Some(format!("{} hit", target.target_label))
+) -> Option<Vec<DesignTargetRow>> {
+    let contacts = hardware.0.as_ref()?;
+    // Group the design's coil↔target records by target, keeping first-seen target
+    // order (the report follows the static-hardware inventory, and the list is
+    // single digits long — a map would only buy nondeterminism).
+    let mut grouped: Vec<(&str, Vec<&HardwareTargetContact>)> = Vec::new();
+    let records = contacts
+        .iter()
+        .filter(|contact| crate::state::design_id_of_scene_coil(&contact.coil) == Some(design_id))
+        .flat_map(|contact| contact.targets.iter());
+    for record in records {
+        match grouped
+            .iter_mut()
+            .find(|(key, _)| *key == record.target_key)
+        {
+            Some((_, group)) => group.push(record),
+            None => grouped.push((&record.target_key, vec![record])),
+        }
+    }
+    let mut rows: Vec<DesignTargetRow> = grouped
+        .into_iter()
+        .filter_map(|(_, group)| design_target_row(&group))
+        .collect();
+    rows.sort_by(|a, b| target_row_order(a.status, b.status).then(b.coils.cmp(&a.coils)));
+    Some(rows)
+}
+
+/// Collapse one target's per-coil records into its panel row. Hits dominate: any
+/// overlapping coil makes a hit row counting the overlapping coils, carrying the
+/// deepest penetration across them; otherwise the near row carries the tightest
+/// gap over the near-miss coils. `None` when no record is a hit or a near miss
+/// (nothing to report for this target).
+fn design_target_row(group: &[&HardwareTargetContact]) -> Option<DesignTargetRow> {
+    let first = group.first()?;
+    let target_key = first.target_key.clone();
+    let label = first.target_label.clone();
+    let hit_coils = group
+        .iter()
+        .filter(|record| record.severity() == HardwareSeverity::Hit)
+        .count();
+    if hit_coils > 0 {
+        let deepest_mm = group
+            .iter()
+            .filter_map(|record| record.deepest_mm())
+            .reduce(f32::max);
+        return Some(DesignTargetRow {
+            target_key,
+            label,
+            status: TargetRowStatus::Hit(deepest_mm),
+            coils: hit_coils,
+        });
+    }
+    let near_gaps: Vec<f32> = group
+        .iter()
+        .filter(|record| record.severity() == HardwareSeverity::Near)
+        .map(|record| record.contact.gap_mm)
+        .collect();
+    let tightest = near_gaps.iter().copied().reduce(f32::min)?;
+    Some(DesignTargetRow {
+        target_key,
+        label,
+        status: TargetRowStatus::Near(tightest),
+        coils: near_gaps.len(),
+    })
+}
+
+/// Max characters of a coil id shown in an expanded child row before it is
+/// middle-ellipsized — a touch tighter than the inspector's budget because a child
+/// row sits one indent step deeper inside the 236 px panel and still carries a
+/// status badge to its right.
+const COIL_CHILD_ROW_MAX_CHARS: usize = 20;
+
+/// The per-coil contacts behind one design/target panel row, worst-first (hits,
+/// then near misses tightest-first) — the rows spawned when the user expands the
+/// target. Returns `(scene coil id, status)` pairs; clears are absent (a clear coil
+/// is not a contact) and other designs' coils are excluded by the same scene-id
+/// filter [`design_target_rows`] groups on. Pure over the report so the ordering and
+/// the design scoping are unit-tested without a `World`.
+fn design_coil_rows(
+    hardware: &HardwareContacts,
+    design_id: LoadedDesignId,
+    target_key: &str,
+) -> Vec<(String, TargetRowStatus)> {
+    let Some(contacts) = hardware.0.as_ref() else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(String, TargetRowStatus)> = contacts
+        .iter()
+        .filter(|contact| crate::state::design_id_of_scene_coil(&contact.coil) == Some(design_id))
+        .filter_map(|contact| {
+            contact
+                .targets
+                .iter()
+                .find(|target| target.target_key == target_key)
+                .map(row_status)
+                .filter(|status| *status != TargetRowStatus::Clear)
+                .map(|status| (contact.coil.clone(), status))
+        })
+        .collect();
+    rows.sort_by(|a, b| target_row_order(a.1, b.1));
+    rows
+}
+
+/// Status text + colour for one design-panel target row: the inspector's status
+/// vocabulary ([`target_status_text`]) with a `×N` coil-count multiplier when
+/// more than one of the design's coils is at that status.
+fn design_target_status_text(status: TargetRowStatus, coils: usize) -> (String, Color) {
+    let (text, color) = target_status_text(status);
+    if coils > 1 {
+        (format!("{text} ×{coils}"), color)
     } else {
-        Some(format!(
-            "{} {:.1} mm",
-            target.target_label, target.contact.gap_mm
-        ))
+        (text, color)
     }
 }
 
@@ -2161,11 +2999,13 @@ fn add_loaded_design_row(
     parent: Entity,
     design: &LoadedJsonDesign,
     badge: DesignBadge,
-    detail: Option<String>,
+    target_rows: Vec<DesignTargetRow>,
+    hardware: &HardwareContacts,
+    expanded: &ExpandedViolationTargets,
 ) {
     let checked = design.visible;
     let label = loaded_design_row_label(design);
-    commands
+    let entry = commands
         .spawn((
             Node {
                 width: percent(100.0),
@@ -2242,16 +3082,6 @@ fn add_loaded_design_row(
             })
             .with_children(|status| {
                 add_badge_text(status, badge);
-                if let Some(detail) = detail {
-                    status.spawn((
-                        Text::new(detail),
-                        TextFont {
-                            font_size: 10.0,
-                            ..default()
-                        },
-                        TextColor(DIM),
-                    ));
-                }
                 if matches!(badge, DesignBadge::Hit { .. } | DesignBadge::Near { .. }) {
                     status
                         .spawn((
@@ -2277,7 +3107,171 @@ fn add_loaded_design_row(
                         .observe(on_action_click(Action::FocusDesignViolation(design.id)));
                 }
             });
+        })
+        .id();
+    if target_rows.is_empty() {
+        return;
+    }
+    // The per-target breakdown is spawned after the entry closure so its expandable
+    // rows can reuse `add_design_target_row`/`add_inspector_row` (both `&mut
+    // Commands`). No explicit width: the column stretches to the parent minus its
+    // own indent margin, so the right-aligned statuses stay in-panel.
+    let targets = commands
+        .spawn(Node {
+            flex_direction: FlexDirection::Column,
+            row_gap: px(1.0),
+            margin: UiRect::left(px(21.0)),
+            ..default()
+        })
+        .insert(ChildOf(entry))
+        .id();
+    for row in &target_rows {
+        let is_expanded = expanded.is_expanded(design.id, &row.target_key);
+        add_design_target_row(commands, targets, design.id, row, is_expanded);
+        if is_expanded {
+            add_design_coil_child_rows(commands, targets, hardware, design.id, &row.target_key);
+        }
+    }
+}
+
+/// Spawn the per-coil child rows under an expanded design/target row, in their own
+/// container indented one step deeper than the target rows. Each reuses the
+/// inspector row machinery (component + observers), so a child-row click selects the
+/// coil and focuses its contact identically to an inspector row or a 3D marker
+/// click. The report key is resolved to the `&'static str` the focus path needs via
+/// [`crate::scene::static_target_key`]; a key that does not resolve spawns no child
+/// rows (cannot happen for a real contact). Ordered hits-first, nears tightest-first
+/// by [`design_coil_rows`].
+fn add_design_coil_child_rows(
+    commands: &mut Commands,
+    parent: Entity,
+    hardware: &HardwareContacts,
+    design_id: LoadedDesignId,
+    target_key: &str,
+) {
+    let Some(static_key) = crate::scene::static_target_key(target_key) else {
+        return;
+    };
+    let children = commands
+        .spawn(Node {
+            flex_direction: FlexDirection::Column,
+            row_gap: px(1.0),
+            margin: UiRect::left(px(10.0)),
+            ..default()
+        })
+        .insert(ChildOf(parent))
+        .id();
+    for (coil, status) in design_coil_rows(hardware, design_id, target_key) {
+        let label = middle_ellipsize(&coil, COIL_CHILD_ROW_MAX_CHARS);
+        let region = hardware
+            .0
+            .as_deref()
+            .and_then(|violations| contact_record(violations, &coil, target_key))
+            .map(deepest_region_index)
+            .unwrap_or(0);
+        add_inspector_row(
+            commands,
+            children,
+            &label,
+            status,
+            false,
+            InspectorRowAction::SelectCoil {
+                coil,
+                target_key: static_key,
+                region,
+            },
+        );
+    }
+}
+
+/// One expandable `▸ label …… status` line in a design's per-target breakdown, the
+/// design-list counterpart of [`add_inspector_row`]. The whole row is a `Button`
+/// that toggles this design/target's entry in [`ExpandedViolationTargets`]; the
+/// leading chevron shows `▾` when expanded, `▸` when collapsed. Vertical padding
+/// gives it a ≥20 px hit target (Fitts), and the inspector-row hover idiom (a
+/// transparent resting fill brightening to [`CONTROL_HOVER`]) marks it as clickable.
+fn add_design_target_row(
+    commands: &mut Commands,
+    parent: Entity,
+    design_id: LoadedDesignId,
+    row: &DesignTargetRow,
+    is_expanded: bool,
+) {
+    let (status_text, status_color) = design_target_status_text(row.status, row.coils);
+    let chevron = if is_expanded { "▾" } else { "▸" };
+    commands
+        .spawn((
+            Button,
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: px(7.0),
+                // ≥20 px hit height: 6 px top+bottom around the 10 px glyph row.
+                padding: UiRect::axes(px(2.0), px(6.0)),
+                border_radius: BorderRadius::all(px(4.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+            ExpandableTargetRow,
+        ))
+        .insert(ChildOf(parent))
+        .observe(on_action_click(Action::ToggleViolationTarget {
+            design_id,
+            target_key: row.target_key.clone(),
+        }))
+        .observe(on_expandable_row_hover_enter)
+        .observe(on_expandable_row_hover_leave)
+        .with_children(|line| {
+            line.spawn((
+                Text::new(format!("{chevron} {}", row.label)),
+                TextFont {
+                    font_size: 10.0,
+                    ..default()
+                },
+                TextColor(DIM),
+            ));
+            line.spawn((
+                Text::new(status_text),
+                TextFont {
+                    font_size: 10.0,
+                    ..default()
+                },
+                TextColor(status_color),
+                // The status never shrinks — a too-long label wraps instead of
+                // the gap figure splitting across lines.
+                Node {
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+            ));
         });
+}
+
+/// Marks an expandable design/target row for the hover affordance (mirrors
+/// [`InspectorRowAction`]'s hover pair — a transparent resting fill brightening to
+/// [`CONTROL_HOVER`] — kept separate because the row's click is an expand toggle,
+/// not a select).
+#[derive(Component, Debug, Clone, Copy)]
+struct ExpandableTargetRow;
+
+fn on_expandable_row_hover_enter(
+    ev: On<Pointer<Over>>,
+    mut rows: Query<&mut BackgroundColor, With<ExpandableTargetRow>>,
+) {
+    if let Ok(mut bg) = rows.get_mut(ev.entity) {
+        bg.0 = CONTROL_HOVER;
+    }
+}
+
+fn on_expandable_row_hover_leave(
+    ev: On<Pointer<Out>>,
+    mut rows: Query<&mut BackgroundColor, With<ExpandableTargetRow>>,
+) {
+    if let Ok(mut bg) = rows.get_mut(ev.entity) {
+        bg.0 = Color::NONE;
+    }
 }
 
 fn add_badge_text(parent: &mut ChildSpawnerCommands, badge: DesignBadge) {
@@ -2790,9 +3784,10 @@ fn pass_fail(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::SystemState;
     use hbt_clearance_core::{
         ClearanceReport, CoilSet, Contact, HardwareTargetContact, HardwareViolation,
-        InterferenceReport, Params,
+        InterferenceReport, Params, Witness,
     };
 
     /// A design with a given id whose single coil id maps it to `json{id+1}:` in the
@@ -2824,6 +3819,7 @@ mod tests {
                     },
                     severity,
                     marker: None,
+                    regions: Vec::new(),
                 }],
             },
         }
@@ -2919,6 +3915,444 @@ mod tests {
         assert_eq!(clamp_scroll_y(10.0, -40.0, viewport, content), 0.0); // clamps low
                                                                          // Content shorter than the viewport never scrolls (max offset is 0).
         assert_eq!(clamp_scroll_y(0.0, 40.0, 100.0, 60.0), 0.0);
+    }
+
+    #[test]
+    fn scrollable_ancestor_resolves_child_hits_to_their_scroll_container() {
+        // The regression behind "the panels don't scroll": UI picking blocks lower
+        // nodes, so the hovered hit is a row/text child — never the container
+        // painted behind it. The wheel must resolve hits upward to the nearest
+        // `overflow: scroll_y` ancestor.
+        let mut world = World::new();
+        let container = world
+            .spawn((
+                Node {
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+                ScrollPosition::default(),
+                ComputedNode::default(),
+            ))
+            .id();
+        let row = world.spawn((Node::default(), ChildOf(container))).id();
+        let text = world.spawn((Node::default(), ChildOf(row))).id();
+        let orphan = world.spawn(Node::default()).id();
+
+        // Aliased to satisfy clippy's `type_complexity` (the codebase convention).
+        type ScrollQueries = (
+            Query<'static, 'static, &'static ChildOf>,
+            Query<
+                'static,
+                'static,
+                (
+                    &'static mut ScrollPosition,
+                    &'static Node,
+                    &'static ComputedNode,
+                ),
+            >,
+        );
+        let mut state: SystemState<ScrollQueries> = SystemState::new(&mut world);
+        let (parents, scrollables) = state.get_mut(&mut world);
+
+        // A deep child resolves to the container; the container to itself.
+        assert_eq!(
+            scrollable_ancestor(text, &parents, &scrollables),
+            Some(container)
+        );
+        assert_eq!(
+            scrollable_ancestor(container, &parents, &scrollables),
+            Some(container)
+        );
+        // Outside any scroll region there is nothing to scroll.
+        assert_eq!(scrollable_ancestor(orphan, &parents, &scrollables), None);
+    }
+
+    /// A coil↔target record with the given key, overlap flag, and gap.
+    fn target_contact(key: &str, overlapping: bool, gap_mm: f32) -> HardwareTargetContact {
+        HardwareTargetContact {
+            target_key: key.to_string(),
+            target_label: key.to_string(),
+            contact: Contact {
+                gap_mm,
+                witness: None,
+                overlapping,
+            },
+            severity: if overlapping {
+                HardwareSeverity::Hit
+            } else {
+                HardwareSeverity::Near
+            },
+            marker: None,
+            regions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn coil_target_rows_cover_the_full_inventory_worst_first_with_explicit_clears() {
+        // banana_002's situation from a real report: limiter hit, sensors and
+        // vessel near. The inspector must list every static target — the contacted
+        // ones worst-first, then the clears in inventory order — so "are we clear
+        // of REMC?" is answerable from the UI.
+        let violations = vec![HardwareViolation {
+            coil: "json1:banana_002".to_string(),
+            targets: vec![
+                target_contact("sensors", false, 0.5),
+                target_contact("limiter", true, 0.0),
+                target_contact("vessel", false, 1.0),
+            ],
+        }];
+        let rows = coil_target_rows(&violations, "json1:banana_002").expect("coil in report");
+
+        assert_eq!(rows.len(), HardwareGroup::STATIC_HARDWARE.len());
+        assert_eq!(
+            (rows[0].0.key(), rows[0].1),
+            ("limiter", TargetRowStatus::Hit(None))
+        );
+        assert_eq!(
+            (rows[1].0.key(), rows[1].1),
+            ("sensors", TargetRowStatus::Near(0.5))
+        );
+        assert_eq!(
+            (rows[2].0.key(), rows[2].1),
+            ("vessel", TargetRowStatus::Near(1.0))
+        );
+        // REMC is an explicit clear row, not an absence.
+        assert!(rows
+            .iter()
+            .any(|(group, status)| group.key() == "remc" && *status == TargetRowStatus::Clear));
+        // Clear rows keep the inventory order after the contacted ones.
+        let clear_keys: Vec<&str> = rows[3..].iter().map(|(group, _)| group.key()).collect();
+        let expected: Vec<&str> = HardwareGroup::STATIC_HARDWARE
+            .iter()
+            .map(|group| group.key())
+            .filter(|key| !["limiter", "sensors", "vessel"].contains(key))
+            .collect();
+        assert_eq!(clear_keys, expected);
+
+        // A coil the report does not know yet has no rows (still computing).
+        assert_eq!(coil_target_rows(&violations, "json1:banana_999"), None);
+    }
+
+    #[test]
+    fn hardware_contact_rows_list_contacting_coils_worst_first_and_skip_clear_coils() {
+        let violations = vec![
+            HardwareViolation {
+                coil: "json1:a".to_string(),
+                targets: vec![target_contact("sensors", false, 2.2)],
+            },
+            HardwareViolation {
+                coil: "json1:b".to_string(),
+                targets: vec![target_contact("sensors", true, 0.0)],
+            },
+            HardwareViolation {
+                coil: "json1:c".to_string(),
+                targets: Vec::new(),
+            },
+            HardwareViolation {
+                coil: "json1:d".to_string(),
+                targets: vec![target_contact("sensors", false, 0.4)],
+            },
+        ];
+        let rows = hardware_contact_rows(&violations, "sensors");
+        let order: Vec<&str> = rows.iter().map(|(coil, _)| coil.as_str()).collect();
+        // The hit first, then near misses tightest-first; the clear coil is absent.
+        assert_eq!(order, vec!["json1:b", "json1:d", "json1:a"]);
+    }
+
+    #[test]
+    fn design_target_rows_list_every_violated_target_worst_first_with_coil_counts() {
+        // The regression behind "only Quartz spools shows in HARDWARE VIOLATIONS":
+        // a design whose coils touch several targets must list each one, not an
+        // arbitrary single worst record. Spools: 2 hits. Vessel: 1 hit + 2 nears
+        // (the hit side wins the row). Sensors: 1 near.
+        let hardware = HardwareContacts(Some(vec![
+            HardwareViolation {
+                coil: "json1:banana_001".to_string(),
+                targets: vec![
+                    target_contact("vessel", false, 0.5),
+                    target_contact("spools", true, 0.0),
+                ],
+            },
+            HardwareViolation {
+                coil: "json1:banana_002".to_string(),
+                targets: vec![
+                    target_contact("sensors", false, 0.4),
+                    target_contact("vessel", false, 1.0),
+                ],
+            },
+            HardwareViolation {
+                coil: "json1:banana_004".to_string(),
+                targets: vec![
+                    target_contact("vessel", true, 0.0),
+                    target_contact("spools", true, 0.0),
+                ],
+            },
+            // Another design's coil must not leak into design 0's rollup.
+            HardwareViolation {
+                coil: "json2:banana_001".to_string(),
+                targets: vec![target_contact("remc", true, 0.0)],
+            },
+        ]));
+
+        let rows = design_target_rows(&hardware, 0).expect("report computed");
+        let summary: Vec<(&str, TargetRowStatus, usize)> = rows
+            .iter()
+            .map(|row| (row.label.as_str(), row.status, row.coils))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("spools", TargetRowStatus::Hit(None), 2),
+                ("vessel", TargetRowStatus::Hit(None), 1),
+                ("sensors", TargetRowStatus::Near(0.4), 1),
+            ]
+        );
+
+        // No report yet → no rows (the row shows only the "checking" badge).
+        assert!(design_target_rows(&HardwareContacts(None), 0).is_none());
+    }
+
+    #[test]
+    fn design_target_status_text_appends_coil_count_only_when_plural() {
+        assert_eq!(
+            design_target_status_text(TargetRowStatus::Hit(None), 10).0,
+            "✕ hit ×10"
+        );
+        assert_eq!(
+            design_target_status_text(TargetRowStatus::Near(0.4), 2).0,
+            "△ 0.4 mm ×2"
+        );
+        assert_eq!(
+            design_target_status_text(TargetRowStatus::Hit(None), 1).0,
+            "✕ hit"
+        );
+    }
+
+    #[test]
+    fn design_coil_rows_order_hits_then_nears_and_exclude_other_designs() {
+        // Design 0's coils against "vessel": one hit, two near misses (and a clear
+        // record, which is no contact). Another design's coil on the same target
+        // must not leak in. The expanded child rows list the contacting coils
+        // hits-first, then near misses tightest-first.
+        let hardware = HardwareContacts(Some(vec![
+            HardwareViolation {
+                coil: "json1:a".to_string(),
+                targets: vec![target_contact("vessel", false, 2.2)],
+            },
+            HardwareViolation {
+                coil: "json1:b".to_string(),
+                targets: vec![target_contact("vessel", true, 0.0)],
+            },
+            HardwareViolation {
+                coil: "json1:d".to_string(),
+                targets: vec![target_contact("vessel", false, 0.4)],
+            },
+            // Another design's coil on the same target — excluded by the scene-id
+            // filter.
+            HardwareViolation {
+                coil: "json2:a".to_string(),
+                targets: vec![target_contact("vessel", true, 0.0)],
+            },
+        ]));
+
+        let rows = design_coil_rows(&hardware, 0, "vessel");
+        let order: Vec<(&str, TargetRowStatus)> = rows
+            .iter()
+            .map(|(coil, status)| (coil.as_str(), *status))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("json1:b", TargetRowStatus::Hit(None)),
+                ("json1:d", TargetRowStatus::Near(0.4)),
+                ("json1:a", TargetRowStatus::Near(2.2)),
+            ]
+        );
+
+        // No report yet → no child rows (the row shows only the collapsed chevron).
+        assert!(design_coil_rows(&HardwareContacts(None), 0, "vessel").is_empty());
+    }
+
+    #[test]
+    fn expanded_violation_targets_open_state_survives_rebuild() {
+        // The open-state lives in the resource, not on the despawned/respawned rows,
+        // so a `(design, target)` key set by a click is still readable after a
+        // rebuild reads it back. `toggle` flips; the key is per `(design, target)`.
+        let mut expanded = ExpandedViolationTargets::default();
+        assert!(!expanded.is_expanded(0, "vessel"));
+
+        expanded.toggle(0, "vessel".to_string());
+        assert!(expanded.is_expanded(0, "vessel"));
+        // A different design or target is unaffected — the key is the pair.
+        assert!(!expanded.is_expanded(1, "vessel"));
+        assert!(!expanded.is_expanded(0, "spools"));
+
+        // Toggling again collapses it.
+        expanded.toggle(0, "vessel".to_string());
+        assert!(!expanded.is_expanded(0, "vessel"));
+    }
+
+    #[test]
+    fn machine_coords_match_hand_computed_cylindrical_values() {
+        // R = √(1² + 1²) = √2, φ = atan2(1, 1) = 45°, Z passes through.
+        let (r, phi, z) = machine_coords([1.0, 1.0, 0.5]);
+        assert!((r - std::f32::consts::SQRT_2).abs() < 1e-5, "R = {r}");
+        assert!((phi - 45.0).abs() < 1e-4, "φ = {phi}");
+        assert!((z - 0.5).abs() < 1e-6, "Z = {z}");
+
+        // A negative-y point on the +x side pins the sign convention: φ ∈ (−180, 180]
+        // is negative below the x-axis (here −45°), not 315°.
+        let (_, phi_neg, _) = machine_coords([1.0, -1.0, 0.0]);
+        assert!((phi_neg - -45.0).abs() < 1e-4, "φ = {phi_neg}");
+        // The −x axis with a tiny +y reads near +180°, the upper end of the range.
+        let (_, phi_pos_pi, _) = machine_coords([-1.0, f32::EPSILON, 0.0]);
+        assert!(phi_pos_pi > 179.9, "φ = {phi_pos_pi}");
+    }
+
+    #[test]
+    fn format_machine_coords_renders_the_signed_readout() {
+        assert_eq!(
+            format_machine_coords((0.92, 134.2, 0.18)),
+            "R 0.920 m · φ 134.2° · Z +0.180 m"
+        );
+        // Z below mid carries its sign so above/below reads at a glance.
+        assert_eq!(
+            format_machine_coords((0.5, -45.0, -0.2)),
+            "R 0.500 m · φ -45.0° · Z -0.200 m"
+        );
+    }
+
+    #[test]
+    fn contact_witness_midpoint_prefers_marker_then_witness_then_none() {
+        let witness = Witness {
+            on_a: [1.0, 1.0, 0.0],
+            on_b: [3.0, 3.0, 1.0],
+        };
+        let marker = Witness {
+            on_a: [0.0, 0.0, 0.0],
+            on_b: [2.0, 4.0, 0.6],
+        };
+
+        // Marker present → marker midpoint (the projection near the hit region).
+        let with_marker = HardwareTargetContact {
+            marker: Some(marker),
+            contact: Contact {
+                gap_mm: 0.0,
+                witness: Some(witness),
+                overlapping: true,
+            },
+            ..target_contact("vessel", true, 0.0)
+        };
+        assert_eq!(
+            contact_witness_midpoint(&with_marker),
+            Some([1.0, 2.0, 0.3])
+        );
+
+        // No marker → fall back to the closest-points witness midpoint.
+        let witness_only = HardwareTargetContact {
+            marker: None,
+            contact: Contact {
+                gap_mm: 3.0,
+                witness: Some(witness),
+                overlapping: false,
+            },
+            ..target_contact("vessel", false, 3.0)
+        };
+        assert_eq!(
+            contact_witness_midpoint(&witness_only),
+            Some([2.0, 2.0, 0.5])
+        );
+
+        // Neither → no coordinate line.
+        assert_eq!(
+            contact_witness_midpoint(&target_contact("vessel", true, 0.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn target_status_text_carries_a_non_colour_severity_glyph() {
+        assert_eq!(target_status_text(TargetRowStatus::Hit(None)).0, "✕ hit");
+        assert_eq!(target_status_text(TargetRowStatus::Near(0.5)).0, "△ 0.5 mm");
+        // The clear row states the gap bound from the SSOT threshold, compact
+        // enough that the longest target label keeps the row on one line.
+        assert_eq!(target_status_text(TargetRowStatus::Clear).0, "✓ >5 mm");
+    }
+
+    /// A hit record whose extracted regions carry the given penetration depths.
+    fn target_contact_with_regions(key: &str, depths: &[f32]) -> HardwareTargetContact {
+        let mut record = target_contact(key, true, 0.0);
+        record.regions = depths
+            .iter()
+            .map(|&deepest_mm| hbt_clearance_core::ContactRegion {
+                representative: [1.0, 0.0, 0.0],
+                deepest_mm,
+            })
+            .collect();
+        record
+    }
+
+    #[test]
+    fn hit_rows_carry_the_deepest_penetration_across_coils_and_sort_deepest_first() {
+        // Two coils hit the vessel 2.0 mm and 6.5 mm deep; the design row reports
+        // the worst (6.5) over both coils, and per-row ordering puts deeper hits
+        // above shallower and region-less ones.
+        let hardware = HardwareContacts(Some(vec![
+            HardwareViolation {
+                coil: "json1:banana_001".to_string(),
+                targets: vec![target_contact_with_regions("vessel", &[2.0])],
+            },
+            HardwareViolation {
+                coil: "json1:banana_004".to_string(),
+                targets: vec![target_contact_with_regions("vessel", &[6.5, 1.0])],
+            },
+        ]));
+        let rows = design_target_rows(&hardware, 0).expect("report computed");
+        assert_eq!(
+            (rows[0].label.as_str(), rows[0].status, rows[0].coils),
+            ("vessel", TargetRowStatus::Hit(Some(6.5)), 2)
+        );
+
+        assert_eq!(
+            target_row_order(
+                TargetRowStatus::Hit(Some(6.5)),
+                TargetRowStatus::Hit(Some(2.0))
+            ),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            target_row_order(TargetRowStatus::Hit(Some(2.0)), TargetRowStatus::Hit(None)),
+            std::cmp::Ordering::Less
+        );
+    }
+
+    #[test]
+    fn depth_bearing_hit_status_reads_as_a_negative_gap() {
+        assert_eq!(
+            target_status_text(TargetRowStatus::Hit(Some(4.2))).0,
+            "✕ -4.2 mm"
+        );
+        assert_eq!(
+            design_target_status_text(TargetRowStatus::Hit(Some(4.2)), 8).0,
+            "✕ -4.2 mm ×8"
+        );
+    }
+
+    #[test]
+    fn deepest_region_index_picks_the_worst_region_and_defaults_to_zero() {
+        let record = target_contact_with_regions("vessel", &[2.0, 6.5, 1.0]);
+        assert_eq!(deepest_region_index(&record), 1);
+        assert_eq!(
+            deepest_region_index(&target_contact("vessel", true, 0.0)),
+            0
+        );
+    }
+
+    #[test]
+    fn region_glyph_uses_circled_digits_then_plain_ordinals() {
+        assert_eq!(region_glyph(0), "①");
+        assert_eq!(region_glyph(8), "⑨");
+        assert_eq!(region_glyph(9), "10.");
     }
 
     #[test]

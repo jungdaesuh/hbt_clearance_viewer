@@ -618,17 +618,22 @@ fn apply_group_isolation(
     }
 }
 
-/// A clickable hit-region (approx.) marker spawned at a coil↔hardware violation's
-/// witness midpoint. `pub` so `selection` can resolve a marker click to its coil and
-/// focus the marker. The position is the centre of the parry marker witness (a
+/// A clickable hit-region (approx.) marker. Hits with extracted regions spawn one
+/// marker per region at that region's representative point; near-misses and
+/// region-less contacts spawn a single marker at their parry witness midpoint (a
 /// ≤256-sample surface projection for hits, the closest-points pair for near
-/// misses), so it reads as "hit region (approx.)", never an exact contact point.
+/// misses). Either way it reads as "hit region (approx.)", never an exact contact
+/// point. `pub` so `selection` can resolve a marker click to its coil + region.
 #[derive(Component, Debug, Clone)]
 pub struct ViolationMarker {
     /// Scene coil id this violation belongs to (the actionable, movable part).
     pub coil: String,
     /// Stable static-hardware target key the coil contacts.
     pub target_key: &'static str,
+    /// Which [`hbt_clearance_core::ContactRegion`] of the contact this marker
+    /// stands on — a hit that crosses a surface twice gets one marker per region.
+    /// `0` for near-misses and region-less contacts (their single witness marker).
+    pub region: usize,
 }
 
 /// Number of discrete steps the continuous gap ramp is quantised into for asset
@@ -743,10 +748,12 @@ fn gap_ramp_color(gap_mm: f32) -> Color {
 /// Despawn-and-respawn the violation-marker entities whenever the contact report
 /// changes (or the near-miss filter flips), so the markers are real pickable
 /// entities — not per-frame gizmos — yet still cost nothing on a steady-state frame
-/// (the contact resource only updates on a recompute). Each marker is spawned at its
-/// witness midpoint in the render frame, tagged with the coil + target so a click
-/// resolves to the coil and a focus lands on the marker. The near-miss gate matches
-/// the tint: hidden near-misses spawn no marker.
+/// (the contact resource only updates on a recompute). A hit with extracted regions
+/// spawns one marker per region at the region's representative; near-misses and
+/// region-less contacts spawn one marker at their witness midpoint. All in the
+/// render frame, tagged with coil + target + region so a click resolves to the coil
+/// and a focus lands on the exact marker. The near-miss gate matches the tint:
+/// hidden near-misses spawn no marker.
 fn respawn_violation_markers(
     hardware: Res<HardwareContacts>,
     coils: Res<Coils>,
@@ -785,15 +792,34 @@ fn respawn_violation_markers(
                 continue;
             }
             let bucket = assets.bucket_for(target.contact.gap_mm);
-            commands.spawn((
-                Mesh3d(bucket.mesh),
-                MeshMaterial3d(bucket.material),
-                Transform::from_translation(zup_to_render(witness_midpoint(&marker))),
-                ViolationMarker {
-                    coil: violation.coil.clone(),
-                    target_key,
-                },
-            ));
+            // A hit with extracted regions gets one marker per region (an
+            // enter/exit crossing is two distinct spots); near-misses and
+            // region-less contacts keep their single witness-midpoint marker.
+            if target.regions.is_empty() {
+                commands.spawn((
+                    Mesh3d(bucket.mesh),
+                    MeshMaterial3d(bucket.material),
+                    Transform::from_translation(zup_to_render(witness_midpoint(&marker))),
+                    ViolationMarker {
+                        coil: violation.coil.clone(),
+                        target_key,
+                        region: 0,
+                    },
+                ));
+                continue;
+            }
+            for (region_index, region) in target.regions.iter().enumerate() {
+                commands.spawn((
+                    Mesh3d(bucket.mesh.clone()),
+                    MeshMaterial3d(bucket.material.clone()),
+                    Transform::from_translation(zup_to_render(region.representative)),
+                    ViolationMarker {
+                        coil: violation.coil.clone(),
+                        target_key,
+                        region: region_index,
+                    },
+                ));
+            }
         }
     }
 }
@@ -1011,6 +1037,7 @@ mod tests {
                 },
                 severity: HardwareSeverity::Hit,
                 marker: None,
+                regions: Vec::new(),
             }],
         }]))
     }
@@ -1310,6 +1337,7 @@ mod tests {
             },
             severity: HardwareSeverity::Hit,
             marker: None,
+            regions: Vec::new(),
         };
         let hardware = HardwareContacts(Some(vec![HardwareViolation {
             coil: "json2:banana_001".to_string(),

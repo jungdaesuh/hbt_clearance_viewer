@@ -21,6 +21,7 @@ use hbt_clearance_core::{HardwareSeverity, HardwareViolation};
 use crate::camera::CameraCommand;
 use crate::scene::{static_target_key, ViolationMarker};
 use crate::state::{CoilTag, GroupTag, HardwareContacts};
+use crate::ui::PointerOverUi;
 
 /// Wires the selection resources, the click/keyboard handlers, and the in-scene
 /// emphasis + cursor feedback.
@@ -31,6 +32,7 @@ impl Plugin for SelectionPlugin {
         app.init_resource::<Selected>()
             .init_resource::<Hovered>()
             .init_resource::<ViolationCursor>()
+            .init_resource::<FocusedViolation>()
             .init_resource::<LastClick>()
             .add_observer(on_click)
             .add_observer(on_hover_enter)
@@ -41,6 +43,7 @@ impl Plugin for SelectionPlugin {
                     rebuild_violation_cursor,
                     selection_key_input,
                     clear_selection_on_empty_click,
+                    clear_stale_violation_focus,
                 ),
             )
             // `PostUpdate`: after the coil recolour (`coils::apply_color`) and the
@@ -68,6 +71,18 @@ pub enum Selected {
     Hardware(&'static str),
 }
 
+/// The one `(coil id, static target key, region index)` contact the user
+/// explicitly focused — by clicking its marker or stepping the walk with `[` /
+/// `]`. The region index names which [`hbt_clearance_core::ContactRegion`] of the
+/// pair is focused (`0` for near-misses and region-less contacts). A plain coil /
+/// hardware / empty-space selection carries no target, so
+/// [`clear_stale_violation_focus`] drops a focus that no longer matches the
+/// selected coil, and [`rebuild_violation_cursor`] drops one a recompute resolved.
+/// `ui`'s selection inspector reads this to call out *which* hardware the focused
+/// marker touches (the marker itself is an unlabeled sphere).
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub struct FocusedViolation(pub Option<(String, &'static str, usize)>);
+
 /// The entity the pointer is currently over (a selectable mesh), tracked so the
 /// hover pop and cursor can be restored on `Pointer<Out>`. Independent of
 /// [`Selected`] so hover emphasis never disturbs the sticky selection.
@@ -83,15 +98,16 @@ struct LastClick(Option<(Entity, f64)>);
 /// Max seconds between two same-entity primary clicks to count as a double-click.
 const DOUBLE_CLICK_SECS: f64 = 0.35;
 
-/// A severity-sorted walk over the current report's violations, stepped by `[`/`]`.
-/// Rebuilt only when [`HardwareContacts`] changes. Each entry is a `(coil id,
-/// static target key)` the cursor can both [`Selected`]-select and focus (via the
-/// matching spawned [`ViolationMarker`]).
+/// A severity-sorted walk over the current report's individual contacts, stepped
+/// by `[`/`]`. Rebuilt only when [`HardwareContacts`] changes. Each entry is a
+/// `(coil id, static target key, region index)` the cursor can both
+/// [`Selected`]-select and focus (via the matching spawned [`ViolationMarker`]) —
+/// a hit crossing a surface twice contributes two entries, one per region.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct ViolationCursor {
-    /// `(coil id, target key)` worst-first: hits before near-misses, then by
-    /// ascending gap (the tightest contact first within each severity band).
-    entries: Vec<(String, &'static str)>,
+    /// `(coil id, target key, region)` worst-first: hits before near-misses, then
+    /// by ascending gap, then the deepest region first within one contact.
+    entries: Vec<(String, &'static str, usize)>,
     /// Index of the last-stepped entry, or `None` before the first step.
     current: Option<usize>,
 }
@@ -109,7 +125,7 @@ impl ViolationCursor {
     /// Advance the cursor by `+1` / `-1` (wrapping) and return the newly current
     /// entry, or `None` when there are no violations. The first step from the empty
     /// state lands on the worst (first) entry for `next` and the last for `prev`.
-    fn step(&mut self, forward: bool) -> Option<(String, &'static str)> {
+    fn step(&mut self, forward: bool) -> Option<(String, &'static str, usize)> {
         if self.entries.is_empty() {
             self.current = None;
             return None;
@@ -143,45 +159,76 @@ fn severity_rank(severity: HardwareSeverity) -> u8 {
     }
 }
 
-/// Flatten the report into a severity-sorted `(coil, target key)` walk: every
-/// non-clear `(coil, target)` pair, worst first (hits before near-misses, then the
-/// tightest gap first). Pure over the report so the ordering is unit-tested
-/// directly. `show_near_misses` is intentionally *not* applied here — stepping
-/// always walks the full violation set so a near-miss is reachable even when the
-/// tint/marker overlay hides it.
-fn sorted_violations(violations: &[HardwareViolation]) -> Vec<(String, &'static str)> {
-    let mut entries: Vec<(String, &'static str, HardwareSeverity, f32)> = violations
+/// Flatten the report into a severity-sorted `(coil, target key, region)` walk:
+/// every non-clear contact, expanded to one entry per extracted region (a hit
+/// crossing a surface twice is two stops; near-misses and region-less contacts
+/// contribute their single region `0`). Worst first: hits before near-misses,
+/// tightest gap first within a band, then the deepest region first within one
+/// contact. Pure over the report so the ordering is unit-tested directly.
+/// `show_near_misses` is intentionally *not* applied here — stepping always walks
+/// the full violation set so a near-miss is reachable even when the tint/marker
+/// overlay hides it.
+fn sorted_violations(violations: &[HardwareViolation]) -> Vec<(String, &'static str, usize)> {
+    // (coil, key, region, severity, gap_mm, region depth_mm) per walk stop.
+    let mut entries: Vec<(String, &'static str, usize, HardwareSeverity, f32, f32)> = violations
         .iter()
         .flat_map(|violation| {
             violation.targets.iter().filter_map(move |target| {
                 let key = static_target_key(&target.target_key)?;
-                Some((
-                    violation.coil.clone(),
+                Some((violation.coil.clone(), key, target))
+            })
+        })
+        .flat_map(|(coil, key, target)| {
+            let stops: Vec<(usize, f32)> = if target.regions.is_empty() {
+                vec![(0, 0.0)]
+            } else {
+                target
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .map(|(region, r)| (region, r.deepest_mm))
+                    .collect()
+            };
+            stops.into_iter().map(move |(region, depth_mm)| {
+                (
+                    coil.clone(),
                     key,
+                    region,
                     target.severity(),
                     target.contact.gap_mm,
-                ))
+                    depth_mm,
+                )
             })
         })
         .collect();
-    // Worst severity first, then tightest gap first within a band; ties broken by
-    // (coil, key) so the order is deterministic across runs.
+    // Worst severity first, then tightest gap first within a band, then deepest
+    // region first; ties broken by (coil, key, region) so the order is
+    // deterministic across runs.
     entries.sort_by(|a, b| {
-        severity_rank(b.2)
-            .cmp(&severity_rank(a.2))
-            .then_with(|| a.3.total_cmp(&b.3))
+        severity_rank(b.3)
+            .cmp(&severity_rank(a.3))
+            .then_with(|| a.4.total_cmp(&b.4))
+            .then_with(|| b.5.total_cmp(&a.5))
             .then_with(|| a.0.cmp(&b.0))
             .then_with(|| a.1.cmp(b.1))
+            .then_with(|| a.2.cmp(&b.2))
     });
     entries
         .into_iter()
-        .map(|(coil, key, _, _)| (coil, key))
+        .map(|(coil, key, region, _, _, _)| (coil, key, region))
         .collect()
 }
 
 /// Rebuild the violation walk when (and only when) the report changes. Resets the
-/// cursor position so the next `[`/`]` starts from the new worst violation.
-fn rebuild_violation_cursor(hardware: Res<HardwareContacts>, mut cursor: ResMut<ViolationCursor>) {
+/// cursor position so the next `[`/`]` starts from the new worst violation, and
+/// drops a [`FocusedViolation`] the new report no longer lists — a recompute that
+/// resolves the focused contact must not leave the inspector calling out a
+/// violation that no longer exists.
+fn rebuild_violation_cursor(
+    hardware: Res<HardwareContacts>,
+    mut cursor: ResMut<ViolationCursor>,
+    mut focused: ResMut<FocusedViolation>,
+) {
     if !hardware.is_changed() {
         return;
     }
@@ -191,6 +238,11 @@ fn rebuild_violation_cursor(hardware: Res<HardwareContacts>, mut cursor: ResMut<
         .map(|violations| sorted_violations(violations))
         .unwrap_or_default();
     cursor.current = None;
+    if let Some(pair) = &focused.0 {
+        if !cursor.entries.contains(pair) {
+            focused.0 = None;
+        }
+    }
 }
 
 // --- Click → select ---------------------------------------------------------
@@ -210,6 +262,7 @@ struct ClickWrites<'w> {
     time: Res<'w, Time>,
     last_click: ResMut<'w, LastClick>,
     selected: ResMut<'w, Selected>,
+    focused: ResMut<'w, FocusedViolation>,
     camera_cmd: MessageWriter<'w, CameraCommand>,
 }
 
@@ -235,6 +288,7 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
     if let Ok((marker, transform)) = targets.markers.get(entity) {
         click.propagate(false);
         *writes.selected = Selected::Coil(marker.coil.clone());
+        writes.focused.0 = Some((marker.coil.clone(), marker.target_key, marker.region));
         writes
             .camera_cmd
             .write(CameraCommand::Focus(transform.translation()));
@@ -265,19 +319,26 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
     }
 }
 
-/// Clear the selection when a left-button press lands on empty space — detected as
-/// "no selectable mesh hovered" via the [`Hovered`] tracker the picking observers
-/// maintain. Runs on press (not the `Pointer<Click>` release) so a click that begins
-/// over the scene background deselects immediately. A press over a selectable mesh
-/// leaves the selection for [`on_click`] to set on release; a press over a UI panel
-/// (mesh-unpickable) also clears, which is harmless — the panels do not depend on a
-/// live 3D selection.
+/// Clear the selection when a left-button press lands on empty *scene* space —
+/// detected as "no selectable mesh hovered" via the [`Hovered`] tracker the picking
+/// observers maintain. Runs on press (not the `Pointer<Click>` release) so a click
+/// that begins over the scene background deselects immediately. A press over a
+/// selectable mesh leaves the selection for [`on_click`] to set on release. A press
+/// over a UI panel must NOT clear: the selection inspector renders the live
+/// selection inside the tools panel, so clearing there would (a) wipe the very rows
+/// the user is reading and (b) collapse the inspector mid-press, moving the tool
+/// buttons out from under the cursor before release and eating their click.
 fn clear_selection_on_empty_click(
     mouse: Res<ButtonInput<MouseButton>>,
     hovered: Res<Hovered>,
+    over_ui: Res<PointerOverUi>,
     mut selected: ResMut<Selected>,
 ) {
-    if mouse.just_pressed(MouseButton::Left) && hovered.0.is_none() && *selected != Selected::None {
+    if mouse.just_pressed(MouseButton::Left)
+        && hovered.0.is_none()
+        && !over_ui.0
+        && *selected != Selected::None
+    {
         *selected = Selected::None;
     }
 }
@@ -359,6 +420,7 @@ fn selection_key_input(
     targets: FocusTargets,
     mut cursor: ResMut<ViolationCursor>,
     mut selected: ResMut<Selected>,
+    mut focused: ResMut<FocusedViolation>,
     mut camera_cmd: MessageWriter<CameraCommand>,
 ) {
     if keys.just_pressed(KeyCode::KeyF) {
@@ -370,12 +432,33 @@ fn selection_key_input(
     let forward = keys.just_pressed(KeyCode::BracketRight);
     let backward = keys.just_pressed(KeyCode::BracketLeft);
     if forward ^ backward {
-        if let Some((coil, target_key)) = cursor.step(forward) {
+        if let Some((coil, target_key, region)) = cursor.step(forward) {
             *selected = Selected::Coil(coil.clone());
-            if let Some(point) = marker_point(&targets, &coil, target_key) {
+            focused.0 = Some((coil.clone(), target_key, region));
+            if let Some(point) = marker_point(&targets, &coil, target_key, region) {
                 camera_cmd.write(CameraCommand::Focus(point));
             }
         }
+    }
+}
+
+/// Drop a violation focus that no longer matches the selection — the focus is only
+/// meaningful while its coil *is* the selected coil (a marker click and a `[`/`]`
+/// step set both together). Reacting to [`Selected`] changes here keeps the two
+/// focus writers as the only places that set it, instead of threading a clear
+/// through every other selection writer.
+fn clear_stale_violation_focus(selected: Res<Selected>, mut focused: ResMut<FocusedViolation>) {
+    if selected.is_changed() && violation_focus_is_stale(&selected, &focused) {
+        focused.0 = None;
+    }
+}
+
+/// Whether a focused violation refers to anything other than the selected coil.
+fn violation_focus_is_stale(selected: &Selected, focused: &FocusedViolation) -> bool {
+    match (&focused.0, selected) {
+        (None, _) => false,
+        (Some((coil, _, _)), Selected::Coil(id)) => coil != id,
+        (Some(_), _) => true,
     }
 }
 
@@ -398,16 +481,23 @@ fn selection_focus_point(selected: &Selected, targets: &FocusTargets) -> Option<
     }
 }
 
-/// The render-frame point of the spawned marker for a `(coil, target key)`, read
-/// from the marker entity the scene already holds — so the cursor and the click path
-/// frame the identical "hit region (approx.)" location (SSOT). `None` when the
-/// marker for that pair has not been spawned (e.g. a clear pair, or a near-miss the
-/// marker pass placed under a different key).
-fn marker_point(targets: &FocusTargets, coil: &str, target_key: &str) -> Option<Vec3> {
+/// The render-frame point of the spawned marker for a `(coil, target key, region)`,
+/// read from the marker entity the scene already holds — so the cursor and the
+/// click path frame the identical "hit region (approx.)" location (SSOT). `None`
+/// when the marker for that contact has not been spawned (e.g. a clear pair, or a
+/// near-miss the marker pass placed under a different key).
+fn marker_point(
+    targets: &FocusTargets,
+    coil: &str,
+    target_key: &str,
+    region: usize,
+) -> Option<Vec3> {
     targets
         .markers
         .iter()
-        .find(|(marker, _)| marker.coil == coil && marker.target_key == target_key)
+        .find(|(marker, _)| {
+            marker.coil == coil && marker.target_key == target_key && marker.region == region
+        })
         .map(|(_, transform)| transform.translation())
 }
 
@@ -573,6 +663,7 @@ mod tests {
             },
             severity,
             marker: None,
+            regions: Vec::new(),
         }
     }
 
@@ -611,9 +702,37 @@ mod tests {
         assert_eq!(
             order,
             vec![
-                ("json1:a".to_string(), "vessel"),
-                ("json1:b".to_string(), "vessel"),
-                ("json1:a".to_string(), "sensors"),
+                ("json1:a".to_string(), "vessel", 0),
+                ("json1:b".to_string(), "vessel", 0),
+                ("json1:a".to_string(), "sensors", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn sorted_violations_expand_hit_regions_deepest_first() {
+        // A hit that crosses the vessel twice is two walk stops — the deeper
+        // region first — so `[`/`]` visits every individual contact point.
+        let mut hit = target("vessel", HardwareSeverity::Hit, 0.0);
+        hit.regions = vec![
+            hbt_clearance_core::ContactRegion {
+                representative: [1.0, 0.0, 0.0],
+                deepest_mm: 2.0,
+            },
+            hbt_clearance_core::ContactRegion {
+                representative: [-1.0, 0.0, 0.0],
+                deepest_mm: 6.5,
+            },
+        ];
+        let violations = vec![HardwareViolation {
+            coil: "json1:a".to_string(),
+            targets: vec![hit],
+        }];
+        assert_eq!(
+            sorted_violations(&violations),
+            vec![
+                ("json1:a".to_string(), "vessel", 1),
+                ("json1:a".to_string(), "vessel", 0),
             ]
         );
     }
@@ -630,21 +749,24 @@ mod tests {
             ],
         }];
         let order = sorted_violations(&violations);
-        assert_eq!(order, vec![("json1:a".to_string(), "sensors")]);
+        assert_eq!(order, vec![("json1:a".to_string(), "sensors", 0)]);
     }
 
     #[test]
     fn cursor_step_wraps_and_starts_at_worst() {
         let mut cursor = ViolationCursor {
-            entries: vec![("a".to_string(), "vessel"), ("b".to_string(), "sensors")],
+            entries: vec![
+                ("a".to_string(), "vessel", 0),
+                ("b".to_string(), "sensors", 0),
+            ],
             current: None,
         };
         // First forward step lands on the worst (index 0); then wraps 0→1→0.
-        assert_eq!(cursor.step(true), Some(("a".to_string(), "vessel")));
-        assert_eq!(cursor.step(true), Some(("b".to_string(), "sensors")));
-        assert_eq!(cursor.step(true), Some(("a".to_string(), "vessel")));
+        assert_eq!(cursor.step(true), Some(("a".to_string(), "vessel", 0)));
+        assert_eq!(cursor.step(true), Some(("b".to_string(), "sensors", 0)));
+        assert_eq!(cursor.step(true), Some(("a".to_string(), "vessel", 0)));
         // Backward from index 0 wraps to the last entry.
-        assert_eq!(cursor.step(false), Some(("b".to_string(), "sensors")));
+        assert_eq!(cursor.step(false), Some(("b".to_string(), "sensors", 0)));
     }
 
     #[test]
@@ -653,6 +775,104 @@ mod tests {
         assert_eq!(cursor.step(true), None);
         assert_eq!(cursor.step(false), None);
         assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn ui_press_keeps_selection_but_empty_scene_press_clears_it() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Left);
+        world.insert_resource(mouse);
+        world.insert_resource(Hovered(None));
+        world.insert_resource(crate::ui::PointerOverUi(true));
+        world.insert_resource(Selected::Coil("json1:a".to_string()));
+
+        // A press over a UI panel must keep the selection: the inspector renders
+        // the selection inside the tools panel, so clearing here would collapse it
+        // mid-press and move the tool buttons out from under the cursor.
+        world
+            .run_system_once(clear_selection_on_empty_click)
+            .expect("system runs");
+        assert_eq!(
+            *world.resource::<Selected>(),
+            Selected::Coil("json1:a".to_string())
+        );
+
+        // The same press over empty scene space still deselects.
+        world.insert_resource(crate::ui::PointerOverUi(false));
+        world
+            .run_system_once(clear_selection_on_empty_click)
+            .expect("system runs");
+        assert_eq!(*world.resource::<Selected>(), Selected::None);
+    }
+
+    #[test]
+    fn report_recompute_drops_a_focus_it_no_longer_lists() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(ViolationCursor::default());
+        world.insert_resource(FocusedViolation(Some((
+            "json1:a".to_string(),
+            "sensors",
+            0,
+        ))));
+        // The new report resolves the focused sensors contact (only a limiter hit
+        // remains), so the focus must not survive to highlight a ghost violation.
+        world.insert_resource(HardwareContacts(Some(vec![HardwareViolation {
+            coil: "json1:a".to_string(),
+            targets: vec![target("limiter", HardwareSeverity::Hit, 0.0)],
+        }])));
+        world
+            .run_system_once(rebuild_violation_cursor)
+            .expect("system runs");
+        assert_eq!(
+            *world.resource::<FocusedViolation>(),
+            FocusedViolation(None)
+        );
+
+        // A recompute that still lists the focused pair keeps it.
+        world.insert_resource(FocusedViolation(Some((
+            "json1:a".to_string(),
+            "limiter",
+            0,
+        ))));
+        world.insert_resource(HardwareContacts(Some(vec![HardwareViolation {
+            coil: "json1:a".to_string(),
+            targets: vec![target("limiter", HardwareSeverity::Hit, 0.0)],
+        }])));
+        world
+            .run_system_once(rebuild_violation_cursor)
+            .expect("system runs");
+        assert_eq!(
+            *world.resource::<FocusedViolation>(),
+            FocusedViolation(Some(("json1:a".to_string(), "limiter", 0)))
+        );
+    }
+
+    #[test]
+    fn violation_focus_survives_only_its_own_coil_selection() {
+        let focus = FocusedViolation(Some(("json1:a".to_string(), "limiter", 0)));
+        // The focus stays while its coil is the selected coil…
+        assert!(!violation_focus_is_stale(
+            &Selected::Coil("json1:a".to_string()),
+            &focus
+        ));
+        // …and goes stale for any other selection state.
+        assert!(violation_focus_is_stale(
+            &Selected::Coil("json1:b".to_string()),
+            &focus
+        ));
+        assert!(violation_focus_is_stale(
+            &Selected::Hardware("vessel"),
+            &focus
+        ));
+        assert!(violation_focus_is_stale(&Selected::None, &focus));
+        // An empty focus is never stale, whatever is selected.
+        assert!(!violation_focus_is_stale(
+            &Selected::None,
+            &FocusedViolation::default()
+        ));
     }
 
     #[test]
