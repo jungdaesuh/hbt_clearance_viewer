@@ -1438,3 +1438,60 @@ fn reliable_engine_flags_every_vessel_binder_and_never_under_reports() {
          (reliable={reliable_hits}, composite={composite_hits})"
     );
 }
+
+/// Asset-independent guard that the engine's overlap detection is wired to the
+/// exact f64 geometry, not parry's primitive `intersection_test`. The vertices
+/// below are a real banana_001 coil-U-channel triangle and vacuum-vessel
+/// triangle (extracted once from the current assembly GLB) that genuinely
+/// cross — exact-f64 Möller and python-fcl agree — yet parry 0.28's
+/// `intersection_test` reports them disjoint on the vessel's sliver
+/// tessellation. Baked in, so this holds regardless of which GLB ships: the
+/// engine must still flag the overlap, and would not if it reverted to the parry
+/// query. This is the durable bite the golden-set test above lost when the
+/// build123d rebuild stopped that mesh from exhibiting the under-report.
+#[test]
+fn engine_overlap_is_wired_to_exact_geometry_not_parry() {
+    let coil_tri = [
+        [0.4049982, 0.6499527, 0.016468886],
+        [0.39222458, 0.6424222, 0.017445086],
+        [0.3983078, 0.6390212, 0.019854456],
+    ];
+    let target_tri = [
+        [0.38582623, 0.647701, 1.2532382e-17],
+        [0.39584327, 0.6426042, 0.029085837],
+        [0.39473906, 0.64108443, 1.1888162e-17],
+    ];
+    let one_tri = |p: [[f32; 3]; 3]| Mesh {
+        positions: p.to_vec(),
+        indices: vec![0, 1, 2],
+    };
+
+    // parry's primitive query misses this real crossing — the reason the engine
+    // cannot rely on it. (If a future parry release fixes this, the assertion
+    // fires: a deliberate prompt to re-evaluate the in-house geometry.)
+    let id = parry3d::math::Pose::IDENTITY;
+    let coil_tm = trimesh_from_mesh(&one_tri(coil_tri)).expect("coil triangle trimesh");
+    let target_tm = trimesh_from_mesh(&one_tri(target_tri)).expect("target triangle trimesh");
+    assert!(
+        !parry3d::query::intersection_test(&id, &coil_tm, &id, &target_tm)
+            .expect("intersection_test dispatched"),
+        "fixture stale: parry now detects this crossing — re-evaluate whether the in-house \
+         geometry is still needed"
+    );
+
+    // The engine must detect it anyway.
+    let coil_meshes = vec![("coil-001".to_string(), one_tri(coil_tri))];
+    let hardware = vec![HardwareTarget::new("vessel", "Vacuum vessel", one_tri(target_tri))];
+    let report =
+        hbt_clearance_core::hardware_violations_with_coil_meshes(&coil_meshes, &hardware, 5.0);
+
+    let vessel = report
+        .first()
+        .and_then(|v| v.targets.iter().find(|t| t.target_key == "vessel"))
+        .expect("vessel contact present");
+    assert!(
+        vessel.contact.overlapping,
+        "engine must flag the real crossing parry misses — overlap detection is not wired to \
+         the exact geometry"
+    );
+}
