@@ -10,9 +10,8 @@
     "sha256": "7a69327f1c1abf1942039f897100824644d3a90520829729c8e03bc80e0e1eca"
   },
   "converter": {
-    "runtime": "Autodesk Fusion MCP script",
-    "fusion_api_length_unit": "centimetre",
-    "tessellation_quality": "NormalQualityTriangleMesh",
+    "runtime": "in-repo build123d/OpenCASCADE (tools/build_bananas_from_step.py); linear tol 0.5 mm / angular 0.3 rad; replaced the prior Autodesk Fusion MCP NormalQualityTriangleMesh export",
+    "tessellation_quality": "build123d export_stl tolerance=0.5 mm, angular=0.3 rad",
     "body_order": "Fusion imported BRepBodies traversal order under the first imported component",
     "centerline_extraction_from_step": false,
     "body_to_simsopt_assignment": {
@@ -139,11 +138,38 @@
         1
       ]
     ],
+    "fusion_api_cm_to_viewer_m_status": "LEGACY: documents the pre-2026-06-13 Autodesk Fusion conversion path (cm->m). No longer used: all STEP-sourced nodes are now placed by the in-repo build123d mm->m=0.001 transform (raw_step_mm_to_viewer_m). Retained for provenance/regression-pin only.",
     "display_root_transform": "viewer applies root_transform(): rotate Z-up physical frame to Y-up display at render time",
-    "registration_basis": "existing chamber STEP files match hbt_assembly.glb under Fusion centimetres to metres scale; no additional rigid transform applied to banana STEP",
+    "registration_basis": "all STEP-sourced GLB nodes (chamber, shells, sensors, mounts, remc, sample, spools/quartz/limiter, umbilic, and the banana solids) are placed by the in-repo build123d/OpenCASCADE tessellation at mm->m=0.001 with NO additional rigid transform; coincidence with the simsopt metre frame is verified by the per-node coverage guard (crates/core/tests/interference.rs::assembly_nodes_cover_full_step_extent). Replaces the prior Fusion cm->m chamber-registration basis.",
     "max_reference_bbox_delta_mm": 6.95
   },
   "known_registration_note": "The as-drawn CAD banana solids and bundled simsopt CSV centerlines are in the same physical frame/scale after the established CAD transform, but their toroidal clocking differs; the overlay intentionally exposes that deviation rather than rotating the CAD to the CSV.",
+  "assembly_glb": {
+    "path": "CAD/banana_coils/hbt_assembly.glb",
+    "rebuilt_at_utc": "2026-06-13",
+    "builder": "CAD/banana_coils/hbt_clearance_viewer/tools/build_hbt_assembly.py",
+    "kernel": "in-repo build123d/OpenCASCADE export_stl (Fusion-free, reproducible in CI)",
+    "replaces": "opaque out-of-repo Autodesk Fusion conversion that silently dropped solids (e.g. 30 of 40 sensors_TA mounting-tab solids -> the part displayed 1.06% undersized at the tab perimeter)",
+    "tessellation_tolerance": "linear 0.5 mm / angular 0.3 rad default; remc_end_flange override 2.0 mm / 0.8 rad (40 detail-dense bolt-flange solids)",
+    "unit": "mm -> m = 0.001, no rigid transform",
+    "step_sourced_nodes": 17,
+    "carried_over_context_nodes": 10,
+    "carried_over_node_names": [
+      "frame_piece_bend",
+      "frame_piece_body1",
+      "frame_piece_body2",
+      "frame_piece_body3",
+      "frame_piece_body4",
+      "frame_piece_body5",
+      "frame_piece_body6",
+      "frame_piece_end",
+      "banana_frame_channel",
+      "banana_collars"
+    ],
+    "carried_over_note": "These nodes have NO STEP source in STEP_files_exported_from_VW (original HTML/trimesh MANIFEST context geometry); carried over byte-for-byte from the prior GLB.",
+    "umbilic_note": "umbilic is now tessellated directly from step_umbilic_circle_2026_05_20_v4.stp (build123d), replacing the externally-tessellated STL splice (tools/add_umbilic_to_assembly.py is superseded).",
+    "fail_closed_guards": "per node: imported solid count == expected AND tessellated span == full STEP bbox span; carried-over nodes byte-stable; persistent span coverage guard in crates/core/tests/interference.rs::assembly_nodes_cover_full_step_extent"
+  },
   "sample_coils": {
     "path": "CAD/banana_coils/hbt_clearance_viewer/assets/sample_coils.csv",
     "run_id": "box_lever_matrix_2026-05-28/mpol=10-ntor=10-650169b7",
@@ -182,345 +208,222 @@
       "units": "m"
     },
     "validation": {
-      "centerline_to_surface_deviation_mm": {"mean": 9.9, "max": 9.9},
+      "centerline_to_surface_deviation_mm": {
+        "mean": 9.9,
+        "max": 9.9
+      },
       "interpretation": "approximately the conductor radial half-thickness (10 mm) -- coincident with simsopt by construction, vs the as-drawn hand-CAD's ~93 mm. This is the drift-elimination evidence.",
-      "orientation_probe_mm": {"radial_half": 9.9, "binormal_half": 14.4, "expected": "10.0 / 14.5"}
+      "orientation_probe_mm": {
+        "radial_half": 9.9,
+        "binormal_half": 14.4,
+        "expected": "10.0 / 14.5"
+      }
     }
   },
   "generated_glb": {
     "path": "CAD/banana_coils/hbt_clearance_viewer/crates/app/assets/bananas_from_step.glb",
-    "sha256": "7c4d22336c6dbffee0a7f9a5999ff1f9749f4766be5f5b53c68d0a8d2b5b8540",
+    "sha256": "a042725703c2619eb2214aa016e35fedcff17f82d65b836833ed9d2da47aa1b7",
     "node_count": 10,
-    "mesh_nodes_total": 26344,
-    "mesh_triangles_total": 22334,
+    "mesh_nodes_total": 17800,
+    "mesh_triangles_total": 35600,
     "nodes": [
       {
         "node_name": "banana_coil_1",
-        "fusion_body_name": "Body4",
-        "mesh_nodes": 2632,
-        "mesh_triangles": 2232,
-        "fusion_bbox_cm": {
-          "min": [
-            36.933527521028104,
-            10.869839714724838,
-            -17.7991281950522
-          ],
-          "max": [
-            82.9876149168286,
-            73.3325974334475,
-            17.7721430171195
-          ]
-        },
+        "mesh_nodes": 1780,
+        "mesh_triangles": 3560,
         "glb_bbox_m": {
           "min": [
-            0.36933528900146484,
-            0.10869850158691406,
-            -0.17799127578735352
+            0.36933526611328127,
+            0.1087002182006836,
+            -0.1779912872314453
           ],
           "max": [
-            0.8298761749267578,
-            0.7333259582519531,
-            0.17772142410278322
+            0.8298761596679688,
+            0.7333259887695313,
+            0.177721435546875
           ]
         },
-        "volume_cm3": 1212.4102541188813,
+        "volume_cm3": 1212.0893,
         "matched_simsopt_coil_id": "1",
         "source_fusion_body_node": "banana_coil_4"
       },
       {
         "node_name": "banana_coil_2",
-        "fusion_body_name": "Body9",
-        "mesh_nodes": 2631,
-        "mesh_triangles": 2232,
-        "fusion_bbox_cm": {
-          "min": [
-            -11.817095064993042,
-            -85.1540952333154,
-            -17.7721430171194
-          ],
-          "max": [
-            59.0302628158618,
-            -54.800440448646,
-            17.7991281950526
-          ]
-        },
+        "mesh_nodes": 1780,
+        "mesh_triangles": 3560,
         "glb_bbox_m": {
           "min": [
-            -0.11816564559936524,
-            -0.8515409851074219,
-            -0.17772142410278322
+            -0.11816609191894531,
+            -0.8515409545898438,
+            -0.177721435546875
           ],
           "max": [
-            0.5903026199340821,
-            -0.5480044174194336,
-            0.17799127578735352
+            0.5903026123046875,
+            -0.54800439453125,
+            0.1779912872314453
           ]
         },
-        "volume_cm3": 1212.4453947251163,
+        "volume_cm3": 1212.082,
         "matched_simsopt_coil_id": "2",
         "source_fusion_body_node": "banana_coil_9"
       },
       {
         "node_name": "banana_coil_3",
-        "fusion_body_name": "Body6",
-        "mesh_nodes": 2632,
-        "mesh_triangles": 2232,
-        "fusion_bbox_cm": {
-          "min": [
-            -57.3928323190851,
-            56.525542906674005,
-            -17.7991281950526
-          ],
-          "max": [
-            14.294392854546913,
-            85.0933078069597,
-            17.7721430171195
-          ]
-        },
+        "mesh_nodes": 1780,
+        "mesh_triangles": 3560,
         "glb_bbox_m": {
           "min": [
-            -0.573928337097168,
-            0.5652822113037109,
-            -0.17799127578735352
+            -0.5739283447265625,
+            0.5652822265625,
+            -0.1779912872314453
           ],
           "max": [
-            0.14294321060180665,
-            0.8509330749511719,
-            0.17772142410278322
+            0.14294233703613282,
+            0.85093310546875,
+            0.177721435546875
           ]
         },
-        "volume_cm3": 1212.4245655852585,
+        "volume_cm3": 1212.0868,
         "matched_simsopt_coil_id": "3",
         "source_fusion_body_node": "banana_coil_6"
       },
       {
         "node_name": "banana_coil_4",
-        "fusion_body_name": "Body7",
-        "mesh_nodes": 2635,
-        "mesh_triangles": 2236,
-        "fusion_bbox_cm": {
-          "min": [
-            -82.68550386319501,
-            -74.2918737870053,
-            -17.7721430171194
-          ],
-          "max": [
-            -34.6498243507053,
-            -13.39805730744316,
-            17.799128195052102
-          ]
-        },
+        "mesh_nodes": 1780,
+        "mesh_triangles": 3560,
         "glb_bbox_m": {
           "min": [
-            -0.8268550109863282,
-            -0.742918701171875,
-            -0.17772142410278322
+            -0.8268550415039063,
+            -0.7429187622070312,
+            -0.177721435546875
           ],
           "max": [
-            -0.3464982604980469,
-            -0.13398962020874025,
-            0.17799127578735352
+            -0.34649822998046875,
+            -0.13398648071289063,
+            0.1779912872314453
           ]
         },
-        "volume_cm3": 1212.362900195016,
+        "volume_cm3": 1212.0811,
         "matched_simsopt_coil_id": "4",
         "source_fusion_body_node": "banana_coil_7"
       },
       {
         "node_name": "banana_coil_5",
-        "fusion_body_name": "Body8",
-        "mesh_nodes": 2637,
-        "mesh_triangles": 2240,
-        "fusion_bbox_cm": {
-          "min": [
-            -82.20325898577771,
-            -36.211062000354566,
-            -17.7991281950526
-          ],
-          "max": [
-            -69.2617533960667,
-            38.386936618408235,
-            17.7721430171195
-          ]
-        },
+        "mesh_nodes": 1780,
+        "mesh_triangles": 3560,
         "glb_bbox_m": {
           "min": [
-            -0.8220326232910157,
-            -0.3620916748046875,
-            -0.17799127578735352
+            -0.8220325927734375,
+            -0.36209170532226564,
+            -0.1779912872314453
           ],
           "max": [
-            -0.6926175689697266,
-            0.3838693618774414,
-            0.17772142410278322
+            -0.6926175537109375,
+            0.38386935424804686,
+            0.177721435546875
           ]
         },
-        "volume_cm3": 1212.4072863982371,
+        "volume_cm3": 1212.0832,
         "matched_simsopt_coil_id": "5",
         "source_fusion_body_node": "banana_coil_8"
       },
       {
         "node_name": "banana_coil_6",
-        "fusion_body_name": "Body5",
-        "mesh_nodes": 2631,
-        "mesh_triangles": 2232,
-        "fusion_bbox_cm": {
-          "min": [
-            -82.9876149168283,
-            10.869839714724831,
-            -17.7721430171197
-          ],
-          "max": [
-            -36.933527521028,
-            73.3325974334475,
-            17.7991281950522
-          ]
-        },
+        "mesh_nodes": 1780,
+        "mesh_triangles": 3560,
         "glb_bbox_m": {
           "min": [
-            -0.8298761749267578,
-            0.10869850158691406,
-            -0.17772142410278322
+            -0.8298761596679688,
+            0.1087002182006836,
+            -0.177721435546875
           ],
           "max": [
-            -0.36933528900146484,
-            0.7333259582519531,
-            0.17799127578735352
+            -0.36933526611328127,
+            0.7333259887695313,
+            0.1779912872314453
           ]
         },
-        "volume_cm3": 1212.3634478626277,
+        "volume_cm3": 1212.0847,
         "matched_simsopt_coil_id": "6",
         "source_fusion_body_node": "banana_coil_5"
       },
       {
         "node_name": "banana_coil_7",
-        "fusion_body_name": "Body10",
-        "mesh_nodes": 2632,
-        "mesh_triangles": 2232,
-        "fusion_bbox_cm": {
-          "min": [
-            -59.030262815861605,
-            -85.1540952333155,
-            -17.7991281950526
-          ],
-          "max": [
-            11.81709506499304,
-            -54.800440448646,
-            17.7721430171195
-          ]
-        },
+        "mesh_nodes": 1780,
+        "mesh_triangles": 3560,
         "glb_bbox_m": {
           "min": [
-            -0.5903026199340821,
-            -0.8515409851074219,
-            -0.17799127578735352
+            -0.5903026123046875,
+            -0.8515409545898438,
+            -0.1779912872314453
           ],
           "max": [
-            0.11816564559936524,
-            -0.5480044174194336,
-            0.17772142410278322
+            0.11816609191894531,
+            -0.54800439453125,
+            0.177721435546875
           ]
         },
-        "volume_cm3": 1212.403958727382,
+        "volume_cm3": 1212.0822,
         "matched_simsopt_coil_id": "7",
         "source_fusion_body_node": "banana_coil_10"
       },
       {
         "node_name": "banana_coil_8",
-        "fusion_body_name": "Body3",
-        "mesh_nodes": 2631,
-        "mesh_triangles": 2232,
-        "fusion_bbox_cm": {
-          "min": [
-            -14.29439285454691,
-            56.52554290667406,
-            -17.7721430171197
-          ],
-          "max": [
-            57.3928323190851,
-            85.0933078069597,
-            17.7991281950522
-          ]
-        },
+        "mesh_nodes": 1780,
+        "mesh_triangles": 3560,
         "glb_bbox_m": {
           "min": [
-            -0.14294321060180665,
-            0.5652822113037109,
-            -0.17772142410278322
+            -0.14294233703613282,
+            0.5652822265625,
+            -0.177721435546875
           ],
           "max": [
-            0.573928337097168,
-            0.8509330749511719,
-            0.17799127578735352
+            0.5739283447265625,
+            0.85093310546875,
+            0.1779912872314453
           ]
         },
-        "volume_cm3": 1212.396834050959,
+        "volume_cm3": 1212.0865,
         "matched_simsopt_coil_id": "8",
         "source_fusion_body_node": "banana_coil_3"
       },
       {
         "node_name": "banana_coil_9",
-        "fusion_body_name": "Body2",
-        "mesh_nodes": 2632,
-        "mesh_triangles": 2232,
-        "fusion_bbox_cm": {
-          "min": [
-            34.649824350705096,
-            -74.2918737870059,
-            -17.7991281950526
-          ],
-          "max": [
-            82.68550386319451,
-            -13.398057307443182,
-            17.7721430171195
-          ]
-        },
+        "mesh_nodes": 1780,
+        "mesh_triangles": 3560,
         "glb_bbox_m": {
           "min": [
-            0.3464982604980469,
-            -0.742918701171875,
-            -0.17799127578735352
+            0.34649822998046875,
+            -0.7429187622070312,
+            -0.1779912872314453
           ],
           "max": [
-            0.8268550109863282,
-            -0.13398962020874025,
-            0.17772142410278322
+            0.8268550415039063,
+            -0.13398648071289063,
+            0.177721435546875
           ]
         },
-        "volume_cm3": 1212.4102577401263,
+        "volume_cm3": 1212.083,
         "matched_simsopt_coil_id": "9",
         "source_fusion_body_node": "banana_coil_2"
       },
       {
         "node_name": "banana_coil_10",
-        "fusion_body_name": "Body1",
-        "mesh_nodes": 2651,
-        "mesh_triangles": 2234,
-        "fusion_bbox_cm": {
-          "min": [
-            69.2617533960667,
-            -36.21106200035453,
-            -17.7721430171194
-          ],
-          "max": [
-            82.20325898577771,
-            38.38693661840824,
-            17.7991281950523
-          ]
-        },
+        "mesh_nodes": 1780,
+        "mesh_triangles": 3560,
         "glb_bbox_m": {
           "min": [
-            0.6926175689697266,
-            -0.3620916748046875,
-            -0.17772142410278322
+            0.6926175537109375,
+            -0.36209170532226564,
+            -0.177721435546875
           ],
           "max": [
-            0.8220326232910157,
-            0.3838693618774414,
-            0.17799127578735352
+            0.8220325927734375,
+            0.38386935424804686,
+            0.1779912872314453
           ]
         },
-        "volume_cm3": 1212.4128379006806,
+        "volume_cm3": 1212.0794,
         "matched_simsopt_coil_id": "10",
         "source_fusion_body_node": "banana_coil_1"
       }
