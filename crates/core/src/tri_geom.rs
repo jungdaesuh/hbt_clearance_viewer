@@ -76,6 +76,14 @@ pub fn tri_tri_intersect(t1: [P3; 3], t2: [P3; 3]) -> bool {
     if same_nonzero_sign(&dist1) {
         return false;
     }
+    // Coplanar (one triangle lies in the other's plane → all signed distances
+    // snapped to 0): the planes share no intersection line, so the projection
+    // below would degenerate (n1×n2 ≈ 0, collapsing the overlap test to a single
+    // axis). Per the coplanar policy, report no intersection — a coincident touch
+    // surfaces instead as a 0 mm gap from `tri_tri_distance`.
+    if dist1.iter().all(|&x| x == 0.0) || dist2.iter().all(|&x| x == 0.0) {
+        return false;
+    }
     // Project both triangles onto the line of intersection of the two planes
     // (the dominant axis of n1×n2 is a faithful proxy parameter) and test the
     // straddle intervals for overlap.
@@ -317,6 +325,22 @@ mod tests {
         assert!(!tri_tri_intersect(a, b));
         let (d, _, _) = tri_tri_distance(a, b);
         assert!((d - 1.0).abs() < TOL, "coplanar edge gap {d}");
+    }
+
+    /// Coplanar triangles whose projections overlap on one axis but which are
+    /// disjoint on another must NOT be reported as intersecting — the coplanar
+    /// policy. Guards the degenerate `n1×n2 ≈ 0` case, where projecting onto a
+    /// single dominant axis would otherwise collapse the overlap test to 1-D.
+    #[test]
+    fn coplanar_axis_overlap_but_separated_is_not_intersection() {
+        let a = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        // Same z = 0 plane; x-extent overlaps a's [0,1], but shifted far in +y.
+        let b = [[0.5, 5.0, 0.0], [1.5, 5.0, 0.0], [0.5, 6.0, 0.0]];
+        assert!(
+            !tri_tri_intersect(a, b),
+            "coplanar triangles disjoint in y must not be reported as intersecting"
+        );
+        assert!(!tri_tri_intersect(b, a), "argument order must not change the verdict");
     }
 
     /// Two triangles crossing through each other's face *interior* (an X, with
