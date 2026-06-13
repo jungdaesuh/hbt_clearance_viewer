@@ -1,0 +1,121 @@
+//! SCRATCH AUDIT TOOL (2026-06-12): headless reproduction of the GUI's
+//! hardware-contact log for a *raw* Simsopt/SIMSON BoozerSurface JSON, plus a
+//! centerline dump for independent (Python) cross-checking.
+//!
+//! Mirrors the app path exactly: `decode_boozer_surface_json` → `to_params()`
+//! (canonical defaults; raw decode carries no winding/hardware contract) →
+//! `MachineShapes::machine_report` at `HARDWARE_NEAR_MISS_MM`, against the same
+//! `hbt_assembly.glb` static-hardware groups the viewer harvests.
+//!
+//! Usage:
+//!   cargo run --release -p hbt-clearance-core --example raw_boozer_contact_audit -- \
+//!     <raw-boozer.json> <centerline-out-dir>
+
+mod hardware_example_support;
+
+use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
+use hbt_clearance_core::{
+    decode_boozer_surface_json, HardwareSeverity, MachineShapes, HARDWARE_NEAR_MISS_MM,
+};
+use serde_json::json;
+use std::io::Write;
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("raw_boozer_contact_audit: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let json_path = args.next().ok_or("missing <raw-boozer.json> argument")?;
+    let out_dir = args.next().ok_or("missing <centerline-out-dir> argument")?;
+
+    let text = std::fs::read_to_string(&json_path)?;
+    let display_name = std::path::Path::new(&json_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("raw.json")
+        .to_string();
+    let artifact = decode_boozer_surface_json(&text, &display_name)?;
+    let params = artifact.to_params();
+    let coils = artifact.to_coil_set();
+
+    std::fs::create_dir_all(&out_dir)?;
+    for coil in coils.iter() {
+        let mut file = std::fs::File::create(format!("{out_dir}/{}.csv", coil.id))?;
+        writeln!(file, "x,y,z")?;
+        for &[x, y, z] in &coil.points {
+            writeln!(file, "{x:.17},{y:.17},{z:.17}")?;
+        }
+    }
+
+    let hardware = load_static_hardware(HARDWARE_GLB_PATH)?;
+    for target in &hardware {
+        let positions = &target.mesh.positions;
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for p in positions {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        eprintln!(
+            "target {}: {} verts, {} tris, aabb_lo={lo:?}, aabb_hi={hi:?}",
+            target.key,
+            positions.len(),
+            target.mesh.indices.len() / 3
+        );
+    }
+    let shapes = MachineShapes::build(&hardware)?;
+    let report = shapes.machine_report(&coils, &params, HARDWARE_NEAR_MISS_MM);
+
+    let contacts: Vec<_> = report
+        .hardware
+        .iter()
+        .map(|violation| {
+            json!({
+                "coil": &violation.coil,
+                "severity": severity_name(violation.severity()),
+                "targets": violation.targets.iter().map(|target| json!({
+                    "key": &target.target_key,
+                    "label": &target.target_label,
+                    "severity": severity_name(target.severity()),
+                    "gap_mm": target.contact.gap_mm,
+                    "overlapping": target.contact.overlapping,
+                    "regions": target.regions.iter().map(|region| json!({
+                        "representative_m": region.representative,
+                        "deepest_mm": region.deepest_mm,
+                    })).collect::<Vec<_>>(),
+                    "marker": target.marker.map(|marker| json!({
+                        "coil_surface_m": marker.on_a,
+                        "hardware_surface_m": marker.on_b,
+                    })),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+
+    let payload = json!({
+        "design": display_name,
+        "points_per_coil": coils.iter().map(|c| c.points.len()).collect::<Vec<_>>(),
+        "winding_R0_m": params.winding_r0,
+        "bracket_width_mm": params.bracket_w_mm,
+        "bracket_depth_mm": params.bracket_d_mm,
+        "tf_current_kA": params.tf_ka,
+        "total_coils": report.hardware.len(),
+        "hits": report.hardware.iter().filter(|c| c.overlapping()).count(),
+        "contacts": contacts,
+    });
+    println!("{payload}");
+    Ok(())
+}
+
+fn severity_name(severity: HardwareSeverity) -> &'static str {
+    match severity {
+        HardwareSeverity::Clear => "clear",
+        HardwareSeverity::Near => "near",
+        HardwareSeverity::Hit => "hit",
+    }
+}

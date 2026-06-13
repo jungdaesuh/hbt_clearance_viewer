@@ -19,27 +19,28 @@
 //! uses [`Pose::IDENTITY`] — no transform is applied here.
 //!
 //! ## What `overlapping` / `gap_mm` mean
-//! All three [`Contact`] fields come from a single parry `closest_points`
-//! traversal per surface pair (one BVH-pair walk instead of three):
-//! - `overlapping = true` iff parry reports `Intersecting` (the surfaces touch
-//!   or interpenetrate).
+//! Each [`Contact`] comes from [`surface_contact`], a per-triangle walk of one
+//! mesh against the other's BVH (NOT parry's composite TriMesh↔TriMesh
+//! `closest_points`, which collapses the second mesh to one AABB per BVH leaf and
+//! so misses shallow crossings on the large structures — see [`surface_contact`]
+//! for the failure and the verification):
+//! - `overlapping = true` iff any triangle pair intersects (inclusive-AABB BVH
+//!   walk + exact triangle SAT, [`triangle_hits_mesh`]).
 //! - `gap_mm` is the surface-to-surface separation, in mm: `0.0` when the
-//!   surfaces touch or penetrate, the distance between the closest-point pair
+//!   surfaces touch or penetrate, the nearest disjoint triangle-pair distance
 //!   otherwise. Pairs beyond the witness margin (impossible for in-envelope
-//!   HBT geometry) keep the exact-distance contract through a `query::distance`
-//!   fallback.
+//!   HBT geometry) keep the exact-distance contract through an unbounded
+//!   nearest-pair pass (see [`contact_between`]).
 //! - `witness` holds the two closest surface points (metres) when the surfaces
 //!   are disjoint but within the search margin; it is `None` when they intersect
 //!   (no single closest pair) or lie beyond the margin.
 //!
 //! ### On penetration depth and contact regions
-//! parry 0.28's default dispatcher routes trimesh↔trimesh through the
-//! composite-shape path for all of `intersection_test` / `distance` /
-//! `closest_points` / `contact`, so none of them returns `Unsupported` here.
-//! `gap_mm` still reports `0.0` for an overlap, and `query::contact` is still
-//! not used for depth: it returns the single deepest *leaf-triangle* EPA
-//! contact, which for two thin interpenetrating shells is not a solid-overlap
-//! depth. Instead each coil↔hardware **hit** carries
+//! `gap_mm` reports `0.0` for an overlap; depth is reported separately because
+//! no single parry query gives an honest solid-overlap depth for thin
+//! interpenetrating shells (and parry 0.28's trimesh queries are unreliable on
+//! these meshes anyway — see [`surface_contact`]). Instead each coil↔hardware
+//! **hit** carries
 //! [`HardwareTargetContact::regions`]: one [`ContactRegion`] per connected
 //! patch of coil triangles crossing the target surface (a thin-wall pass gets
 //! one region; a wall thicker than the coil tessellation's axial spacing may
@@ -58,10 +59,14 @@ use crate::coils::CoilSet;
 use crate::geom::{self, u_channel_from_params};
 use crate::hardware_targets::HardwareGroup;
 use crate::params::Params;
+use crate::tri_geom;
 
-use parry3d::math::{Pose, Real, Vector};
-use parry3d::query::{self, ClosestPoints, PointQuery, PointQueryWithLocation};
-use parry3d::shape::{TriMesh, TriMeshBuilderError, TriMeshFlags};
+use parry3d::bounding_volume::{Aabb, BoundingVolume};
+use parry3d::math::{Real, Vector};
+use parry3d::partitioning::BvhNode;
+use parry3d::query::{PointQuery, PointQueryWithLocation};
+use parry3d::shape::{TriMesh, TriMeshBuilderError, TriMeshFlags, Triangle};
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -71,9 +76,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// How far apart (metres) two surfaces may be and still have their closest
 /// points reported. Set well past the machine's full extent (HBT-EP spans ~2.6 m
 /// across), so any non-intersecting pair — even diametrically opposed coils —
-/// always yields a witness; beyond this they report `Disjoint`. This only governs
-/// witness availability: a pair beyond the margin still gets its exact gap from
-/// a `query::distance` fallback (see [`contact_between`]).
+/// always yields a witness. This only governs witness availability: a pair beyond
+/// the margin still gets its exact gap from an unbounded nearest-pair pass with no
+/// witness (see [`contact_between`]).
 const WITNESS_MARGIN_M: Real = 10.0;
 /// Positive coil↔hardware gap below this threshold is an amber near miss.
 pub const HARDWARE_NEAR_MISS_MM: f32 = 5.0;
@@ -419,46 +424,164 @@ fn oriented_target_trimesh(mesh: &geom::Mesh) -> Result<TriMesh, MeshToTriMeshEr
         .map_err(MeshToTriMeshError::InvalidTriMesh)
 }
 
-/// Relate two world-frame parry triangle meshes within `margin_m` metres, with
-/// **one** `closest_points` BVH-pair traversal. `None` means the surfaces are
-/// disjoint with a gap strictly beyond the margin (parry reports no points
-/// there); the caller decides whether that needs an exact distance
-/// ([`contact_between`]) or means "clear, don't care" (the hardware near-miss
-/// probe). Both meshes share the metre frame, so both poses are the identity.
-fn probe_within(a: &TriMesh, b: &TriMesh, margin_m: Real) -> Option<Contact> {
-    let id = Pose::IDENTITY;
-    match query::closest_points(&id, a, &id, b, margin_m)
-        .expect("trimesh↔trimesh closest_points is supported by the default dispatcher")
-    {
-        // Touching or interpenetrating: gap 0, no single closest pair.
-        ClosestPoints::Intersecting => Some(Contact {
+/// Lower bound on the gap (metres) between two AABBs: the distance from the
+/// origin to their Minkowski difference. Zero when they overlap, never an
+/// over-estimate of the true contents-to-contents distance. Because a child
+/// node's AABB is contained in its parent's, this bound is monotone down a BVH —
+/// the property that makes it a sound `leaf_pairs` pruning predicate (and it is
+/// the bound parry's own composite dispatch uses, parry3d 0.28.0).
+fn aabb_gap(a: &Aabb, b: &Aabb) -> Real {
+    Aabb {
+        mins: b.mins - a.maxs,
+        maxs: b.maxs - a.mins,
+    }
+    .distance_to_origin()
+}
+
+/// One parry triangle's vertices promoted to the exact-f64 representation the
+/// [`crate::tri_geom`] predicates consume.
+fn tri_verts_f64(tri: &Triangle) -> [[f64; 3]; 3] {
+    let f64v = |p: Vector| [p.x as f64, p.y as f64, p.z as f64];
+    [f64v(tri.a), f64v(tri.b), f64v(tri.c)]
+}
+
+/// Whether triangle `tri` intersects mesh `b`: the target BVH yields every
+/// triangle whose AABB touches `tri`'s (inclusive, so a coplanar touch counts),
+/// each confirmed with the exact f64 [`crate::tri_geom::tri_tri_intersect`] (NOT
+/// parry's primitive `intersection_test`, which under-detects shallow crossings
+/// on sliver triangles — see [`surface_contact`]).
+fn triangle_hits_mesh(tri: &Triangle, b: &TriMesh) -> bool {
+    let verts = tri_verts_f64(tri);
+    b.bvh()
+        .intersect_aabb(&tri.local_aabb())
+        .any(|part_id| tri_geom::tri_tri_intersect(verts, tri_verts_f64(&b.triangle(part_id))))
+}
+
+/// Whether two meshes' surfaces intersect: a simultaneous BVH descent
+/// (`Bvh::leaf_pairs`) yields only triangle pairs whose AABBs overlap — mutual
+/// pruning, never the O(|a|·|b|) all-pairs sweep — each confirmed with the exact
+/// f64 [`crate::tri_geom::tri_tri_intersect`].
+fn meshes_overlap(a: &TriMesh, b: &TriMesh) -> bool {
+    a.bvh()
+        .leaf_pairs(b.bvh(), |n1: &BvhNode, n2: &BvhNode| {
+            n1.aabb().intersects(&n2.aabb())
+        })
+        .any(|(i, j)| {
+            tri_geom::tri_tri_intersect(
+                tri_verts_f64(&a.triangle(i)),
+                tri_verts_f64(&b.triangle(j)),
+            )
+        })
+}
+
+/// Nearest disjoint surface gap (metres) and its witness within `max_margin_m`,
+/// or `None` when the surfaces are disjoint beyond it. One simultaneous BVH
+/// descent (`Bvh::leaf_pairs`) whose admit predicate is `aabb_gap < running
+/// best`: the iterator evaluates it lazily as it descends, so each improvement
+/// to the best gap immediately prunes every not-yet-visited subtree pair that
+/// can no longer beat it (a node-pair's AABB gap lower-bounds its leaves'). This
+/// is the mutual, self-tightening pruning the broken composite query was for —
+/// O(near-surface), not O(|a|·|b|) — in a single pass with no re-traversal.
+fn nearest_within(a: &TriMesh, b: &TriMesh, max_margin_m: Real) -> Option<(Real, Witness)> {
+    let best_gap = Cell::new(max_margin_m);
+    let mut best_witness: Option<Witness> = None;
+    for (i, j) in a.bvh().leaf_pairs(b.bvh(), |n1: &BvhNode, n2: &BvhNode| {
+        aabb_gap(&n1.aabb(), &n2.aabb()) < best_gap.get()
+    }) {
+        let (gap_m, on_a, on_b) = tri_geom::tri_tri_distance(
+            tri_verts_f64(&a.triangle(i)),
+            tri_verts_f64(&b.triangle(j)),
+        );
+        let gap_m = gap_m as f32;
+        if gap_m < best_gap.get() {
+            best_gap.set(gap_m);
+            best_witness = Some(Witness {
+                on_a: f64_to_f32(on_a),
+                on_b: f64_to_f32(on_b),
+            });
+        }
+    }
+    best_witness.map(|witness| (best_gap.get(), witness))
+}
+
+/// Smallest exact triangle-pair distance (+ witness) over **every** leaf pair, by
+/// one unpruned simultaneous BVH descent. Only [`contact_between`]'s beyond-margin
+/// fallback uses it, on the (necessarily small) far-apart fixture meshes.
+fn nearest_leaf_pair_unpruned(a: &TriMesh, b: &TriMesh) -> Option<(Real, Witness)> {
+    let mut best: Option<(Real, Witness)> = None;
+    for (i, j) in a.bvh().leaf_pairs(b.bvh(), |_: &BvhNode, _: &BvhNode| true) {
+        let (gap_m, on_a, on_b) = tri_geom::tri_tri_distance(
+            tri_verts_f64(&a.triangle(i)),
+            tri_verts_f64(&b.triangle(j)),
+        );
+        let gap_m = gap_m as f32;
+        if best.is_none_or(|(current, _)| gap_m < current) {
+            best = Some((
+                gap_m,
+                Witness {
+                    on_a: f64_to_f32(on_a),
+                    on_b: f64_to_f32(on_b),
+                },
+            ));
+        }
+    }
+    best
+}
+
+/// Reliable surface-to-surface contact between two world-frame parry triangle
+/// meshes within `margin_m` metres.
+///
+/// This replaces parry 0.28's composite TriMesh↔TriMesh `closest_points`, which
+/// computes its result by collapsing the *other* mesh to a single AABB at every
+/// BVH leaf of the first (`closest_points_composite_shape_shape`, parry3d
+/// 0.28.0). On the large HBT structures (the 140 k-triangle vacuum vessel, the
+/// 31 k-triangle sensor arrays) that lost resolution makes the query miss
+/// shallow surface crossings: real coil↔vessel intersections were reported as
+/// sub-millimetre near misses, and swapping the argument order changed the gap —
+/// a query contradicting itself. parry's *primitive* `Triangle` queries are no
+/// better on these meshes' sliver triangles (its `intersection_test` found 0 of
+/// 22 real crossings; its `closest_points` erred by up to ~18 mm per pair). So
+/// the geometry here is exact f64 [`crate::tri_geom`] (Möller intersection +
+/// Ericson distance, verified against python-fcl and an independent f64 arbiter
+/// on the byte-identical buffers); parry contributes only its sound AABB-BVH
+/// spatial index, walked pairwise by [`meshes_overlap`] / [`nearest_within`].
+///
+/// Returns `Some` overlap (`gap 0`, no witness) if any triangle pair intersects,
+/// `Some` near contact (`gap_mm` + witness) for the closest disjoint pair within
+/// `margin_m`, or `None` when the surfaces are disjoint beyond `margin_m`.
+/// `margin_m` must be strictly positive.
+fn surface_contact(a: &TriMesh, b: &TriMesh, margin_m: Real) -> Option<Contact> {
+    debug_assert!(margin_m > 0.0, "surface_contact margin must be positive");
+    if meshes_overlap(a, b) {
+        return Some(Contact {
             gap_mm: 0.0,
             witness: None,
             overlapping: true,
-        }),
-        // Disjoint within the margin: the realising pair gives the exact gap.
-        ClosestPoints::WithinMargin(on_a, on_b) => Some(Contact {
-            gap_mm: (on_b - on_a).length() * M_TO_MM,
-            witness: Some(Witness {
-                on_a: on_a.to_array(),
-                on_b: on_b.to_array(),
-            }),
-            overlapping: false,
-        }),
-        ClosestPoints::Disjoint => None,
+        });
     }
+    nearest_within(a, b, margin_m).map(|(gap_m, witness)| Contact {
+        gap_mm: gap_m * M_TO_MM,
+        witness: Some(witness),
+        overlapping: false,
+    })
+}
+
+/// An exact-f64 point from [`crate::tri_geom`] narrowed back to the engine's f32
+/// witness frame.
+fn f64_to_f32(p: [f64; 3]) -> [f32; 3] {
+    [p[0] as f32, p[1] as f32, p[2] as f32]
 }
 
 /// Compute a [`Contact`] between two world-frame parry triangle meshes:
-/// [`probe_within`] at the full [`WITNESS_MARGIN_M`]. A pair beyond even that
-/// margin (impossible for in-envelope HBT geometry) keeps the documented
-/// exact-`gap_mm` contract through a `query::distance` fallback, with no
-/// witness — identical to the report this engine has always produced.
+/// [`surface_contact`] at the full [`WITNESS_MARGIN_M`]. A pair beyond even that
+/// margin (impossible for in-envelope HBT geometry — only the synthetic far-field
+/// fixtures reach it) keeps the documented exact-`gap_mm` contract through one
+/// unpruned BVH-pair pass over those (necessarily small) meshes, with no witness
+/// — identical to the report this engine has always produced there.
 fn contact_between(a: &TriMesh, b: &TriMesh) -> Contact {
-    probe_within(a, b, WITNESS_MARGIN_M).unwrap_or_else(|| {
-        let id = Pose::IDENTITY;
-        let gap_m = query::distance(&id, a, &id, b)
-            .expect("trimesh↔trimesh distance is supported by the default dispatcher");
+    surface_contact(a, b, WITNESS_MARGIN_M).unwrap_or_else(|| {
+        let (gap_m, _) = nearest_leaf_pair_unpruned(a, b)
+            .expect("non-empty meshes always have a finite nearest-surface pair");
         Contact {
             gap_mm: gap_m * M_TO_MM,
             witness: None,
@@ -737,7 +860,7 @@ fn hardware_violations_from_trimeshes(
     let contacts = par_map(&probes, |&[ci, ti]| {
         let coil_tm = &coil_meshes[ci].1;
         let (target, hw) = &targets[ti];
-        probe_within(coil_tm, hw, margin_m).and_then(|contact| {
+        surface_contact(coil_tm, hw, margin_m).and_then(|contact| {
             hardware_target_contact(
                 &target.key,
                 &target.label,
@@ -813,14 +936,18 @@ fn hardware_target_contact(
 /// pair, ordered by smallest coil-triangle id (deterministic across runs).
 /// `target_tm` must be built by [`oriented_target_trimesh`].
 ///
-/// ## Decision record (parry3d 0.28.0, registry source, 2026-06-11)
+/// ## Decision record (parry3d 0.28.0, registry source, 2026-06-11/13)
 /// Candidate pairs come from each coil triangle's AABB queried against the
 /// target's **prebuilt** BVH (`TriMesh::bvh()` + `Bvh::intersect_aabb`,
-/// `src/partitioning/bvh/bvh_queries.rs:203`), each confirmed with the public
-/// triangle↔triangle `query::intersection_test` GJK dispatch — O(coil_tris ×
-/// log target_tris), no BVH rebuilds. The plan's alternatives were rejected on
-/// source inspection: `transformation::intersect_meshes` is a full CSG boolean
-/// that requires watertight inputs and allocates a whole output mesh, and its
+/// `src/partitioning/bvh/bvh_queries.rs:203`), each confirmed with the exact f64
+/// [`crate::tri_geom::tri_tri_intersect`] (via [`triangle_hits_mesh`]) —
+/// O(coil_tris × log target_tris), no BVH rebuilds. parry's primitive
+/// `query::intersection_test` was the original confirmer, but it under-detects
+/// shallow crossings on the structures' sliver triangles (0 of 22 real
+/// coil↔vessel crossings), so region extraction would silently drop them; the
+/// exact predicate fixes that. The plan's alternatives were rejected on source
+/// inspection: `transformation::intersect_meshes` is a full CSG boolean that
+/// requires watertight inputs and allocates a whole output mesh, and its
 /// `triangle_triangle_intersection` helper is `pub(crate)` — not callable.
 /// Confirmed coil triangles are clustered into connected regions by union–find
 /// over shared coil vertex *indices* (the U-channel/tube generators emit
@@ -831,21 +958,9 @@ fn contact_regions(coil_tm: &TriMesh, target_tm: &TriMesh) -> Vec<ContactRegion>
         "contact_regions requires an ORIENTED target TriMesh (see oriented_target_trimesh)"
     );
 
-    let id = Pose::IDENTITY;
     let coil_indices = coil_tm.indices();
     let crossing: Vec<u32> = (0..coil_indices.len() as u32)
-        .filter(|&tri_id| {
-            let tri = coil_tm.triangle(tri_id);
-            target_tm
-                .bvh()
-                .intersect_aabb(&tri.local_aabb())
-                .any(|target_tri| {
-                    query::intersection_test(&id, &tri, &id, &target_tm.triangle(target_tri))
-                        .expect(
-                        "triangle↔triangle intersection_test is supported by the default dispatcher",
-                    )
-                })
-        })
+        .filter(|&tri_id| triangle_hits_mesh(&coil_tm.triangle(tri_id), target_tm))
         .collect();
     if crossing.is_empty() {
         return Vec::new();
@@ -1154,7 +1269,7 @@ impl MachineShapes {
             let coil_tm = &coil_meshes[ci].1;
             let target = &self.targets[ti];
             precomputed
-                .or_else(|| probe_within(coil_tm, &target.trimesh, margin_m))
+                .or_else(|| surface_contact(coil_tm, &target.trimesh, margin_m))
                 .and_then(|contact| {
                     hardware_target_contact(
                         &target.key,
@@ -1189,12 +1304,15 @@ impl MachineShapes {
 
 /// Legacy per-coil boolean overlap query. Kept for existing callers that only
 /// need the original "does this coil touch hardware, and which targets?" signal.
+///
+/// Overlap is the same reliable per-triangle [`meshes_overlap`] walk the rich
+/// engine uses, not parry's composite `intersection_test` (which misses shallow
+/// crossings on the large structures — see [`surface_contact`]).
 pub fn hardware_contacts(
     coils: &CoilSet,
     params: &Params,
     hardware: &[(String, geom::Mesh)],
 ) -> Vec<HardwareContact> {
-    let id = Pose::IDENTITY;
     let targets: Vec<(&String, TriMesh)> = hardware
         .iter()
         .map(|(label, mesh)| {
@@ -1209,11 +1327,7 @@ pub fn hardware_contacts(
         .map(|(coil, tm)| {
             let touching = targets
                 .iter()
-                .filter(|(_, hw)| {
-                    query::intersection_test(&id, &tm, &id, hw).expect(
-                        "trimesh↔trimesh intersection_test is supported by the default dispatcher",
-                    )
-                })
+                .filter(|(_, hw)| meshes_overlap(&tm, hw))
                 .map(|(label, _)| (*label).clone())
                 .collect();
             HardwareContact { coil, touching }

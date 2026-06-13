@@ -18,6 +18,7 @@ pub mod hardware_targets;
 pub mod interference;
 pub mod params;
 pub mod render_artifact;
+mod tri_geom;
 
 pub use boozer_decode::{decode_boozer_surface_json, BoozerDecodeError};
 pub use clearance::{compute, ClearanceReport, PerCoil, Status};
