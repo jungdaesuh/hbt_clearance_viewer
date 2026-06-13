@@ -752,12 +752,18 @@ fn assert_bbox_in_metre_machine_band(label: &str, points: &[[f32; 3]]) {
 fn banana_step_overlay_asset_has_registered_nodes() {
     let (document, _buffers, _images) =
         gltf::import(BANANAS_GLB_PATH).expect("import bananas_from_step.glb");
-    let names: Vec<_> = document
+    // build123d/trimesh-exported (Fusion-free, tools/build_bananas_from_step.py): a
+    // 'world' root frame plus the 10 banana_coil_* the viewer maps to Group::CadCoil
+    // — same structure as the sibling bananas_generated.glb, so filter + sort.
+    let mut names: Vec<_> = document
         .nodes()
         .filter_map(|node| node.name().map(str::to_string))
+        .filter(|n| n.starts_with("banana_coil_"))
         .collect();
-    let expected: Vec<_> = (1..=10).map(|i| format!("banana_coil_{i}")).collect();
-    assert_eq!(names, expected, "CAD banana GLB node names must be stable");
+    names.sort();
+    let mut expected: Vec<_> = (1..=10).map(|i| format!("banana_coil_{i}")).collect();
+    expected.sort();
+    assert_eq!(names, expected, "CAD banana GLB must expose the 10 banana_coil_* nodes");
 
     let triangle_count: usize = document
         .meshes()
@@ -771,8 +777,8 @@ fn banana_step_overlay_asset_has_registered_nodes() {
         })
         .sum();
     assert_eq!(
-        triangle_count, 22_334,
-        "normal-quality Fusion tessellation changed"
+        triangle_count, 35_600,
+        "build123d as-drawn banana tessellation density changed (--tol-mm/--ang-rad knob)"
     );
 
     let contract: serde_json::Value =
@@ -783,7 +789,7 @@ fn banana_step_overlay_asset_has_registered_nodes() {
         "contract must describe the same 10 GLB nodes"
     );
     assert_eq!(
-        contract["generated_glb"]["mesh_triangles_total"], 22_334,
+        contract["generated_glb"]["mesh_triangles_total"], 35_600,
         "contract triangle count must match the GLB validation target"
     );
     assert_eq!(
@@ -828,6 +834,59 @@ fn generated_coil_overlay_asset_has_registered_nodes() {
     );
 }
 
+/// Coverage regression guard — the persistent half of the structural fix for the
+/// Fusion dropped-solid bug class (the as-shipped `sensors_TA` carried only 10 of its
+/// 40 solids, silently missing every sensor mounting tab). For every STEP-sourced
+/// assembly node, the *displayed* GLB AABB span must equal the full STEP B-rep span
+/// (build123d ground truth, metres = `step_inventory.json` bbox / 1000) within
+/// tolerance. A dropped perimeter solid (the `sensors_TA` case was 1.06 % short on X/Y)
+/// or any mm→m unit error trips this. An internal-only dropped solid that does not move
+/// the envelope is caught at *build* time instead, where `tools/build_hbt_assembly.py`
+/// asserts the imported solid count equals the expected count — defense in depth.
+#[test]
+fn assembly_nodes_cover_full_step_extent() {
+    // node -> full STEP span (metres). SSOT: tools/build_hbt_assembly.py PARTS table
+    // (build123d-measured STEP bbox / 1000). Keep in lockstep with that table.
+    const EXPECTED_SPAN_M: &[(&str, [f32; 3])] = &[
+        ("vessel_large_ports", [2.4500, 2.2341, 0.6350]),
+        ("vessel_small_ports", [2.4500, 2.5297, 0.5899]),
+        ("shells", [2.1694, 2.1688, 0.3295]),
+        ("sensors_PA", [1.6501, 1.4400, 0.3206]),
+        ("sensors_TA", [1.5019, 1.4881, 0.0572]),
+        ("mounts_HFS_sol", [1.6080, 1.5960, 0.3446]),
+        ("mounts_LFS_sol", [2.1089, 2.0143, 0.3691]),
+        ("remc_end_flange", [2.3551, 2.4287, 0.4826]),
+        ("remc_mid_chamber", [1.6961, 1.6170, 0.3912]),
+        ("remc_shaft_collars", [1.7085, 1.7032, 0.3622]),
+        ("sample_HFS_angled", [0.0635, 0.0762, 0.0294]),
+        ("sample_HFS_flat", [0.0699, 0.0368, 0.0064]),
+        ("sample_LFS_angled", [0.0635, 0.0940, 0.0294]),
+        ("limiter_sections", [2.0054, 1.4921, 0.6096]),
+        ("quartz_spools_generic", [2.3936, 2.4795, 0.5334]),
+        ("quartz_spools_thick", [2.3936, 0.2741, 0.5334]),
+        ("umbilic", [1.8445, 1.8843, 0.3027]),
+    ];
+    let (document, buffers, _images) =
+        gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
+    for (node, expected) in EXPECTED_SPAN_M {
+        let mesh = extract_meshes(&document, &buffers, &[node]);
+        let (lo, hi) = bbox_extent(&mesh.positions);
+        for axis in 0..3 {
+            let span = hi[axis] - lo[axis];
+            // 0.5 % relative (well under the 1.06 % sensors_TA dropped-tab signature) or
+            // 2 mm absolute — loose enough to survive a tessellation-tolerance change
+            // (current match is <= 0.06 %), tight enough to catch a dropped solid.
+            let tol = (expected[axis] * 0.005).max(0.002);
+            assert!(
+                (span - expected[axis]).abs() <= tol,
+                "{node} axis {axis} GLB span {span:.4} m != full STEP {:.4} m (tol {tol:.4}) \
+                 — a STEP solid may have been dropped (the Fusion sensors_TA regression class)",
+                expected[axis]
+            );
+        }
+    }
+}
+
 #[test]
 fn shared_static_hardware_targets_cover_assembly_glb() {
     let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
@@ -851,14 +910,19 @@ fn shared_static_hardware_targets_cover_assembly_glb() {
             "{} target should extract real GLB triangles",
             group.key()
         );
+        // Counts for the in-repo build123d/OpenCASCADE assembly (tools/build_hbt_assembly.py),
+        // which replaced the opaque Fusion export. FramePieces is unchanged (9_868, 12_000) —
+        // it is carried over byte-for-byte (no STEP source). The span-level coverage guard
+        // `assembly_nodes_cover_full_step_extent` is the meaningful invariant; these exact
+        // counts are a tessellation-density tripwire (re-pin if --tol-mm/--ang-rad changes).
         let (expected_vertices, expected_triangles) = match group {
-            HardwareGroup::Vessel => (85_359, 139_999),
-            HardwareGroup::Shells => (47_768, 89_999),
-            HardwareGroup::Sensors => (18_535, 30_768),
-            HardwareGroup::Solenoid => (37_827, 36_295),
-            HardwareGroup::Remc => (106_540, 92_000),
+            HardwareGroup::Vessel => (27_346, 54_992),
+            HardwareGroup::Shells => (6_110, 12_940),
+            HardwareGroup::Sensors => (3_192, 6_048),
+            HardwareGroup::Solenoid => (18_400, 36_832),
+            HardwareGroup::Remc => (68_884, 143_432),
             HardwareGroup::FramePieces => (9_868, 12_000),
-            HardwareGroup::Sample => (22_096, 31_512),
+            HardwareGroup::Sample => (26_509, 27_830),
             HardwareGroup::LimiterSections => (2_584, 5_192),
             HardwareGroup::QuartzSpoolsGeneric => (3_200, 6_400),
             HardwareGroup::QuartzSpoolsThick => (1_200, 2_400),
@@ -1278,5 +1342,99 @@ fn hardware_contacts_flag_vessel_binding_coils() {
     assert!(
         vessel_hits > 0,
         "as-built brackets binding the vessel inner wall must name the vessel target"
+    );
+}
+
+/// The reliable per-triangle engine ([`crate::tri_geom`]) must flag every golden
+/// coil↔vessel crossing and must never under-report relative to parry 0.28's composite
+/// `closest_points` query (the engine's old gatekeeper, which collapses the vessel to one
+/// AABB per BVH leaf and can miss shallow crossings).
+///
+/// History: with the prior **Fusion** vessel mesh this test demonstrated a *live*
+/// under-report — the composite query dropped real shallow crossings the per-triangle
+/// engine caught (`composite_hits` < `reliable_hits`). The in-repo build123d rebuild
+/// (`tools/build_hbt_assembly.py`) removed the ~8.4 mm Fusion port-lip chord error that
+/// pulled the vessel surface inward and produced those shallow crossings, so on the golden
+/// set the composite query now matches the engine. The per-triangle engine is retained as
+/// defense-in-depth (parry can still miss shallow crossings on other meshes/poses); the
+/// no-under-report invariant below is the durable guarantee, not the presence of the bug.
+#[test]
+fn reliable_engine_flags_every_vessel_binder_and_never_under_reports() {
+    use parry3d::math::Pose;
+    use parry3d::query::{self, ClosestPoints};
+
+    let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
+    let vessel = extract_meshes(
+        &document,
+        &buffers,
+        &["vessel_large_ports", "vessel_small_ports"],
+    );
+    let coils: CoilSet = serde_json::from_str(COILS_JSON).expect("golden coils.json");
+    let params = Params::default();
+
+    let hardware = vec![HardwareTarget::new(
+        "vessel",
+        "Vacuum vessel",
+        vessel.clone(),
+    )];
+    let reliable = hardware_violations(&coils, &params, &hardware);
+
+    let vessel_tm = trimesh_from_mesh(&vessel).expect("vessel trimesh");
+    let id = Pose::IDENTITY;
+
+    let mut reliable_hits = 0usize;
+    let mut composite_hits = 0usize;
+    let mut composite_missed_a_real_hit = false;
+    for (coil, violation) in coils.iter().zip(&reliable) {
+        let reliable_hit = violation
+            .targets
+            .iter()
+            .any(|t| t.target_key == "vessel" && t.contact.overlapping);
+
+        let uchannel = trimesh_from_mesh(&hbt_clearance_core::u_channel_from_params(
+            &coil.points,
+            &params,
+        ))
+        .expect("coil U-channel trimesh");
+        let composite_hit = matches!(
+            query::closest_points(&id, &uchannel, &id, &vessel_tm, 10.0)
+                .expect("composite closest_points is dispatched"),
+            ClosestPoints::Intersecting
+        );
+
+        reliable_hits += reliable_hit as usize;
+        composite_hits += composite_hit as usize;
+        // No regression: anything the broken query did catch, the engine still catches.
+        if composite_hit {
+            assert!(
+                reliable_hit,
+                "coil {} overlaps the vessel under parry but not the reliable engine",
+                coil.id
+            );
+        }
+        if reliable_hit && !composite_hit {
+            composite_missed_a_real_hit = true;
+        }
+    }
+    eprintln!(
+        "vessel overlaps — reliable engine: {reliable_hits}/10, parry composite: {composite_hits}/10 \
+         (composite dropped a real hit: {composite_missed_a_real_hit})"
+    );
+    // Load-bearing safety property: the per-triangle engine flags every golden coil↔vessel
+    // crossing (all 10 golden coils bind the vessel inner wall via their as-built brackets;
+    // see `hardware_contacts_flag_vessel_binding_coils`).
+    assert_eq!(
+        reliable_hits, 10,
+        "the reliable per-triangle engine must flag every golden vessel binder"
+    );
+    // Durable no-under-report invariant: the engine never catches fewer vessel hits than
+    // parry's composite query. (With the old Fusion vessel `composite_missed_a_real_hit`
+    // was true — a live under-report; the build123d rebuild removed the chord error that
+    // caused it, so the composite query now matches on this golden set. The engine remains
+    // the gatekeeper because parry can still miss shallow crossings on other meshes/poses.)
+    assert!(
+        reliable_hits >= composite_hits,
+        "the per-triangle engine must never under-report vs the composite query \
+         (reliable={reliable_hits}, composite={composite_hits})"
     );
 }

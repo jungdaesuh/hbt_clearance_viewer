@@ -1,0 +1,48 @@
+{
+  "_doc": "SSOT map: which STEP file feeds which displayed GLB node(s)/group, the intended unit conversion, the converter that built it, and any build-time fidelity check that already exists. Derived from crates/core/src/hardware_targets.rs, crates/app/src/state.rs, crates/app/src/scene.rs, tools/build_hbt_assembly.py, tools/build_bananas_from_step.py, tools/generate_banana_cad.py, crates/app/assets/frame_contract.json. As of 2026-06-13 every STEP-sourced node is built in-repo by build123d/OpenCASCADE (Fusion-free); the prior tools/add_spools_to_assembly.py + tools/add_umbilic_to_assembly.py splices onto a Fusion GLB are superseded. Auditors must treat this as the assignment under test, not as proven.",
+  "unit_conventions": {
+    "raw_step_mm_to_viewer_m": 0.001,
+    "net_step_mm_to_viewer_m": 0.001,
+    "fusion_api_cm_to_viewer_m_LEGACY": 0.01,
+    "fusion_api_cm_to_viewer_m_status": "no longer used; the pre-2026-06-13 Fusion path (cm->m) is replaced by the in-repo build123d mm->m=0.001 transform",
+    "display_root_transform": "viewer rotates Z-up physical frame to Y-up at render time only (scene.rs root_transform, rotation.x = -pi/2); NOT baked into asset geometry",
+    "rigid_transform_step_to_glb": "none (registration contract claims STEP-mm/1000 coincides with GLB-m in both scale and position; max reference bbox delta 6.95 mm)"
+  },
+  "viewer_loads_glbs": [
+    "crates/app/assets/hbt_assembly.glb (staged by build.rs from CAD/banana_coils/hbt_assembly.glb; identical sha256)",
+    "crates/app/assets/bananas_from_step.glb",
+    "crates/app/assets/bananas_generated.glb"
+  ],
+  "display_gate": "scene.rs spawn_gltf_nodes maps each GLB node name -> Group via HardwareGroup::from_node_name; an unmapped mesh node is WARN+skipped (NOT displayed). So 'displayed' == (geometry present in a loaded GLB) AND (node name maps to a Group).",
+  "step_to_node": [
+    {"step": "step_chamber_large_ports.stp", "glb": "hbt_assembly.glb", "nodes": ["vessel_large_ports"], "group": "Vessel", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)", "shape": "cylindrical ports"},
+    {"step": "step_chamber_small_ports.stp", "glb": "hbt_assembly.glb", "nodes": ["vessel_small_ports"], "group": "Vessel", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)", "shape": "cylindrical ports"},
+    {"step": "step_shells_inserted.stp", "glb": "hbt_assembly.glb", "nodes": ["shells"], "group": "Shells", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)"},
+    {"step": "step_PA_sensor_shields_rough.stp", "glb": "hbt_assembly.glb", "nodes": ["sensors_PA"], "group": "Sensors", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)"},
+    {"step": "step_TA_frames_and_sensors.stp", "glb": "hbt_assembly.glb", "nodes": ["sensors_TA"], "group": "Sensors", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)", "shape": "thin (57 mm)"},
+    {"step": "step_HFS_SOL_mounts_low_detail.stp", "glb": "hbt_assembly.glb", "nodes": ["mounts_HFS_sol"], "group": "Solenoid", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)"},
+    {"step": "step_LFS_sol_thinner.stp", "glb": "hbt_assembly.glb", "nodes": ["mounts_LFS_sol"], "group": "Solenoid", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)"},
+    {"step": "step_remc_end_flange_mounts.stp", "glb": "hbt_assembly.glb", "nodes": ["remc_end_flange"], "group": "Remc", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)"},
+    {"step": "step_remc_hfs_mid_chamber_mounts.stp", "glb": "hbt_assembly.glb", "nodes": ["remc_mid_chamber"], "group": "Remc", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)", "flag": "compare.py max bbox err 1.87% on x"},
+    {"step": "step_remc_hfs_shaft_collars.stp", "glb": "hbt_assembly.glb", "nodes": ["remc_shaft_collars"], "group": "Remc", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)"},
+    {"step": "step_one_HFS_angled_attachment.stp", "glb": "hbt_assembly.glb", "nodes": ["sample_HFS_angled"], "group": "Sample", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)", "note": "0 solids (sheet/shell body) in STEP; bbox from faces"},
+    {"step": "step_one_HFS_flat_attachment.stp", "glb": "hbt_assembly.glb", "nodes": ["sample_HFS_flat"], "group": "Sample", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)", "note": "0 solids (sheet body); 6.4 mm thin"},
+    {"step": "step_one_LFS_angled_attachment.stp", "glb": "hbt_assembly.glb", "nodes": ["sample_LFS_angled"], "group": "Sample", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)", "note": "mirror pair with HFS_angled (centroid x sign flips)"},
+    {"step": "step_spools_limiter_sections.stp", "glb": "hbt_assembly.glb", "nodes": ["limiter_sections"], "group": "LimiterSections", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)", "build_time_check": "fail-closed: solid-count==2 AND span vs (2005,1492,610) mm rtol 2%"},
+    {"step": "step_spools_generic_even_at_quartz.stp", "glb": "hbt_assembly.glb", "nodes": ["quartz_spools_generic"], "group": "QuartzSpoolsGeneric", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)", "build_time_check": "span fail-closed vs (2393,2479,533) mm rtol 2%", "shape": "rings (highly curved)"},
+    {"step": "step_thick_quartz_spools.stp", "glb": "hbt_assembly.glb", "nodes": ["quartz_spools_thick"], "group": "QuartzSpoolsThick", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)", "build_time_check": "span fail-closed vs (2393,274,533) mm rtol 2%", "shape": "rings"},
+    {"step": "step_umbilic_circle_2026_05_20_v4.stp", "glb": "hbt_assembly.glb", "nodes": ["umbilic"], "group": "Umbilic", "converter": "tools/build_hbt_assembly.py (build123d/OCC, mm->m=0.001)", "note": "now tessellated directly from its STEP via build123d (the prior externally-tessellated STL splice, tools/add_umbilic_to_assembly.py, is superseded)"},
+    {"step": "step_bananas_flat_2026-05-25.stp", "glb": "bananas_from_step.glb", "nodes": ["banana_coil_1..10"], "group": "CadCoil", "converter": "tools/build_bananas_from_step.py (build123d/OCC, mm->m=0.001)", "shape": "non-planar saddle (highly curved)", "note": "as-drawn CAD overlay; 10 solids -> banana_coil_1..10, node<->solid identity preserved by centroid-match to the prior GLB (0.00 mm shift)"},
+    {"step": "step_bananas_generated_row02_confON_m12n12.stp", "glb": "bananas_generated.glb", "nodes": ["generated_coil_1..10"], "group": "GeneratedCoil", "converter": "tools/generate_banana_cad.py (build123d from simsopt SSOT)", "shape": "non-planar saddle", "note": "sim-generated overlay; intentionally differs from as-drawn CAD by the documented ~93 mm deviation"}
+  ],
+  "displayed_nodes_with_no_step_source_in_VW_folder": {
+    "nodes": ["frame_piece_bend", "frame_piece_body1", "frame_piece_body2", "frame_piece_body3", "frame_piece_body4", "frame_piece_body5", "frame_piece_body6", "frame_piece_end", "banana_frame_channel", "banana_collars"],
+    "groups": ["FramePieces", "Banana"],
+    "explanation": "These nodes originate from the original HTML/trimesh MANIFEST port (tray frame pieces + legacy banana frame channel/collars context geometry), not from any STEP file in STEP_files_exported_from_VW. They are displayed correctly as geometry; they simply have no STEP ground-truth in this folder to dimension-check against. Coverage note, not a failure of STEP display.",
+    "frame_pieces_watertight": false
+  },
+  "step_files_total": 19,
+  "step_files_total_breakdown": "18 in STEP_files_exported_from_VW + 1 in STEP_files_generated_from_simsopt",
+  "step_files_displayed": 19,
+  "step_files_not_displayed": []
+}
