@@ -100,12 +100,19 @@ pub fn tri_tri_intersect(t1: [P3; 3], t2: [P3; 3]) -> bool {
 }
 
 fn signed_distances(t: &[P3; 3], n: P3, d: f64) -> [f64; 3] {
+    // `n` is the un-normalized face normal (`|n| = 2·area`), so `dot(n,v)+d` is the
+    // signed perpendicular distance scaled by `|n|`. Snap on a threshold scaled the
+    // same way (`EPS_ON_PLANE · |n|`) so the on-plane floor is a true distance —
+    // ~0.1 nm here — independent of triangle area. An absolute snap would instead
+    // grow its physical reach as triangles shrink (a fixed `x` floor means a
+    // perpendicular reach of `x/|n|`), wrongly flattening near misses against the
+    // vessel's tiny sliver triangles to coplanar.
+    const EPS_ON_PLANE: f64 = 1e-10;
+    let snap = EPS_ON_PLANE * norm(n);
     let mut out = [0.0; 3];
     for (slot, &v) in out.iter_mut().zip(t.iter()) {
         let x = dot(n, v) + d;
-        // Snap plane-coincident vertices to exactly 0 so the straddle logic and
-        // the sign test agree on "on the plane".
-        *slot = if x.abs() < 1e-12 { 0.0 } else { x };
+        *slot = if x.abs() < snap { 0.0 } else { x };
     }
     out
 }
@@ -371,5 +378,32 @@ mod tests {
         // Spear dipping 10 µm below the face plane through the interior.
         let spear = [[0.0, 0.0, 1.0], [-0.1, 0.0, -1e-5], [0.1, 0.0, -1e-5]];
         assert!(tri_tri_intersect(face, spear));
+    }
+
+    /// A coil triangle piercing a real-scale **sliver** target triangle (1 mm ×
+    /// 25 µm, `|n| ≈ 2.5e-8` — the vessel's worst tessellation) at a ±10 µm
+    /// straddle must be detected. This guards the relative on-plane snap: an
+    /// absolute `1e-12` snap reaches `1e-12/|n| ≈ 40 µm` on this sliver, which
+    /// would flatten the straddle to "coplanar" and miss the crossing.
+    #[test]
+    fn shallow_crossing_of_a_sliver_target_is_detected() {
+        let sliver = [[0.0, 0.0, 0.0], [1e-3, 0.0, 0.0], [0.5e-3, 2.5e-5, 0.0]];
+        // Edge pierces the sliver interior near its centroid, straddling z=0 ±10 µm.
+        let crosser = [[0.5e-3, 1e-5, 1e-5], [0.5e-3, 1e-5, -1e-5], [0.6e-3, 1e-5, 0.0]];
+        assert!(
+            tri_tri_intersect(sliver, crosser),
+            "a shallow crossing of a sliver target must be detected"
+        );
+        assert!(
+            tri_tri_intersect(crosser, sliver),
+            "argument order must not change the verdict"
+        );
+
+        // The same crosser lifted clear of the sliver plane is disjoint.
+        let clear = [[0.5e-3, 1e-5, 1.1e-5], [0.5e-3, 1e-5, 1e-6], [0.6e-3, 1e-5, 1e-6]];
+        assert!(
+            !tri_tri_intersect(sliver, clear),
+            "a sliver near-miss must stay disjoint"
+        );
     }
 }
