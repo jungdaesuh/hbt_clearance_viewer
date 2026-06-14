@@ -59,6 +59,9 @@ GROUPS = {
     "sensors": ["sensors_PA", "sensors_TA"],
     "solenoid": ["mounts_HFS_sol", "mounts_LFS_sol"],
     "remc": ["remc_end_flange", "remc_mid_chamber", "remc_shaft_collars"],
+    "limiter": ["limiter_sections"],
+    "quartz-spools-generic": ["quartz_spools_generic"],
+    "quartz-spools-thick": ["quartz_spools_thick"],
 }
 EXCLUDED = {
     "vessel/shell": (
