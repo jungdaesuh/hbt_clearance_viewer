@@ -406,4 +406,28 @@ mod tests {
             "a sliver near-miss must stay disjoint"
         );
     }
+
+    /// Degenerate zero-area "needle" triangles ship in the vessel mesh (≈60 of
+    /// them, two coincident vertices). The distance and overlap primitives must
+    /// stay finite and correct against them — `closest_point_on_triangle`'s
+    /// Voronoi-region exits handle the collapse without a NaN from the
+    /// barycentric divide.
+    #[test]
+    fn degenerate_needle_triangle_is_handled() {
+        // Needle: b and c coincide → zero area (effectively the segment a–b).
+        let needle = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        // A normal triangle 0.5 m above, overlapping the needle's x-span.
+        let other = [[0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [1.5, 0.0, 0.5]];
+
+        let (d, pa, pb) = tri_tri_distance(needle, other);
+        assert!(d.is_finite(), "distance to a needle must be finite, got {d}");
+        assert!((d - 0.5).abs() < TOL, "nearest approach is the 0.5 m offset, got {d}");
+        assert!(pa.iter().chain(pb.iter()).all(|x| x.is_finite()), "witness must be finite");
+        assert!(!tri_tri_intersect(needle, other));
+
+        // A fully-collapsed triangle (all three vertices coincident) is also finite.
+        let point = [[2.0, 2.0, 2.0], [2.0, 2.0, 2.0], [2.0, 2.0, 2.0]];
+        let (dp, _, _) = tri_tri_distance(point, other);
+        assert!(dp.is_finite(), "distance to a collapsed point must be finite, got {dp}");
+    }
 }

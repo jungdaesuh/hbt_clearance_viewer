@@ -484,11 +484,14 @@ fn meshes_overlap(a: &TriMesh, b: &TriMesh) -> bool {
 /// Nearest disjoint surface gap (metres) and its witness within `max_margin_m`,
 /// or `None` when the surfaces are disjoint beyond it. One simultaneous BVH
 /// descent (`Bvh::leaf_pairs`) whose admit predicate is `aabb_gap < running
-/// best`: the iterator evaluates it lazily as it descends, so each improvement
-/// to the best gap immediately prunes every not-yet-visited subtree pair that
-/// can no longer beat it (a node-pair's AABB gap lower-bounds its leaves'). This
-/// is the mutual, self-tightening pruning the broken composite query was for —
-/// O(near-surface), not O(|a|·|b|) — in a single pass with no re-traversal.
+/// best`: the iterator evaluates it lazily as it *expands* a node pair, so each
+/// improvement to the best gap prunes the subtree pairs not yet expanded that can
+/// no longer beat it (a node-pair's AABB gap lower-bounds its leaves'). It does
+/// not retroactively drop node pairs already on the traversal's worklist — those
+/// are simply skipped when popped — so pruning is mutual and self-tightening but
+/// depth-first, not best-first. Still O(near-surface), not O(|a|·|b|), in a
+/// single pass with no re-traversal; correctness is unaffected (an
+/// already-stacked pair that can't improve the best is discarded on pop).
 fn nearest_within(a: &TriMesh, b: &TriMesh, max_margin_m: Real) -> Option<(Real, Witness)> {
     let best_gap = Cell::new(max_margin_m);
     let mut best_witness: Option<Witness> = None;
@@ -580,11 +583,13 @@ fn f64_to_f32(p: [f64; 3]) -> [f32; 3] {
 }
 
 /// Compute a [`Contact`] between two world-frame parry triangle meshes:
-/// [`surface_contact`] at the full [`WITNESS_MARGIN_M`]. A pair beyond even that
-/// margin (impossible for in-envelope HBT geometry — only the synthetic far-field
-/// fixtures reach it) keeps the documented exact-`gap_mm` contract through one
-/// unpruned BVH-pair pass over those (necessarily small) meshes, with no witness
-/// — identical to the report this engine has always produced there.
+/// [`surface_contact`] at the full [`WITNESS_MARGIN_M`]. A pair at or beyond that
+/// margin (the witness search uses an exclusive `< margin`, so a gap of exactly
+/// `WITNESS_MARGIN_M` already falls through — impossible for in-envelope HBT
+/// geometry anyway; only the synthetic far-field fixtures reach it) keeps the
+/// documented exact-`gap_mm` contract through one unpruned BVH-pair pass over
+/// those (necessarily small) meshes, with no witness — identical to the report
+/// this engine has always produced there.
 fn contact_between(a: &TriMesh, b: &TriMesh) -> Contact {
     surface_contact(a, b, WITNESS_MARGIN_M).unwrap_or_else(|| {
         let (gap_m, _) = nearest_leaf_pair_unpruned(a, b)
