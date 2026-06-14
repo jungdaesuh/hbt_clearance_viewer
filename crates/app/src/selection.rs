@@ -186,7 +186,10 @@ fn sorted_violations(violations: &[HardwareViolation]) -> Vec<(String, &'static 
                     .regions
                     .iter()
                     .enumerate()
-                    .map(|(region, r)| (region, r.deepest_mm))
+                    // A suppressed (non-watertight) depth sorts last in the
+                    // deepest-first tiebreak; the value is used only for ordering
+                    // (dropped below), never displayed.
+                    .map(|(region, r)| (region, r.deepest_mm.unwrap_or(f32::NEG_INFINITY)))
                     .collect()
             };
             stops.into_iter().map(move |(region, depth_mm)| {
@@ -717,11 +720,11 @@ mod tests {
         hit.regions = vec![
             hbt_clearance_core::ContactRegion {
                 representative: [1.0, 0.0, 0.0],
-                deepest_mm: 2.0,
+                deepest_mm: Some(2.0),
             },
             hbt_clearance_core::ContactRegion {
                 representative: [-1.0, 0.0, 0.0],
-                deepest_mm: 6.5,
+                deepest_mm: Some(6.5),
             },
         ];
         let violations = vec![HardwareViolation {

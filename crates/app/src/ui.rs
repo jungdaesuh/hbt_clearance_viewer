@@ -2312,7 +2312,11 @@ fn deepest_region_index(record: &HardwareTargetContact) -> usize {
         .regions
         .iter()
         .enumerate()
-        .max_by(|a, b| a.1.deepest_mm.total_cmp(&b.1.deepest_mm))
+        .max_by(|a, b| {
+            a.1.deepest_mm
+                .unwrap_or(f32::NEG_INFINITY)
+                .total_cmp(&b.1.deepest_mm.unwrap_or(f32::NEG_INFINITY))
+        })
         .map(|(index, _)| index)
         .unwrap_or(0)
 }
@@ -4286,7 +4290,7 @@ mod tests {
             .iter()
             .map(|&deepest_mm| hbt_clearance_core::ContactRegion {
                 representative: [1.0, 0.0, 0.0],
-                deepest_mm,
+                deepest_mm: Some(deepest_mm),
             })
             .collect();
         record

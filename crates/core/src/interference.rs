@@ -183,11 +183,16 @@ pub enum HardwareSeverity {
 pub struct ContactRegion {
     /// A point on the region, in **metres** (physical z-up frame): the mean of
     /// the region's intersecting-coil-triangle centroids, pulled back onto the
-    /// nearest of those triangles so it lies on the coil surface.
+    /// nearest of those triangles so it lies on the coil surface. Always present.
     pub representative: [f32; 3],
     /// Deepest coil-vertex penetration into the target within the connected
     /// penetrating component this region bounds, in **millimetres** (≥ 0).
-    pub deepest_mm: f32,
+    /// `None` when the target is **not a closed manifold**: the inside/outside
+    /// test the depth relies on is a containment predicate only on a closed
+    /// surface, so on an open target (the vessel's port rims, the thin
+    /// sample/sensor shells) a numeric depth is not trustworthy and is not
+    /// claimed — see [`region_depth_mm`].
+    pub deepest_mm: Option<f32>,
 }
 
 /// One coil↔hardware-target record with witness data when parry can provide it.
@@ -216,11 +221,13 @@ impl HardwareTargetContact {
     }
 
     /// Largest [`ContactRegion::deepest_mm`] across this record's regions, in
-    /// **millimetres**; `None` when no regions were extracted (near misses).
+    /// **millimetres**; `None` when no regions carry a trustworthy depth — i.e.
+    /// near misses (no regions) or a non-closed-manifold target (depth suppressed,
+    /// see [`ContactRegion::deepest_mm`]).
     pub fn deepest_mm(&self) -> Option<f32> {
         self.regions
             .iter()
-            .map(|region| region.deepest_mm)
+            .filter_map(|region| region.deepest_mm)
             .reduce(f32::max)
     }
 }
@@ -840,12 +847,13 @@ fn hardware_violations_from_trimeshes(
     hardware: &[HardwareTarget],
     near_threshold_mm: f32,
 ) -> Vec<HardwareViolation> {
-    let targets: Vec<(&HardwareTarget, TriMesh)> = hardware
+    let targets: Vec<(&HardwareTarget, TriMesh, bool)> = hardware
         .iter()
         .map(|target| {
             let tm = oriented_target_trimesh(&target.mesh)
                 .unwrap_or_else(|e| panic!("hardware TriMesh for '{}': {e:?}", target.label));
-            (target, tm)
+            let watertight = is_closed_manifold(&tm);
+            (target, tm, watertight)
         })
         .collect();
 
@@ -859,7 +867,7 @@ fn hardware_violations_from_trimeshes(
         .collect();
     let contacts = par_map(&probes, |&[ci, ti]| {
         let coil_tm = &coil_meshes[ci].1;
-        let (target, hw) = &targets[ti];
+        let (target, hw, watertight) = &targets[ti];
         surface_contact(coil_tm, hw, margin_m).and_then(|contact| {
             hardware_target_contact(
                 &target.key,
@@ -867,6 +875,7 @@ fn hardware_violations_from_trimeshes(
                 contact,
                 coil_tm,
                 hw,
+                *watertight,
                 near_threshold_mm,
             )
         })
@@ -893,6 +902,7 @@ fn hardware_target_contact(
     contact: Contact,
     coil_tm: &TriMesh,
     hw: &TriMesh,
+    hw_watertight: bool,
     near_threshold_mm: f32,
 ) -> Option<HardwareTargetContact> {
     // The near band is half-open `[0, near_threshold_mm)`: a gap *at* the
@@ -905,17 +915,24 @@ fn hardware_target_contact(
         return None;
     }
     let regions = if contact.overlapping {
-        contact_regions(coil_tm, hw)
+        contact_regions(coil_tm, hw, hw_watertight)
     } else {
         Vec::new()
     };
-    // Hits anchor the marker at the deepest region's representative — the
-    // point panels and 3D callouts should single out. A hit with no confirmed
-    // region (a touching pair whose per-triangle GJK never crosses) and every
-    // near miss keep the legacy closest-points/projection marker.
+    // Hits anchor the marker at the deepest region's representative — the point
+    // panels and 3D callouts should single out. Regions with a suppressed
+    // (non-watertight) depth sort below any with a real depth; when none has a
+    // depth the first region wins (`NEG_INFINITY` ties resolve to the last seen,
+    // so order is stable). A hit with no confirmed region (a touching pair whose
+    // per-triangle test never crosses) and every near miss keep the legacy
+    // closest-points/projection marker.
     let marker = regions
         .iter()
-        .max_by(|a, b| a.deepest_mm.total_cmp(&b.deepest_mm))
+        .max_by(|a, b| {
+            a.deepest_mm
+                .unwrap_or(f32::NEG_INFINITY)
+                .total_cmp(&b.deepest_mm.unwrap_or(f32::NEG_INFINITY))
+        })
         .map(|deepest| Witness {
             on_a: deepest.representative,
             on_b: hw
@@ -958,7 +975,11 @@ fn hardware_target_contact(
 /// Confirmed coil triangles are clustered into connected regions by union–find
 /// over shared coil vertex *indices* (the U-channel/tube generators emit
 /// indexed shared vertices, so index identity is mesh adjacency).
-fn contact_regions(coil_tm: &TriMesh, target_tm: &TriMesh) -> Vec<ContactRegion> {
+fn contact_regions(
+    coil_tm: &TriMesh,
+    target_tm: &TriMesh,
+    target_watertight: bool,
+) -> Vec<ContactRegion> {
     assert!(
         target_tm.pseudo_normals_if_oriented().is_some(),
         "contact_regions requires an ORIENTED target TriMesh (see oriented_target_trimesh)"
@@ -1002,7 +1023,13 @@ fn contact_regions(coil_tm: &TriMesh, target_tm: &TriMesh) -> Vec<ContactRegion>
         .iter()
         .map(|cluster| ContactRegion {
             representative: cluster_representative(coil_tm, cluster),
-            deepest_mm: region_depth_mm(coil_tm, target_tm, cluster, &tris_by_vertex),
+            deepest_mm: region_depth_mm(
+                coil_tm,
+                target_tm,
+                cluster,
+                &tris_by_vertex,
+                target_watertight,
+            ),
         })
         .collect()
 }
@@ -1049,23 +1076,37 @@ fn cluster_representative(coil_tm: &TriMesh, cluster: &[u32]) -> [f32; 3] {
 }
 
 /// Max penetration of the coil into the target for one region, in
-/// **millimetres** (≥ 0): a breadth-first walk from the region's triangles
-/// over coil vertex adjacency; every visited vertex is classified
+/// **millimetres** (≥ 0), or `None` when `target_watertight` is false.
+///
+/// On a closed manifold the walk is a breadth-first traversal from the region's
+/// triangles over coil vertex adjacency; every visited vertex is classified
 /// inside/outside the ORIENTED target (pseudo-normal containment) and inside
 /// vertices score their distance to the target surface. Only inside vertices
 /// keep expanding, so the walk covers exactly the penetrating component the
 /// region bounds and stops at its surface-crossing ring.
 ///
-/// Honest limits, not fabrications: vertex sampling under-reports slivers
-/// shallower than the coil tessellation (a triangle corner poking through
-/// between vertices scores 0), and a non-watertight target degrades the
-/// inside test to the nearest-face winding sign.
+/// That whole scheme rests on `is_inside` being a *containment* test, which the
+/// pseudo-normal sign is **only on a closed manifold**. On an open target it is
+/// just the local nearest-face winding sign: vertices on the far side of an open
+/// patch read as "inside", the walk never stops at the crossing ring, and the
+/// "depth" runs away to a far vertex's full surface distance (the empirically
+/// reproduced 0.5–0.85 m artifact on a zero-thickness plate). Rather than
+/// fabricate a number the geometry cannot support — and per the feature's stated
+/// non-goal of not claiming signed penetration depth from open/non-watertight
+/// meshes — this returns `None` for non-watertight targets; the overlap, gap,
+/// regions, and marker are unaffected. (Remaining honest limit on watertight
+/// targets: vertex sampling under-reports slivers shallower than the coil
+/// tessellation.)
 fn region_depth_mm(
     coil_tm: &TriMesh,
     target_tm: &TriMesh,
     cluster: &[u32],
     tris_by_vertex: &[Vec<u32>],
-) -> f32 {
+    target_watertight: bool,
+) -> Option<f32> {
+    if !target_watertight {
+        return None;
+    }
     let coil_vertices = coil_tm.vertices();
     let coil_indices = coil_tm.indices();
     let mut visited = vec![false; coil_vertices.len()];
@@ -1096,7 +1137,31 @@ fn region_depth_mm(
             }
         }
     }
-    deepest_m * M_TO_MM
+    Some(deepest_m * M_TO_MM)
+}
+
+/// Whether `tm` is a closed 2-manifold: every undirected edge is shared by
+/// **exactly two** triangles. The penetration-depth inside/outside test
+/// ([`region_depth_mm`]) is a containment predicate only on such a mesh; a
+/// boundary edge (one triangle — the vessel's port rims, the thin sample/sensor
+/// shells) or a non-manifold edge (more than two — overlapping shells) makes that
+/// test, and the depth it drives, unreliable. Edge *multiplicity* is the right
+/// test: a directed-edge-reverse check is too weak (it admits non-manifold edges,
+/// which is why the as-built vessel — boundary *and* 4-incident edges — must not
+/// be treated as watertight). This index-based count matches a position-based
+/// watertightness check exactly on the HBT assembly (the STEP-exported meshes are
+/// properly indexed with shared vertices). Computed once per target,
+/// O(triangles).
+fn is_closed_manifold(tm: &TriMesh) -> bool {
+    let mut edge_incidence: HashMap<(u32, u32), u32> = HashMap::new();
+    for tri in tm.indices() {
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            let edge = if a < b { (a, b) } else { (b, a) };
+            *edge_incidence.entry(edge).or_insert(0) += 1;
+        }
+    }
+    edge_incidence.values().all(|&count| count == 2)
 }
 
 /// Minimal union–find over dense slot indices (path-halving find, naive
@@ -1133,6 +1198,9 @@ struct TargetShape {
     key: String,
     label: String,
     trimesh: TriMesh,
+    /// Closed-manifold check ([`is_closed_manifold`]), computed once at build:
+    /// gates whether a trustworthy penetration depth can be reported.
+    watertight: bool,
 }
 
 /// Why [`MachineShapes::build`] rejected the supplied hardware targets.
@@ -1206,10 +1274,12 @@ impl MachineShapes {
                     error,
                 }
             })?;
+            let watertight = is_closed_manifold(&trimesh);
             Ok(TargetShape {
                 key: target.key.clone(),
                 label: target.label.clone(),
                 trimesh,
+                watertight,
             })
         })
         .into_iter()
@@ -1283,6 +1353,7 @@ impl MachineShapes {
                         contact,
                         coil_tm,
                         &target.trimesh,
+                        target.watertight,
                         near_threshold_mm,
                     )
                 })
