@@ -349,7 +349,7 @@ mod hardware_contact_probe {
 mod contact_region_probe {
     use hbt_clearance_core::{
         hardware_violations_with_coil_meshes, hardware_violations_with_threshold, tube, Coil,
-        CoilSet, HardwareSeverity, HardwareTarget, Params,
+        CoilSet, HardwareSeverity, HardwareTarget, Mesh, Params,
     };
 
     use super::{cube, cuboid};
@@ -402,12 +402,13 @@ mod contact_region_probe {
             );
         }
         // Full pierce through the 10 mm plate: the deepest tube vertices sit
-        // on the ring at the plate mid-plane, 5 mm from either face.
+        // on the ring at the plate mid-plane, 5 mm from either face. The plate is
+        // a closed box, so depth is reported (`Some`).
         for region in &record.regions {
+            let depth = region.deepest_mm.expect("closed plate → trustworthy depth");
             assert!(
-                (region.deepest_mm - 5.0).abs() < 0.2,
-                "pierce depth should be ~plate half-thickness (5 mm), got {} mm",
-                region.deepest_mm
+                (depth - 5.0).abs() < 0.2,
+                "pierce depth should be ~plate half-thickness (5 mm), got {depth} mm"
             );
         }
         // The hit marker is anchored at one of the region representatives.
@@ -444,12 +445,12 @@ mod contact_region_probe {
             "one overlap slab must yield one region, got {:?}",
             record.regions
         );
-        let depth = record.deepest_mm().expect("hit must report a depth");
+        let depth = record.deepest_mm().expect("closed cube target → trustworthy depth");
         assert!(
             (depth - 3.0).abs() < 0.05,
             "expected ~3 mm penetration, got {depth} mm"
         );
-        assert_eq!(depth, record.regions[0].deepest_mm);
+        assert_eq!(Some(depth), record.regions[0].deepest_mm);
     }
 
     /// Near misses never carry regions — region extraction is hit-only.
@@ -477,6 +478,68 @@ mod contact_region_probe {
             record.regions
         );
         assert_eq!(record.deepest_mm(), None);
+    }
+
+    /// Penetration depth is claimed only for closed-manifold targets. A ring
+    /// piercing an **open** plate (a 2-triangle quad — all four edges are
+    /// boundaries) is still a Hit with regions, but each region's depth is `None`:
+    /// the inside/outside test the depth relies on is a containment predicate only
+    /// on a closed surface, so the empirically-reproduced 0.5–0.85 m artifact is
+    /// not fabricated. The same ring vs a CLOSED plate of equal span reports a
+    /// real depth (≈ half-thickness). Guards the open-surface failure mode that
+    /// the production vessel (port rims, thin shells) actually is.
+    #[test]
+    fn open_target_hit_claims_no_depth_closed_target_does() {
+        let centerline: Vec<[f64; 3]> = (0..96)
+            .map(|k| {
+                let t = k as f64 / 96.0 * std::f64::consts::TAU;
+                [0.5 * t.cos(), 0.0, 0.5 * t.sin()]
+            })
+            .collect();
+        let ring = vec![("json1:ring".to_string(), tube(&centerline, 0.05, 24))];
+
+        // OPEN plate: a single z = 0 quad, 2 triangles, 4 boundary edges.
+        let open_plate = Mesh {
+            positions: vec![
+                [-1.0, -0.2, 0.0],
+                [1.0, -0.2, 0.0],
+                [1.0, 0.2, 0.0],
+                [-1.0, 0.2, 0.0],
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let report = hardware_violations_with_coil_meshes(
+            &ring,
+            &[HardwareTarget::new("plate", "Plate", open_plate)],
+            5.0,
+        );
+        let record = &report[0].targets[0];
+        assert!(record.contact.overlapping, "the ring pierces the plate → Hit");
+        assert!(!record.regions.is_empty(), "a hit carries regions");
+        assert!(
+            record.regions.iter().all(|r| r.deepest_mm.is_none()),
+            "an open (non-watertight) target must not claim a numeric depth: {:?}",
+            record.regions
+        );
+        assert_eq!(record.deepest_mm(), None);
+
+        // CLOSED plate of the same span (10 mm box) reports a real depth.
+        let closed_plate = cuboid([-1.0, -0.2, -0.005], [2.0, 0.4, 0.01]);
+        let report = hardware_violations_with_coil_meshes(
+            &ring,
+            &[HardwareTarget::new("plate", "Plate", closed_plate)],
+            5.0,
+        );
+        let record = &report[0].targets[0];
+        assert!(
+            record.regions.iter().all(|r| r.deepest_mm.is_some()),
+            "a closed target reports a trustworthy depth"
+        );
+        let depth = record.deepest_mm().expect("closed target → depth");
+        assert!(
+            (depth - 5.0).abs() < 0.2,
+            "closed plate pierce depth ≈ half-thickness (5 mm), got {depth} mm"
+        );
     }
 }
 
