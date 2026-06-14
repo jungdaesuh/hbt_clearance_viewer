@@ -262,6 +262,41 @@ mod hardware_contact_probe {
         );
     }
 
+    /// Pins the *production* 5 mm Near/Clear cutoff (`HARDWARE_NEAR_MISS_MM`) —
+    /// the near-miss test above sidesteps it with a 1000 mm threshold. A 4 mm gap
+    /// is a Near record; a 6 mm gap is dropped, leaving the coil Clear with no
+    /// target records. Also exercises the rich `HardwareViolation` Clear-path
+    /// accessors that the app consumes (only the legacy boolean API tested them).
+    #[test]
+    fn production_near_miss_cutoff_is_five_mm_and_clear_path_accessors() {
+        let target = vec![HardwareTarget::new("cube", "Cube", cube([0.0, 0.0, 0.0], 1.0))];
+        // 20 mm coil cubes facing the target's x = 1 m face at known gaps.
+        let near = vec![("coil:near".to_string(), cube([1.004, 0.4, 0.4], 0.02))]; // 4 mm
+        let clear = vec![("coil:clear".to_string(), cube([1.006, 0.4, 0.4], 0.02))]; // 6 mm
+
+        let near_report = hardware_violations_with_coil_meshes(&near, &target, HARDWARE_NEAR_MISS_MM);
+        assert_eq!(near_report.len(), 1);
+        assert_eq!(near_report[0].severity(), HardwareSeverity::Near);
+        assert_eq!(near_report[0].targets.len(), 1);
+        let rec = &near_report[0].targets[0];
+        assert!(!rec.contact.overlapping);
+        assert!(
+            (rec.contact.gap_mm - 4.0).abs() < 0.05,
+            "4 mm gap, got {} mm",
+            rec.contact.gap_mm
+        );
+        assert!(rec.marker.is_some());
+
+        let clear_report = hardware_violations_with_coil_meshes(&clear, &target, HARDWARE_NEAR_MISS_MM);
+        assert_eq!(clear_report.len(), 1);
+        let coil = &clear_report[0];
+        assert!(coil.targets.is_empty(), "a 6 mm gap is past the 5 mm cutoff → Clear");
+        assert_eq!(coil.severity(), HardwareSeverity::Clear);
+        assert!(!coil.overlapping());
+        assert_eq!(coil.worst_gap_mm(), None);
+        assert!(coil.touching_labels().is_empty());
+    }
+
     #[test]
     fn hardware_violations_reports_hit_marker() {
         let hardware = vec![HardwareTarget::new(

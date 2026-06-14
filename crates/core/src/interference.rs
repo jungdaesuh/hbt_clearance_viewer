@@ -895,7 +895,13 @@ fn hardware_target_contact(
     hw: &TriMesh,
     near_threshold_mm: f32,
 ) -> Option<HardwareTargetContact> {
-    if !contact.overlapping && contact.gap_mm > near_threshold_mm {
+    // The near band is half-open `[0, near_threshold_mm)`: a gap *at* the
+    // threshold is Clear. This matches `surface_contact`'s BVH margin, which
+    // admits pairs with `aabb_gap < margin` (exclusive) — so without `>=` a
+    // contact at exactly the threshold is Clear for margin-probed targets yet
+    // Near for the vessel/shell (probed at the wider witness margin, classified
+    // here), an inconsistent verdict at the boundary.
+    if !contact.overlapping && contact.gap_mm >= near_threshold_mm {
         return None;
     }
     let regions = if contact.overlapping {
