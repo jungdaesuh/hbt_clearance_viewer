@@ -1,0 +1,16 @@
+{
+  "static_hardware_keys": [
+    "vessel",
+    "shells",
+    "sensors",
+    "solenoid",
+    "remc",
+    "frame",
+    "sample",
+    "limiter",
+    "quartz-spools-generic",
+    "quartz-spools-thick"
+  ],
+  "source": "crates/core/src/hardware_targets.rs STATIC_HARDWARE",
+  "count": 10
+}

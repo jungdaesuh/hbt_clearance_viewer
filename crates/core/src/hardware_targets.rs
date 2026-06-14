@@ -134,6 +134,13 @@ impl HardwareGroup {
         HardwareGroup::STATIC_HARDWARE.contains(self)
     }
 
+    /// Stable machine-readable keys for the static keep-out target set, in
+    /// harvest order. This is the cross-repo SSOT projected by
+    /// [`static_hardware_keys_manifest_json`].
+    pub fn static_hardware_keys() -> [&'static str; HardwareGroup::STATIC_HARDWARE.len()] {
+        HardwareGroup::STATIC_HARDWARE.map(|group| group.key())
+    }
+
     /// Map a GLB node name to the owning group.
     pub fn from_node_name(name: &str) -> Option<Self> {
         if name.starts_with("banana_coil_") {
@@ -146,6 +153,52 @@ impl HardwareGroup {
             .into_iter()
             .find(|group| group.exact_node_names().contains(&name))
     }
+}
+
+/// Repo-relative path of the checked-in static-hardware key manifest. Cross-repo
+/// keep-out coverage tests read this file; the `emit_static_hardware_keys`
+/// example regenerates it and a sync test guards it against drift.
+pub const STATIC_HARDWARE_KEYS_MANIFEST_PATH: &str = "tools/static_hardware_keys.json";
+
+/// Provenance string recorded in the manifest pointing back at the SSOT enum.
+pub const STATIC_HARDWARE_KEYS_SOURCE: &str =
+    "crates/core/src/hardware_targets.rs STATIC_HARDWARE";
+
+/// On-disk shape of [`STATIC_HARDWARE_KEYS_MANIFEST_PATH`]. Projected entirely
+/// from [`HardwareGroup::STATIC_HARDWARE`] so the enum stays the single source
+/// of truth; nothing here is hand-authored.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StaticHardwareKeysManifest {
+    pub static_hardware_keys: Vec<String>,
+    pub source: String,
+    pub count: usize,
+}
+
+impl StaticHardwareKeysManifest {
+    /// Build the manifest from the canonical enum order.
+    pub fn from_enum() -> Self {
+        let keys: Vec<String> = HardwareGroup::static_hardware_keys()
+            .iter()
+            .map(|&key| key.to_owned())
+            .collect();
+        Self {
+            count: keys.len(),
+            static_hardware_keys: keys,
+            source: STATIC_HARDWARE_KEYS_SOURCE.to_owned(),
+        }
+    }
+}
+
+/// Render the canonical static-hardware key manifest as the exact bytes written
+/// to [`STATIC_HARDWARE_KEYS_MANIFEST_PATH`]. SSOT for the on-disk format: both
+/// the `emit_static_hardware_keys` example and the drift-guard test call this,
+/// so the checked-in file and the test expectation can never diverge. A trailing
+/// newline keeps the file POSIX-clean and stable under `git diff`.
+pub fn static_hardware_keys_manifest_json() -> String {
+    let mut json = serde_json::to_string_pretty(&StaticHardwareKeysManifest::from_enum())
+        .expect("StaticHardwareKeysManifest serializes to JSON");
+    json.push('\n');
+    json
 }
 
 #[cfg(test)]
@@ -212,5 +265,61 @@ mod tests {
         );
         assert!(!HardwareGroup::Umbilic.is_static_hardware());
         assert_eq!(HardwareGroup::from_node_name("missing_node"), None);
+    }
+
+    /// Repo root resolved from this crate dir (`<repo>/crates/core`).
+    fn repo_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("crate lives two levels under the repo root")
+            .to_path_buf()
+    }
+
+    #[test]
+    fn manifest_shape_matches_spec() {
+        let manifest = StaticHardwareKeysManifest::from_enum();
+        assert_eq!(manifest.count, 10);
+        assert_eq!(manifest.count, manifest.static_hardware_keys.len());
+        assert_eq!(manifest.source, STATIC_HARDWARE_KEYS_SOURCE);
+        assert_eq!(
+            manifest.static_hardware_keys,
+            [
+                "vessel",
+                "shells",
+                "sensors",
+                "solenoid",
+                "remc",
+                "frame",
+                "sample",
+                "limiter",
+                "quartz-spools-generic",
+                "quartz-spools-thick",
+            ]
+        );
+    }
+
+    /// Fail-closed drift guard: the checked-in manifest must byte-match what the
+    /// enum projects today. If a `HardwareGroup` is added to / removed from
+    /// `STATIC_HARDWARE` (or a `key()` changes) without regenerating the file,
+    /// this fails and tells the dev exactly how to refresh it.
+    #[test]
+    fn checked_in_manifest_is_in_sync_with_enum() {
+        let path = repo_root().join(STATIC_HARDWARE_KEYS_MANIFEST_PATH);
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+            panic!(
+                "cannot read {} ({err}); regenerate it with:\n    \
+                 cargo run -p hbt-clearance-core --example emit_static_hardware_keys",
+                path.display()
+            )
+        });
+        let expected = static_hardware_keys_manifest_json();
+        assert_eq!(
+            on_disk,
+            expected,
+            "{} is stale relative to HardwareGroup::STATIC_HARDWARE; regenerate it with:\n    \
+             cargo run -p hbt-clearance-core --example emit_static_hardware_keys",
+            path.display()
+        );
     }
 }
