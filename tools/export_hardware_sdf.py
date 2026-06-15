@@ -205,6 +205,7 @@ def build_manifest(
         "spacing_m": spacing_m,
         "narrow_band_m": narrow_band_m,
         "effective_margin_m": effective_margin_m,
+        "sampling_seed": SEED,
         "static_hardware_keys": list(static_hardware_keys),
         "groups": list(groups),
         "covered_by_other_in_loop": COVERED_BY_OTHER_IN_LOOP,
