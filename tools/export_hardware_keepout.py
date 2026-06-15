@@ -12,14 +12,10 @@ use. The output ``hardware_keepout.json`` feeds a simsopt
 ``CurveSurfaceDistance``-style hinge-squared penalty (clone with the surface
 quadrature replaced by these points).
 
-Deliberately excluded targets (recorded in the JSON):
-- vessel: a large smooth torus (~21 m^2) steered in-loop by the analytic
-  CurveVesselEnvelopeKeepout term rather than sampled as points; promotion
-  must still run the swept-solid contact oracle that includes the vessel;
-- banana frame channel/collars: legacy mounting for the old coils, removed if
-  new coils are installed;
-- frame pieces / sample parts: never contacted at any toroidal phase in the
-  360-degree hardware_phase_scan of the current champion.
+Deliberately excluded static targets are recorded under exact
+``STATIC_HARDWARE`` keys with their covering mechanism. Render-only/context
+geometry such as the legacy banana frame is recorded separately so it cannot be
+mistaken for part of the static-hardware oracle truth set.
 
 Self-validation: distances from a reference design's coil centerlines to the
 exported clouds must reproduce the viewer's parry-verified contact verdict
@@ -67,13 +63,37 @@ GROUPS = {
     "quartz-spools-thick": ["quartz_spools_thick"],
 }
 EXCLUDED = {
-    "vessel": (
-        "large smooth torus (~21 m^2, ~600k pts at 6 mm) steered in-loop by the "
-        "analytic CurveVesselEnvelopeKeepout term, not sampled here; promotion "
-        "still runs the swept-solid oracle that includes the vessel"
-    ),
-    "banana_frame_channel/banana_collars": "legacy mounting for the old coils",
-    "frame_pieces/sample": "never contacted at any phase in hardware_phase_scan",
+    "vessel": {
+        "reason": (
+            "large smooth torus (~21 m^2, ~600k pts at 6 mm) is represented by "
+            "the analytic Type KK vessel-envelope keep-out rather than sampled "
+            "into this point cloud"
+        ),
+        "covered_by": (
+            "CurveVesselEnvelopeKeepout in-loop term plus swept-solid promotion "
+            "oracle"
+        ),
+    },
+    "frame": {
+        "reason": (
+            "frame pieces are not part of the differentiable keep-out point "
+            "cloud; contacts remain final-gate evidence"
+        ),
+        "covered_by": "10-class swept-solid promotion oracle",
+    },
+    "sample": {
+        "reason": (
+            "sample parts are not part of the differentiable keep-out point "
+            "cloud; contacts remain final-gate evidence"
+        ),
+        "covered_by": "10-class swept-solid promotion oracle",
+    },
+}
+CONTEXT_EXCLUDED = {
+    "banana-frame": {
+        "reason": "legacy mounting/render-only context for the old coils",
+        "covered_by": "excluded from STATIC_HARDWARE contact targets",
+    },
 }
 
 # Type KK outer-channel bracket: wide face tangent/binormal, depth normal/radial.
@@ -215,6 +235,7 @@ def main() -> None:
         },
         "groups": groups_out,
         "excluded": EXCLUDED,
+        "context_excluded": CONTEXT_EXCLUDED,
         "provenance": {
             "glb": str(GLB),
             "glb_sha256": hashlib.sha256(glb_bytes).hexdigest(),
