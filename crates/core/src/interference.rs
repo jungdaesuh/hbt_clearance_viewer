@@ -213,6 +213,12 @@ pub struct HardwareTargetContact {
     /// may resolve separately — see the module docs); always empty for near
     /// misses.
     pub regions: Vec<ContactRegion>,
+    /// Whether the target is a convex polyhedron ([`is_convex`], computed once at
+    /// build). Always `false` for an open/non-watertight target, since convexity is
+    /// only computed when watertight. When a depth is present, this is what
+    /// distinguishes an exact figure from a lower bound — see
+    /// [`Self::depth_is_lower_bound`].
+    pub target_convex: bool,
 }
 
 impl HardwareTargetContact {
@@ -229,6 +235,19 @@ impl HardwareTargetContact {
             .iter()
             .filter_map(|region| region.deepest_mm)
             .reduce(f32::max)
+    }
+
+    /// Whether [`Self::deepest_mm`] is a **lower bound** rather than an exact
+    /// figure: true exactly when a depth is present and the target is non-convex.
+    /// [`region_depth_mm`] measures each penetrating coil vertex to the *nearest*
+    /// target surface; on a convex target that nearest point is the foot of the
+    /// perpendicular onto the entered face, so the figure is tight, but a non-convex
+    /// target can present a concave wall nearer than the entry surface, so the same
+    /// measurement can only under-state the true penetration. `false` when there is
+    /// no depth (a near miss, or depth suppressed on a non-watertight target): there
+    /// is nothing to qualify.
+    pub fn depth_is_lower_bound(&self) -> bool {
+        self.deepest_mm().is_some() && !self.target_convex
     }
 }
 
@@ -852,13 +871,20 @@ fn hardware_violations_from_trimeshes(
     hardware: &[HardwareTarget],
     near_threshold_mm: f32,
 ) -> Vec<HardwareViolation> {
-    let targets: Vec<(&HardwareTarget, TriMesh, bool)> = hardware
+    let targets: Vec<TargetShape> = hardware
         .iter()
         .map(|target| {
-            let tm = oriented_target_trimesh(&target.mesh)
+            let trimesh = oriented_target_trimesh(&target.mesh)
                 .unwrap_or_else(|e| panic!("hardware TriMesh for '{}': {e:?}", target.label));
-            let watertight = is_closed_manifold(&tm);
-            (target, tm, watertight)
+            let watertight = is_closed_manifold(&trimesh);
+            let convex = watertight && is_convex(&trimesh);
+            TargetShape {
+                key: target.key.clone(),
+                label: target.label.clone(),
+                trimesh,
+                watertight,
+                convex,
+            }
         })
         .collect();
 
@@ -872,17 +898,9 @@ fn hardware_violations_from_trimeshes(
         .collect();
     let contacts = par_map(&probes, |&[ci, ti]| {
         let coil_tm = &coil_meshes[ci].1;
-        let (target, hw, watertight) = &targets[ti];
-        surface_contact(coil_tm, hw, margin_m).and_then(|contact| {
-            hardware_target_contact(
-                &target.key,
-                &target.label,
-                contact,
-                coil_tm,
-                hw,
-                *watertight,
-                near_threshold_mm,
-            )
+        let target = &targets[ti];
+        surface_contact(coil_tm, &target.trimesh, margin_m).and_then(|contact| {
+            hardware_target_contact(target, contact, coil_tm, near_threshold_mm)
         })
     });
 
@@ -902,14 +920,16 @@ fn hardware_violations_from_trimeshes(
 /// full-margin vessel/shell contacts so both apply the identical hit/near rule
 /// and marker placement.
 fn hardware_target_contact(
-    target_key: &str,
-    target_label: &str,
+    target: &TargetShape,
     contact: Contact,
     coil_tm: &TriMesh,
-    hw: &TriMesh,
-    hw_watertight: bool,
     near_threshold_mm: f32,
 ) -> Option<HardwareTargetContact> {
+    let target_key = target.key.as_str();
+    let target_label = target.label.as_str();
+    let hw = &target.trimesh;
+    let hw_watertight = target.watertight;
+    let hw_convex = target.convex;
     // The near band is half-open `[0, near_threshold_mm)`: a gap *at* the
     // threshold is Clear. This matches `surface_contact`'s BVH margin, which
     // admits pairs with `aabb_gap < margin` (exclusive) — so without `>=` a
@@ -957,6 +977,7 @@ fn hardware_target_contact(
         },
         marker,
         regions,
+        target_convex: hw_convex,
     })
 }
 
@@ -1099,9 +1120,12 @@ fn cluster_representative(coil_tm: &TriMesh, cluster: &[u32]) -> [f32; 3] {
 /// fabricate a number the geometry cannot support — and per the feature's stated
 /// non-goal of not claiming signed penetration depth from open/non-watertight
 /// meshes — this returns `None` for non-watertight targets; the overlap, gap,
-/// regions, and marker are unaffected. (Remaining honest limit on watertight
+/// regions, and marker are unaffected. (Two remaining honest limits on watertight
 /// targets: vertex sampling under-reports slivers shallower than the coil
-/// tessellation.)
+/// tessellation; and the nearest-surface distance is the true penetration only on a
+/// **convex** target — on a non-convex one a concave wall can sit nearer than the
+/// entry surface, making the figure a lower bound, which the caller surfaces via
+/// [`HardwareTargetContact::depth_is_lower_bound`].)
 fn region_depth_mm(
     coil_tm: &TriMesh,
     target_tm: &TriMesh,
@@ -1169,6 +1193,76 @@ fn is_closed_manifold(tm: &TriMesh) -> bool {
     edge_incidence.values().all(|&count| count == 2)
 }
 
+/// On-plane tolerance for [`is_convex`], **relative to the target's bounding-box
+/// diagonal**: a vertex within this band of a face plane counts as *on* it, not
+/// straddling. Sized to absorb the tessellation wobble of a face that is meant to
+/// be flat (a faceted cylinder wall deviates from each facet's plane by far less
+/// than this) while still resolving a genuine concavity — the slots and notches a
+/// non-convex machined part carries are millimetre-to-centimetre features, orders
+/// of magnitude above 1e-4 of a ~metre part.
+const CONVEX_PLANE_REL_EPS: f32 = 1.0e-4;
+
+/// Apex-angle sine below which a face is treated as degenerate in [`is_convex`] and
+/// skipped, because its plane normal is ill-conditioned. `|n| = |b−a|·|c−a|·sin θ`
+/// for `n = (b−a)×(c−a)`, so testing `|n|` against this times the two edge lengths
+/// asks "is the triangle near-collinear?" **scale-invariantly** — unlike an absolute
+/// `|n|` (area) floor, which shrinks with the mesh, so the same sliver would pass on
+/// a small part yet fail on a large one and there manufacture a false straddle from a
+/// normal that f32 noise has rotated arbitrarily. `1e-6` sits ~10× above the f32
+/// rounding floor of a metre-scale cross product, far below any genuine facet (whose
+/// apex angle is degrees, sine ≳ 1e-2), so only true slivers are skipped.
+const CONVEX_DEGENERATE_SINE: f32 = 1.0e-6;
+
+/// Whether `tm` is a convex polyhedron: every face plane is a **supporting plane**
+/// of the whole vertex set — all vertices lie on one side of it (within
+/// [`CONVEX_PLANE_REL_EPS`]). That is the defining property of a convex polytope
+/// (it equals the intersection of its faces' half-spaces), and it is the exact
+/// discriminator for whether [`region_depth_mm`]'s nearest-surface distance equals
+/// the penetration past the entered wall. The distance itself — vertex to nearest
+/// boundary point — is measured exactly on any target; convexity decides what it
+/// *means*. On a convex target the nearest boundary point is the foot of the
+/// perpendicular onto the entered face, so that exact distance IS the penetration;
+/// on a non-convex target a concave feature can present a wall nearer than the entry
+/// surface, so the same exact distance is only a **lower bound** on the intrusion
+/// (see [`HardwareTargetContact::depth_is_lower_bound`]).
+///
+/// The test is deliberately **orientation-agnostic** — it asks only that each face
+/// plane not be straddled, never which side is "outward" — so it is correct even
+/// on an inconsistently wound mesh, and on a disconnected target it correctly
+/// reports non-convex (a second component's vertices fall outside the first's
+/// planes). O(faces × vertices); only ever run on the small **watertight** targets
+/// (see [`MachineShapes::build`]), never the ~140k-triangle open vessel.
+fn is_convex(tm: &TriMesh) -> bool {
+    let verts = tm.vertices();
+    let aabb = tm.local_aabb();
+    let eps = CONVEX_PLANE_REL_EPS * (aabb.maxs - aabb.mins).length();
+    for tri in tm.indices() {
+        let a = verts[tri[0] as usize];
+        let b = verts[tri[1] as usize];
+        let c = verts[tri[2] as usize];
+        let ab = b - a;
+        let ac = c - a;
+        let n = ab.cross(ac);
+        let len = n.length();
+        // Skip a near-collinear face: its normal direction is noise-dominated and
+        // would manufacture a false straddle. Scale-invariant — see the const.
+        if len <= CONVEX_DEGENERATE_SINE * ab.length() * ac.length() {
+            continue;
+        }
+        let unit = n / len;
+        let (mut above, mut below) = (false, false);
+        for &v in verts {
+            let signed = unit.dot(v - a);
+            above |= signed > eps;
+            below |= signed < -eps;
+            if above && below {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Minimal union–find over dense slot indices (path-halving find, naive
 /// union) — just enough to cluster crossing triangles without a new crate.
 struct UnionFind {
@@ -1206,6 +1300,12 @@ struct TargetShape {
     /// Closed-manifold check ([`is_closed_manifold`]), computed once at build:
     /// gates whether a trustworthy penetration depth can be reported.
     watertight: bool,
+    /// Convexity check ([`is_convex`]), computed once at build but **only when
+    /// `watertight`** (the predicate is O(faces × vertices); the open vessel is
+    /// large and never reports a depth anyway), so `convex` implies `watertight`.
+    /// Distinguishes an exact penetration depth (convex target) from a conservative
+    /// lower bound (non-convex target).
+    convex: bool,
 }
 
 /// Why [`MachineShapes::build`] rejected the supplied hardware targets.
@@ -1280,11 +1380,16 @@ impl MachineShapes {
                 }
             })?;
             let watertight = is_closed_manifold(&trimesh);
+            // Gate convexity on watertight: keeps the O(faces × vertices) test off the
+            // large open vessel, and a depth — the only thing convexity qualifies — is
+            // reported solely for watertight targets.
+            let convex = watertight && is_convex(&trimesh);
             Ok(TargetShape {
                 key: target.key.clone(),
                 label: target.label.clone(),
                 trimesh,
                 watertight,
+                convex,
             })
         })
         .into_iter()
@@ -1352,15 +1457,7 @@ impl MachineShapes {
             precomputed
                 .or_else(|| surface_contact(coil_tm, &target.trimesh, margin_m))
                 .and_then(|contact| {
-                    hardware_target_contact(
-                        &target.key,
-                        &target.label,
-                        contact,
-                        coil_tm,
-                        &target.trimesh,
-                        target.watertight,
-                        near_threshold_mm,
-                    )
+                    hardware_target_contact(target, contact, coil_tm, near_threshold_mm)
                 })
         });
 
@@ -1522,4 +1619,194 @@ fn numeric_coil_id(id: &str) -> Option<u32> {
         .unwrap_or(id)
         .parse()
         .ok()
+}
+
+#[cfg(test)]
+mod convexity_tests {
+    //! White-box cover for the convexity discriminator behind a depth's
+    //! exact-vs-lower-bound label. [`is_convex`] is orientation-agnostic, so these
+    //! fixtures need only valid index buffers (`TriMesh::new` via
+    //! [`trimesh_from_mesh`], no `ORIENTED` flag); a near-collinear sliver face is
+    //! dropped by the conditioning guard before its ill-posed normal is used, so the
+    //! interesting cases are the convex/non-convex split the real targets hinge on.
+    use super::*;
+    use crate::geom::Mesh;
+
+    /// Axis-aligned box `[origin, origin+size]` as 12 triangles over 8 vertices.
+    fn box_mesh(origin: [f32; 3], size: [f32; 3]) -> Mesh {
+        let [ox, oy, oz] = origin;
+        let [sx, sy, sz] = size;
+        let positions = vec![
+            [ox, oy, oz],
+            [ox + sx, oy, oz],
+            [ox + sx, oy + sy, oz],
+            [ox, oy + sy, oz],
+            [ox, oy, oz + sz],
+            [ox + sx, oy, oz + sz],
+            [ox + sx, oy + sy, oz + sz],
+            [ox, oy + sy, oz + sz],
+        ];
+        let indices = vec![
+            0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 3, 7, 6, 3, 6, 2, 0, 4, 7, 0, 7,
+            3, 1, 2, 6, 1, 6, 5,
+        ];
+        Mesh { positions, indices }
+    }
+
+    /// A right-angle L-shaped prism: a single connected closed part whose inner
+    /// wall (the plane `y = 1`, spanning the reflex corner at `(1, 1)`) is straddled
+    /// by vertices on both sides — the canonical concave target the lower-bound
+    /// caveat is about. 6-vertex L footprint extruded along z.
+    fn l_prism() -> Mesh {
+        let positions = vec![
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0],
+            [2.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 2.0, 1.0],
+            [0.0, 2.0, 1.0],
+        ];
+        let indices = vec![
+            // bottom + top caps (fan from the L's first vertex)
+            0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5, 6, 8, 7, 6, 9, 8, 6, 10, 9, 6, 11, 10,
+            // side walls, one quad per footprint edge
+            0, 1, 7, 0, 7, 6, 1, 2, 8, 1, 8, 7, 2, 3, 9, 2, 9, 8, 3, 4, 10, 3, 10, 9, 4, 5, 11, 4,
+            11, 10, 5, 0, 6, 5, 6, 11,
+        ];
+        Mesh { positions, indices }
+    }
+
+    /// Concatenate two meshes into one buffer (the second's indices are offset).
+    fn concat(a: &Mesh, b: &Mesh) -> Mesh {
+        let base = a.positions.len() as u32;
+        let positions = a.positions.iter().chain(&b.positions).copied().collect();
+        let indices = a
+            .indices
+            .iter()
+            .copied()
+            .chain(b.indices.iter().map(|&i| i + base))
+            .collect();
+        Mesh { positions, indices }
+    }
+
+    /// A unit cube with one corner vertex pulled toward the centre by `dent` (m): a
+    /// single connected solid made concave by a **reflex vertex** — a distinct mode
+    /// from `l_prism`'s reflex edge. Topology is unchanged, so it stays a closed
+    /// manifold.
+    fn dimpled_box(dent: f32) -> Mesh {
+        let mut mesh = box_mesh([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        mesh.positions[6] = [1.0 - dent, 1.0 - dent, 1.0 - dent];
+        mesh
+    }
+
+    /// A box plus one **near-collinear** sliver triangle: its two base vertices sit
+    /// on a cube edge and its apex a hair inside the solid, so it adds no genuine
+    /// concavity (no vertex straddles a cube face) — only an ill-conditioned normal
+    /// that an absolute `|n|` (area) floor would admit. `scale` multiplies the whole
+    /// shape, the apex jitter included, so the sliver's apex-angle sine is identical
+    /// at every scale.
+    fn box_with_ill_conditioned_sliver(scale: f32) -> Mesh {
+        let mut mesh = box_mesh([0.0, 0.0, 0.0], [scale, scale, scale]);
+        let n = mesh.positions.len() as u32;
+        mesh.positions.push([0.2 * scale, 0.0, 0.0]);
+        mesh.positions.push([0.5 * scale, 0.0, 0.0]);
+        mesh.positions
+            .push([0.8 * scale, 1.0e-7 * scale, 1.0e-7 * scale]);
+        mesh.indices.extend([n, n + 1, n + 2]);
+        mesh
+    }
+
+    fn tm(mesh: &Mesh) -> TriMesh {
+        trimesh_from_mesh(mesh).expect("test mesh builds a TriMesh")
+    }
+
+    #[test]
+    fn is_convex_accepts_a_cube_and_rejects_concave_or_disconnected_targets() {
+        assert!(
+            is_convex(&tm(&box_mesh([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]))),
+            "a cube is convex"
+        );
+        // Two cubes a gap apart: each convex, the union not — a vertex of the far
+        // cube lies outside the near cube's face half-spaces.
+        let two = concat(
+            &box_mesh([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            &box_mesh([5.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+        );
+        assert!(!is_convex(&tm(&two)), "two disjoint cubes are not convex");
+        assert!(
+            !is_convex(&tm(&l_prism())),
+            "an L-shaped prism is not convex"
+        );
+        assert!(
+            !is_convex(&tm(&dimpled_box(0.2))),
+            "a cube with an inward-dented corner (reflex vertex) is not convex"
+        );
+    }
+
+    #[test]
+    fn is_convex_skips_an_ill_conditioned_sliver_at_any_scale() {
+        // A near-collinear sliver's normal is noise-dominated; an absolute `|n|` floor
+        // admits it into the scan (its `|n|` ≫ 1e-12), so the bad normal manufactures a
+        // false straddle → a wrong "non-convex". The scale-invariant apex-sine guard
+        // drops it instead, so the box reads convex at a 1 m part and a 1000 m part alike
+        // — whereas an absolute floor, whose verdict tracks `|n|` (∝ size²), is
+        // size-dependent.
+        assert!(
+            is_convex(&tm(&box_with_ill_conditioned_sliver(1.0))),
+            "sliver skipped → convex at unit scale"
+        );
+        assert!(
+            is_convex(&tm(&box_with_ill_conditioned_sliver(1000.0))),
+            "same shape ×1000 still convex — the guard is scale-invariant"
+        );
+    }
+
+    #[test]
+    fn is_convex_is_orientation_agnostic() {
+        // The supporting-plane test never asks which side is "outward", so a cube with
+        // every triangle wound inside-out still reads convex.
+        let mut flipped = box_mesh([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        for tri in flipped.indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
+        assert!(
+            is_convex(&tm(&flipped)),
+            "winding does not affect convexity"
+        );
+    }
+
+    #[test]
+    fn depth_is_lower_bound_only_when_a_depth_is_present_and_target_nonconvex() {
+        let region = |mm: Option<f32>| ContactRegion {
+            representative: [0.0, 0.0, 0.0],
+            deepest_mm: mm,
+        };
+        let record = |convex: bool, regions: Vec<ContactRegion>| HardwareTargetContact {
+            target_key: "t".to_string(),
+            target_label: "t".to_string(),
+            contact: Contact {
+                gap_mm: 0.0,
+                witness: None,
+                overlapping: true,
+            },
+            severity: HardwareSeverity::Hit,
+            marker: None,
+            regions,
+            target_convex: convex,
+        };
+        // convex target + a depth → exact, not a lower bound
+        assert!(!record(true, vec![region(Some(3.0))]).depth_is_lower_bound());
+        // non-convex target + a depth → lower bound
+        assert!(record(false, vec![region(Some(3.0))]).depth_is_lower_bound());
+        // non-convex target but depth suppressed (open mesh) → nothing to qualify
+        assert!(!record(false, vec![region(None)]).depth_is_lower_bound());
+        // convex target, no region/depth → false
+        assert!(!record(true, Vec::new()).depth_is_lower_bound());
+    }
 }

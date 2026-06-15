@@ -347,6 +347,18 @@ const SLIDER_FILL: Color = Color::srgb(
 const PANEL_WIDTH: f32 = 236.0;
 const BODY_FONT: f32 = 12.0;
 const SMALL_FONT: f32 = 11.0;
+/// Right-column vertical split. The tools/violations panel takes the top region,
+/// the clearance HUD the bottom; both are anchored with definite top *and* bottom
+/// insets so each panel's height is definite. That is what makes
+/// `overflow: scroll_y` actually clamp and scroll its own content — a percentage
+/// `max_height` alone did not resolve for these absolutely-positioned panels, so
+/// the tall selection inspector grew past its budget and painted through the HUD.
+/// The regions are disjoint (a [`RIGHT_SPLIT_GAP_PERCENT`] gap between them), so
+/// they cannot overlap regardless of content height or window size.
+const RIGHT_SPLIT_PERCENT: f32 = 60.0;
+const RIGHT_SPLIT_GAP_PERCENT: f32 = 2.0;
+const RIGHT_HUD_TOP_PERCENT: f32 = RIGHT_SPLIT_PERCENT + RIGHT_SPLIT_GAP_PERCENT;
+const RIGHT_TOOLS_BOTTOM_PERCENT: f32 = 100.0 - RIGHT_SPLIT_PERCENT;
 
 // --- Action / marker components ---------------------------------------------
 
@@ -820,12 +832,17 @@ fn spawn_cutaway_panel(commands: &mut Commands) {
 /// with three leading status dots and the static methodology note.
 fn spawn_hud(commands: &mut Commands, params: &Params) {
     let panel = commands
-        .spawn(panel_node(Node {
-            bottom: px(12.0),
-            right: px(12.0),
-            width: px(250.0),
-            ..default()
-        }))
+        .spawn((
+            panel_node(Node {
+                top: percent(RIGHT_HUD_TOP_PERCENT),
+                bottom: px(12.0),
+                right: px(12.0),
+                width: px(250.0),
+                overflow: Overflow::scroll_y(),
+                ..default()
+            }),
+            ScrollPosition::default(),
+        ))
         .id();
 
     add_section_header(commands, panel, "Clearance");
@@ -1020,14 +1037,14 @@ fn spawn_tools(commands: &mut Commands) {
             panel_node(Node {
                 position_type: PositionType::Absolute,
                 top: px(12.0),
+                bottom: percent(RIGHT_TOOLS_BOTTOM_PERCENT),
                 right: px(12.0),
                 width: px(PANEL_WIDTH),
                 row_gap: px(7.0),
-                // A window too short for the whole panel scrolls it instead of
-                // letting children paint past the border (the legend panel's
-                // pattern). The design list keeps its own inner scroll region;
+                // Definite top+bottom insets cap this panel above the HUD, so the
+                // overflow scrolls inside the panel instead of painting through the
+                // HUD below. The design list keeps its own inner scroll region;
                 // `scrollable_ancestor` routes the wheel to the innermost one.
-                max_height: percent(94.0),
                 overflow: Overflow::scroll_y(),
                 ..default()
             }),
@@ -1647,9 +1664,15 @@ fn add_selection_inspector(commands: &mut Commands, parent: Entity) {
 /// stores targets that overlap or sit within [`HARDWARE_NEAR_MISS_MM`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TargetRowStatus {
-    /// Overlapping; carries the deepest penetration in mm when the report
-    /// extracted contact regions, `None` for a region-less hit record.
-    Hit(Option<f32>),
+    /// Overlapping. `depth_mm` is the deepest penetration in mm when the report
+    /// extracted contact regions (`None` for a region-less hit record); `lower_bound`
+    /// is set when that depth is only a lower bound — a non-convex target, where a
+    /// concave wall can sit nearer than the surface the coil entered through (see
+    /// [`hbt_clearance_core::HardwareTargetContact::depth_is_lower_bound`]).
+    Hit {
+        depth_mm: Option<f32>,
+        lower_bound: bool,
+    },
     Near(f32),
     Clear,
 }
@@ -1658,7 +1681,7 @@ enum TargetRowStatus {
 /// one severity rank (worsening order), so the row sort never drifts from it.
 fn row_severity(status: TargetRowStatus) -> Severity {
     match status {
-        TargetRowStatus::Hit(_) => Severity::Hit,
+        TargetRowStatus::Hit { .. } => Severity::Hit,
         TargetRowStatus::Near(_) => Severity::Near,
         TargetRowStatus::Clear => Severity::Ok,
     }
@@ -1669,7 +1692,10 @@ fn row_severity(status: TargetRowStatus) -> Severity {
 /// re-deriving it from the overlap flag.
 fn row_status(target: &HardwareTargetContact) -> TargetRowStatus {
     match target.severity() {
-        HardwareSeverity::Hit => TargetRowStatus::Hit(target.deepest_mm()),
+        HardwareSeverity::Hit => TargetRowStatus::Hit {
+            depth_mm: target.deepest_mm(),
+            lower_bound: target.depth_is_lower_bound(),
+        },
         HardwareSeverity::Near => TargetRowStatus::Near(target.contact.gap_mm),
         HardwareSeverity::Clear => TargetRowStatus::Clear,
     }
@@ -1682,9 +1708,14 @@ fn target_row_order(a: TargetRowStatus, b: TargetRowStatus) -> std::cmp::Orderin
     row_severity(b)
         .cmp(&row_severity(a))
         .then_with(|| match (a, b) {
-            (TargetRowStatus::Hit(depth_a), TargetRowStatus::Hit(depth_b)) => {
-                depth_b.unwrap_or(0.0).total_cmp(&depth_a.unwrap_or(0.0))
-            }
+            (
+                TargetRowStatus::Hit {
+                    depth_mm: depth_a, ..
+                },
+                TargetRowStatus::Hit {
+                    depth_mm: depth_b, ..
+                },
+            ) => depth_b.unwrap_or(0.0).total_cmp(&depth_a.unwrap_or(0.0)),
             (TargetRowStatus::Near(gap_a), TargetRowStatus::Near(gap_b)) => gap_a.total_cmp(&gap_b),
             _ => std::cmp::Ordering::Equal,
         })
@@ -1742,14 +1773,26 @@ fn hardware_contact_rows(
 /// Badge text + colour for one inspector row, leading with the severity glyph so
 /// the status is legible without colour. A hit with extracted regions states its
 /// deepest penetration as a negative figure (`✕ -4.2 mm`) — the mirror of a near
-/// miss's positive gap; a region-less hit keeps the plain `✕ hit`. A clear row
-/// states the guarantee as the gap bound (`✓ >5 mm`).
+/// miss's positive gap; when that depth is only a lower bound (a non-convex target)
+/// the figure is prefixed `≤-` (`✕ ≤-4.2 mm`: the true gap is at most this, i.e. at
+/// least this deep). A region-less hit still carries a signed clearance bound
+/// (`✕ ≤0.0 mm`) so every failing row states millimetres. A clear row states the
+/// guarantee as the gap bound (`✓ >5 mm`).
 fn target_status_text(status: TargetRowStatus) -> (String, Color) {
     match status {
-        TargetRowStatus::Hit(Some(depth_mm)) => {
-            (format!("{} -{depth_mm:.1} mm", Severity::Hit.glyph()), BAD)
+        TargetRowStatus::Hit {
+            depth_mm: Some(depth_mm),
+            lower_bound,
+        } => {
+            let sign = if lower_bound { "≤-" } else { "-" };
+            (
+                format!("{} {sign}{depth_mm:.1} mm", Severity::Hit.glyph()),
+                BAD,
+            )
         }
-        TargetRowStatus::Hit(None) => (format!("{} hit", Severity::Hit.glyph()), BAD),
+        TargetRowStatus::Hit { depth_mm: None, .. } => {
+            (format!("{} ≤0.0 mm", Severity::Hit.glyph()), BAD)
+        }
         TargetRowStatus::Near(gap) => (format!("{} {gap:.1} mm", Severity::Near.glyph()), WARN),
         TargetRowStatus::Clear => (
             format!("{} >{HARDWARE_NEAR_MISS_MM:.0} mm", Severity::Ok.glyph()),
@@ -2997,7 +3040,13 @@ fn design_target_row(group: &[&HardwareTargetContact]) -> Option<DesignTargetRow
         return Some(DesignTargetRow {
             target_key,
             label,
-            status: TargetRowStatus::Hit(deepest_mm),
+            status: TargetRowStatus::Hit {
+                depth_mm: deepest_mm,
+                // Convexity is the target's, identical across the group's records, so
+                // any record answers it; a depth that exists on a non-convex target
+                // is a lower bound.
+                lower_bound: deepest_mm.is_some() && !first.target_convex,
+            },
             coils: hit_coils,
         });
     }
@@ -4038,6 +4087,7 @@ mod tests {
                     severity,
                     marker: None,
                     regions: Vec::new(),
+                    target_convex: true,
                 }],
             },
         }
@@ -4079,6 +4129,33 @@ mod tests {
         );
         assert!(design_sort_rank(DesignBadge::Clear) > design_sort_rank(DesignBadge::Checking));
         assert!(design_sort_rank(DesignBadge::Checking) > design_sort_rank(DesignBadge::Hidden));
+    }
+
+    #[test]
+    fn right_side_panel_split_keeps_tools_and_hud_disjoint() {
+        fn right_panel_split_values() -> (f32, f32, f32, f32) {
+            (
+                RIGHT_SPLIT_PERCENT,
+                RIGHT_SPLIT_GAP_PERCENT,
+                RIGHT_HUD_TOP_PERCENT,
+                RIGHT_TOOLS_BOTTOM_PERCENT,
+            )
+        }
+
+        let (split, gap, hud_top, tools_bottom) = right_panel_split_values();
+        assert!(gap > 0.0);
+        assert!(split > 0.0);
+        assert!(hud_top < 100.0);
+        assert!(tools_bottom > 0.0);
+        assert!(
+            (hud_top - split - gap).abs() < f32::EPSILON,
+            "HUD must start after the tools split plus the explicit gap"
+        );
+        assert!(
+            (tools_bottom + split - 100.0).abs() < f32::EPSILON,
+            "tools panel bottom anchor must end at the split"
+        );
+        assert!(split < hud_top);
     }
 
     #[test]
@@ -4202,6 +4279,7 @@ mod tests {
             },
             marker: None,
             regions: Vec::new(),
+            target_convex: true,
         }
     }
 
@@ -4224,7 +4302,13 @@ mod tests {
         assert_eq!(rows.len(), HardwareGroup::STATIC_HARDWARE.len());
         assert_eq!(
             (rows[0].0.key(), rows[0].1),
-            ("limiter", TargetRowStatus::Hit(None))
+            (
+                "limiter",
+                TargetRowStatus::Hit {
+                    depth_mm: None,
+                    lower_bound: false
+                }
+            )
         );
         assert_eq!(
             (rows[1].0.key(), rows[1].1),
@@ -4320,8 +4404,22 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                ("spools", TargetRowStatus::Hit(None), 2),
-                ("vessel", TargetRowStatus::Hit(None), 1),
+                (
+                    "spools",
+                    TargetRowStatus::Hit {
+                        depth_mm: None,
+                        lower_bound: false
+                    },
+                    2
+                ),
+                (
+                    "vessel",
+                    TargetRowStatus::Hit {
+                        depth_mm: None,
+                        lower_bound: false
+                    },
+                    1
+                ),
                 ("sensors", TargetRowStatus::Near(0.4), 1),
             ]
         );
@@ -4333,16 +4431,30 @@ mod tests {
     #[test]
     fn design_target_status_text_appends_coil_count_only_when_plural() {
         assert_eq!(
-            design_target_status_text(TargetRowStatus::Hit(None), 10).0,
-            "✕ hit ×10"
+            design_target_status_text(
+                TargetRowStatus::Hit {
+                    depth_mm: None,
+                    lower_bound: false
+                },
+                10
+            )
+            .0,
+            "✕ ≤0.0 mm ×10"
         );
         assert_eq!(
             design_target_status_text(TargetRowStatus::Near(0.4), 2).0,
             "△ 0.4 mm ×2"
         );
         assert_eq!(
-            design_target_status_text(TargetRowStatus::Hit(None), 1).0,
-            "✕ hit"
+            design_target_status_text(
+                TargetRowStatus::Hit {
+                    depth_mm: None,
+                    lower_bound: false
+                },
+                1
+            )
+            .0,
+            "✕ ≤0.0 mm"
         );
     }
 
@@ -4381,7 +4493,13 @@ mod tests {
         assert_eq!(
             order,
             vec![
-                ("json1:b", TargetRowStatus::Hit(None)),
+                (
+                    "json1:b",
+                    TargetRowStatus::Hit {
+                        depth_mm: None,
+                        lower_bound: false
+                    }
+                ),
                 ("json1:d", TargetRowStatus::Near(0.4)),
                 ("json1:a", TargetRowStatus::Near(2.2)),
             ]
@@ -4550,7 +4668,14 @@ mod tests {
 
     #[test]
     fn target_status_text_carries_a_non_colour_severity_glyph() {
-        assert_eq!(target_status_text(TargetRowStatus::Hit(None)).0, "✕ hit");
+        assert_eq!(
+            target_status_text(TargetRowStatus::Hit {
+                depth_mm: None,
+                lower_bound: false
+            })
+            .0,
+            "✕ ≤0.0 mm"
+        );
         assert_eq!(target_status_text(TargetRowStatus::Near(0.5)).0, "△ 0.5 mm");
         // The clear row states the gap bound from the SSOT threshold, compact
         // enough that the longest target label keeps the row on one line.
@@ -4588,31 +4713,125 @@ mod tests {
         let rows = design_target_rows(&hardware, 0).expect("report computed");
         assert_eq!(
             (rows[0].label.as_str(), rows[0].status, rows[0].coils),
-            ("vessel", TargetRowStatus::Hit(Some(6.5)), 2)
+            (
+                "vessel",
+                TargetRowStatus::Hit {
+                    depth_mm: Some(6.5),
+                    lower_bound: false
+                },
+                2
+            )
         );
 
         assert_eq!(
             target_row_order(
-                TargetRowStatus::Hit(Some(6.5)),
-                TargetRowStatus::Hit(Some(2.0))
+                TargetRowStatus::Hit {
+                    depth_mm: Some(6.5),
+                    lower_bound: false
+                },
+                TargetRowStatus::Hit {
+                    depth_mm: Some(2.0),
+                    lower_bound: false
+                }
             ),
             std::cmp::Ordering::Less
         );
         assert_eq!(
-            target_row_order(TargetRowStatus::Hit(Some(2.0)), TargetRowStatus::Hit(None)),
+            target_row_order(
+                TargetRowStatus::Hit {
+                    depth_mm: Some(2.0),
+                    lower_bound: false
+                },
+                TargetRowStatus::Hit {
+                    depth_mm: None,
+                    lower_bound: false
+                }
+            ),
             std::cmp::Ordering::Less
+        );
+    }
+
+    #[test]
+    fn design_row_carries_the_lower_bound_qualifier_through_the_per_coil_rollup() {
+        // The lower-bound flag must survive the design-panel aggregation, not only
+        // the single-row path: two coils hit a NON-convex target (2.0 and 6.5 mm);
+        // the rolled-up row must report the worst depth flagged as a lower bound and
+        // render `✕ ≤-6.5 mm ×2`. Guards the `!first.target_convex` term in
+        // `design_target_row` — drop or invert it and this is the only test that fails.
+        let mut a = target_contact_with_regions("vessel", &[2.0]);
+        let mut b = target_contact_with_regions("vessel", &[6.5, 1.0]);
+        a.target_convex = false;
+        b.target_convex = false;
+        let hardware = HardwareContacts(Some(vec![
+            HardwareViolation {
+                coil: "json1:banana_001".to_string(),
+                targets: vec![a],
+            },
+            HardwareViolation {
+                coil: "json1:banana_004".to_string(),
+                targets: vec![b],
+            },
+        ]));
+        let rows = design_target_rows(&hardware, 0).expect("report computed");
+        assert_eq!(
+            rows[0].status,
+            TargetRowStatus::Hit {
+                depth_mm: Some(6.5),
+                lower_bound: true
+            }
+        );
+        assert_eq!(
+            design_target_status_text(rows[0].status, rows[0].coils).0,
+            "✕ ≤-6.5 mm ×2"
         );
     }
 
     #[test]
     fn depth_bearing_hit_status_reads_as_a_negative_gap() {
         assert_eq!(
-            target_status_text(TargetRowStatus::Hit(Some(4.2))).0,
+            target_status_text(TargetRowStatus::Hit {
+                depth_mm: Some(4.2),
+                lower_bound: false
+            })
+            .0,
             "✕ -4.2 mm"
         );
         assert_eq!(
-            design_target_status_text(TargetRowStatus::Hit(Some(4.2)), 8).0,
+            design_target_status_text(
+                TargetRowStatus::Hit {
+                    depth_mm: Some(4.2),
+                    lower_bound: false
+                },
+                8
+            )
+            .0,
             "✕ -4.2 mm ×8"
+        );
+    }
+
+    #[test]
+    fn lower_bound_hit_status_prefixes_the_depth_with_at_most_negative() {
+        // A non-convex target's depth is only a lower bound: the true gap is at most
+        // this (at least this deep), rendered `≤-`. The coil-count suffix still rides
+        // along on the design-panel variant.
+        assert_eq!(
+            target_status_text(TargetRowStatus::Hit {
+                depth_mm: Some(4.2),
+                lower_bound: true
+            })
+            .0,
+            "✕ ≤-4.2 mm"
+        );
+        assert_eq!(
+            design_target_status_text(
+                TargetRowStatus::Hit {
+                    depth_mm: Some(4.2),
+                    lower_bound: true
+                },
+                8
+            )
+            .0,
+            "✕ ≤-4.2 mm ×8"
         );
     }
 

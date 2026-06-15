@@ -667,6 +667,7 @@ mod tests {
             severity,
             marker: None,
             regions: Vec::new(),
+            target_convex: true,
         }
     }
 
