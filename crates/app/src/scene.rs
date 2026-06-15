@@ -21,9 +21,9 @@ use crate::materials::{clip_material, ClipMaterial};
 use crate::orient::AidGizmos;
 use crate::palette::Severity;
 use crate::state::{
-    hit_target_keys, nice_label, AppParams, CadDeviation, Clearance, Coils, CoilsChanged, Group,
-    GroupTag, HardwareContacts, Interference, MachineMeshes, MachineRoot, PartLabel,
-    ReportComputeStatus, ViolationFilter,
+    hit_target_keys, nice_label, AppParams, CadDeviation, Clearance, CoilSolidTag, Coils,
+    CoilsChanged, Group, GroupTag, HardwareContacts, Interference, MachineMeshes, MachineRoot,
+    PartLabel, ReportComputeStatus, ViolationFilter,
 };
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::{Gltf, GltfMesh, GltfNode};
@@ -259,8 +259,8 @@ fn spawn_gltf_nodes(
             continue;
         };
 
-        // One material per group (each primitive of this node shares it). The clip
-        // plane starts disabled, so the look matches the bare StandardMaterial.
+        // One material per GLB node (shared by all primitives in that node). Coil
+        // solid tinting mutates this handle so each coil node can keep its own color.
         let material = materials.add(clip_material(group.material()));
         let visibility = group.default_visibility();
         let label = nice_label(name);
@@ -286,16 +286,22 @@ fn spawn_gltf_nodes(
                 }
             }
 
-            commands
-                .spawn((
-                    Mesh3d(primitive.mesh.clone()),
-                    MeshMaterial3d(material.clone()),
-                    node.transform,
-                    visibility,
-                    GroupTag(group),
-                    PartLabel(label.clone()),
-                ))
-                .insert(ChildOf(root));
+            let mut entity = commands.spawn((
+                Mesh3d(primitive.mesh.clone()),
+                MeshMaterial3d(material.clone()),
+                node.transform,
+                visibility,
+                GroupTag(group),
+                PartLabel(label.clone()),
+            ));
+            if matches!(group, Group::CadCoil | Group::GeneratedCoil) {
+                entity.insert(CoilSolidTag {
+                    mesh_id: name.to_string(),
+                    design_id: None,
+                    fallback_group: group,
+                });
+            }
+            entity.insert(ChildOf(root));
         }
         if group == Group::CadCoil && harvest_kind == HarvestKind::CadBananas {
             if let Some(mesh) = cad_surface.into_mesh() {
