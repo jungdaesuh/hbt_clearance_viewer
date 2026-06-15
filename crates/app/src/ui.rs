@@ -628,18 +628,21 @@ const CONTROLS_HELP: [(&str, &str); 9] = [
     ("L", "Load design"),
 ];
 
-/// Centre-screen dismissible controls overlay (the `?` button / `H` key toggle it).
-/// Hidden by default; [`sync_controls_overlay`] flips its `display` from
-/// [`ControlsOverlayVisible`]. Lists the drag/pan/zoom + `F`/`[`/`]`/Space/C/R/L
-/// bindings so the shortcuts are discoverable without reading the source.
+/// Dismissible controls overlay (the `?` button / `H` key toggle it). Hidden by
+/// default; [`sync_controls_overlay`] flips its `display` from
+/// [`ControlsOverlayVisible`]. Docked over the top-left legend column (a higher
+/// `GlobalZIndex` lays it over the legend) rather than centre-screen, so reading
+/// the key bindings never covers the machine under inspection — the legend's
+/// view/group toggles are not needed while the cheat-sheet is open. Lists the
+/// drag/pan/zoom + `F`/`[`/`]`/Space/C/R/L bindings so the shortcuts are
+/// discoverable without reading the source.
 fn spawn_controls_overlay(commands: &mut Commands) {
     let panel = commands
         .spawn((
             panel_node(Node {
-                top: percent(50.0),
-                left: percent(50.0),
+                top: px(12.0),
+                left: px(12.0),
                 width: px(300.0),
-                margin: UiRect::new(px(-150.0), px(0.0), px(-120.0), px(0.0)),
                 row_gap: px(4.0),
                 display: Display::None,
                 ..default()
