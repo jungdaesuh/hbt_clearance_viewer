@@ -21,6 +21,7 @@ pub mod ui;
 
 use bevy::light::GlobalAmbientLight;
 use bevy::prelude::*;
+use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 
 use materials::ClipMaterial;
 
@@ -92,6 +93,13 @@ pub fn build_app() -> App {
 
     if smoke {
         app.add_systems(Update, smoke_exit);
+        // Optional: under `HBT_SMOKE_SHOT=<path>`, save one PNG of the headless window
+        // so font/layout can be inspected without a visible window. `smoke_shot_path`
+        // is the single reader of that env key (shared with `smoke_frame_budget`).
+        if let Some(path) = smoke_shot_path() {
+            app.insert_resource(SmokeShotPath(path))
+                .add_systems(Update, smoke_screenshot);
+        }
     }
     app
 }
@@ -143,11 +151,26 @@ const SMOKE_FRAMES_DEFAULT: u32 = 8;
 /// loading so the `ClipMaterial` render pipeline specializes (and any shader error
 /// surfaces) before exit, without changing the default fast boot check.
 fn smoke_frame_budget() -> u32 {
-    std::env::var("HBT_SMOKE_FRAMES")
+    let requested = std::env::var("HBT_SMOKE_FRAMES")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(SMOKE_FRAMES_DEFAULT)
+        .unwrap_or(SMOKE_FRAMES_DEFAULT);
+    // A screenshot run must outlast the capture frame plus the GPU readback + PNG
+    // write, so never exit before then regardless of the requested budget — otherwise
+    // the PNG silently never lands. No-op for normal (non-screenshot) smoke runs.
+    if smoke_shot_path().is_some() {
+        requested.max(SMOKE_SHOT_FRAME + SMOKE_SHOT_HEADROOM)
+    } else {
+        requested
+    }
+}
+
+/// The screenshot output path from `HBT_SMOKE_SHOT`, or `None` when screenshot mode
+/// is off — the single reader of that env key, shared by the capture-system gate in
+/// [`build_app`] and the frame-budget floor in [`smoke_frame_budget`].
+fn smoke_shot_path() -> Option<String> {
+    std::env::var("HBT_SMOKE_SHOT").ok()
 }
 
 /// Exit after the smoke frame budget (HBT_SMOKE headless boot check). `AppExit` is
@@ -162,4 +185,39 @@ fn smoke_exit(
     if *frames >= *budget {
         exit.write(AppExit::Success);
     }
+}
+
+/// The file path for [`smoke_screenshot`], from `HBT_SMOKE_SHOT`.
+#[derive(Resource)]
+struct SmokeShotPath(String);
+
+/// Frame at which [`smoke_screenshot`] captures — late enough that the GLB scene and
+/// UI layout have settled, early enough to leave headroom before the exit budget for
+/// the GPU readback + PNG write. A screenshot run's frame budget is floored at
+/// `SMOKE_SHOT_FRAME + SMOKE_SHOT_HEADROOM` (40) by [`smoke_frame_budget`], so the
+/// capture always lands regardless of `HBT_SMOKE_FRAMES`.
+const SMOKE_SHOT_FRAME: u32 = 24;
+
+/// Frames kept after [`SMOKE_SHOT_FRAME`] before a screenshot run exits, for the GPU
+/// readback and PNG write to finish. Applied by [`smoke_frame_budget`].
+const SMOKE_SHOT_HEADROOM: u32 = 16;
+
+/// Under `HBT_SMOKE` with `HBT_SMOKE_SHOT=<path>`, capture the primary window once and
+/// save it to `<path>` — turning the headless boot into a real pixel artifact of the
+/// UI so font and layout can be verified without a visible window. The `done` latch
+/// fires the capture exactly once.
+fn smoke_screenshot(
+    mut commands: Commands,
+    path: Res<SmokeShotPath>,
+    mut frame: Local<u32>,
+    mut done: Local<bool>,
+) {
+    *frame += 1;
+    if *done || *frame < SMOKE_SHOT_FRAME {
+        return;
+    }
+    commands
+        .spawn(Screenshot::primary_window())
+        .observe(save_to_disk(path.0.clone()));
+    *done = true;
 }

@@ -50,11 +50,30 @@ pub struct UiPlugin;
 
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
+        // Bevy's embedded default font (`FiraMono-subset.ttf`) only covers basic
+        // Latin, so every symbol the UI draws — severity ✓/✕/△, disclosure ▸/▾,
+        // region ①–⑨, ×, Greek and math — renders as a tofu box. Replace the default
+        // font asset in place: `TextPlugin` (already built, since `UiPlugin` is added
+        // after `DefaultPlugins`) registered the embedded font at `AssetId::default()`,
+        // the id every `TextFont { ..default() }` resolves to, so overwriting that one
+        // id re-skins all app text at once — no per-call-site font handles. DejaVu Sans
+        // is bundled under the permissive Bitstream Vera / public-domain license
+        // (`assets/fonts/LICENSE_DEJAVU`) and covers the full glyph set (verified
+        // zero-missing against the codepoints used).
+        let dejavu =
+            Font::try_from_bytes(include_bytes!("../assets/fonts/DejaVuSans.ttf").to_vec())
+                .expect("bundled DejaVu Sans must parse");
+        app.world_mut()
+            .resource_mut::<Assets<Font>>()
+            .insert(bevy::asset::AssetId::<Font>::default(), dejavu)
+            .expect("replace the default UI font");
+
         app.init_resource::<VesselAlpha>()
             .init_resource::<PointerOverUi>()
             .init_resource::<ControlsOverlayVisible>()
             .init_resource::<ProvenanceVisible>()
             .init_resource::<ExpandedViolationTargets>()
+            .init_resource::<ExpandedDesigns>()
             .add_systems(Startup, spawn_ui)
             // The UI-over-pointer flag is the SSOT both `scroll_panels` (this
             // module) and the camera gate (`camera.rs`) read so one wheel event
@@ -120,6 +139,31 @@ impl ExpandedViolationTargets {
         let key = (design_id, target_key);
         if !self.0.remove(&key) {
             self.0.insert(key);
+        }
+    }
+}
+
+/// Which loaded designs have their whole per-target violation tree expanded in the
+/// HARDWARE VIOLATIONS panel. A design absent from the set shows only its header
+/// (filename + coil count + summary badge) — "files only"; a present design also
+/// spawns its per-target breakdown. Default-empty, so every design starts collapsed
+/// (the panel opens as a compact file list and the tree is revealed on demand).
+/// Stored in a resource for the same reason as [`ExpandedViolationTargets`]:
+/// [`sync_loaded_design_list`] despawns/respawns every row on each report change, so
+/// per-entity open-state would evaporate. Keyed by design id.
+#[derive(Resource, Debug, Clone, Default)]
+struct ExpandedDesigns(BTreeSet<LoadedDesignId>);
+
+impl ExpandedDesigns {
+    /// Whether this design's per-target tree is currently expanded.
+    fn is_expanded(&self, design_id: LoadedDesignId) -> bool {
+        self.0.contains(&design_id)
+    }
+
+    /// Flip one design's tree open/closed.
+    fn toggle(&mut self, design_id: LoadedDesignId) {
+        if !self.0.remove(&design_id) {
+            self.0.insert(design_id);
         }
     }
 }
@@ -334,6 +378,10 @@ enum Action {
         design_id: LoadedDesignId,
         target_key: String,
     },
+    /// Collapse/expand one loaded design's whole per-target violation tree, keyed by
+    /// design id in [`ExpandedDesigns`]. Collapsed leaves only the design's header
+    /// row (filename + coil count + summary badge) on screen.
+    ToggleDesignExpanded(LoadedDesignId),
     /// Fly the camera to one contact point (report z-up frame) and log its
     /// preformatted machine-coordinate line so it is selectable from the terminal
     /// (the no-dependency "copy" fallback).
@@ -2145,6 +2193,7 @@ struct ClickCtx<'w, 's> {
     controls_overlay: ResMut<'w, ControlsOverlayVisible>,
     provenance: ResMut<'w, ProvenanceVisible>,
     expanded_targets: ResMut<'w, ExpandedViolationTargets>,
+    expanded_designs: ResMut<'w, ExpandedDesigns>,
     hardware: Res<'w, HardwareContacts>,
     design_load: MessageWriter<'w, OpenDesignDialogRequest>,
     coils_changed: MessageWriter<'w, CoilsChanged>,
@@ -2200,6 +2249,9 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
             design_id,
             target_key,
         } => ctx.expanded_targets.toggle(design_id, target_key),
+        // Flip one design's whole-tree open-state; `sync_loaded_design_list` rebuilds
+        // the list because it gates on `ExpandedDesigns` changing.
+        Action::ToggleDesignExpanded(id) => ctx.expanded_designs.toggle(id),
         Action::FocusContactPoint { point, line } => {
             ctx.camera_cmd
                 .write(CameraCommand::Focus(zup_to_render(point)));
@@ -2713,23 +2765,34 @@ fn sync_aids_checkbox(
     }
 }
 
+/// The HARDWARE VIOLATIONS panel's two open-state resources, bundled into one
+/// [`SystemParam`] so [`sync_loaded_design_list`] stays within Bevy's system-arg
+/// budget (mirrors the [`ClickCtx`] bundling idiom). `targets` keys the per-coil
+/// breakdown by `(design, target)`; `designs` keys whole-tree collapse by design.
+#[derive(SystemParam)]
+struct PanelExpandState<'w> {
+    targets: Res<'w, ExpandedViolationTargets>,
+    designs: Res<'w, ExpandedDesigns>,
+}
+
 fn sync_loaded_design_list(
     mut commands: Commands,
     loaded_jsons: Res<LoadedJsonDesigns>,
     hardware: Res<HardwareContacts>,
     status: Res<ReportComputeStatus>,
     filter: Res<ViolationFilter>,
-    expanded: Res<ExpandedViolationTargets>,
+    expand: PanelExpandState,
     lists: Query<Entity, With<LoadedDesignList>>,
 ) {
     // Rebuild on design changes, when the contact report lands/clears (so each
-    // row's badge stays live with the async check), and when a target row is
-    // expanded/collapsed (the open-state lives in the resource, not the rows).
+    // row's badge stays live with the async check), and when a design or a target
+    // row is expanded/collapsed (both open-states live in resources, not the rows).
     if !loaded_jsons.is_changed()
         && !hardware.is_changed()
         && !status.is_changed()
         && !filter.is_changed()
-        && !expanded.is_changed()
+        && !expand.targets.is_changed()
+        && !expand.designs.is_changed()
     {
         return;
     }
@@ -2778,7 +2841,10 @@ fn sync_loaded_design_list(
                 .flatten()
                 .unwrap_or_default(),
             &hardware,
-            &expanded,
+            DesignRowExpansion {
+                design_expanded: expand.designs.is_expanded(design.id),
+                targets: &expand.targets,
+            },
         );
     }
     if visible_rows == 0 {
@@ -2998,6 +3064,27 @@ fn design_target_status_text(status: TargetRowStatus, coils: usize) -> (String, 
     }
 }
 
+/// Width (px) of the per-design disclosure-triangle slot at the head of each
+/// HARDWARE VIOLATIONS row. The `▸`/`▾` glyph and the blank spacer under tree-less
+/// designs share this width so every filename starts on the same left edge. Kept
+/// narrower than the 13 px visibility checkbox so the triangle reads as a small
+/// disclosure indicator, not a second box.
+const DESIGN_CHEVRON_W: f32 = 12.0;
+
+/// Gap (px) between the disclosure triangle and the visibility checkbox in a design
+/// header — also the extra indent the badge line and per-target tree get past the
+/// triangle slot, so the tree reads as one level under its file.
+const DESIGN_HEADER_GAP: f32 = 4.0;
+
+/// The open-state a single design row reads while it builds: whether THIS design's
+/// tree is expanded at all, and (when it is) the per-`(design, target)` set that
+/// drives each target row's own chevron. Bundled into one argument so
+/// [`add_loaded_design_row`] stays within the function-arg budget.
+struct DesignRowExpansion<'a> {
+    design_expanded: bool,
+    targets: &'a ExpandedViolationTargets,
+}
+
 fn add_loaded_design_row(
     commands: &mut Commands,
     parent: Entity,
@@ -3005,10 +3092,13 @@ fn add_loaded_design_row(
     badge: DesignBadge,
     target_rows: Vec<DesignTargetRow>,
     hardware: &HardwareContacts,
-    expanded: &ExpandedViolationTargets,
+    expansion: DesignRowExpansion,
 ) {
     let checked = design.visible;
     let label = loaded_design_row_label(design);
+    // A design only gets a working disclosure chevron when it has a tree to reveal;
+    // clear/checking/hidden designs get a blank slot of the same width for alignment.
+    let has_tree = !target_rows.is_empty();
     let entry = commands
         .spawn((
             Node {
@@ -3023,65 +3113,82 @@ fn add_loaded_design_row(
         ))
         .insert(ChildOf(parent))
         .with_children(|p| {
-            p.spawn((
-                Button,
-                Node {
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: px(7.0),
-                    padding: UiRect::all(px(1.0)),
-                    ..default()
-                },
-                BackgroundColor(Color::NONE),
-            ))
-            .observe(on_action_click(Action::ToggleLoadedDesign(design.id)))
-            .with_children(|b| {
-                b.spawn((
-                    Node {
-                        width: px(13.0),
-                        height: px(13.0),
-                        flex_shrink: 0.0,
-                        border: UiRect::all(px(1.0)),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        border_radius: BorderRadius::all(px(3.0)),
-                        ..default()
-                    },
-                    BorderColor::all(LINE),
-                    BackgroundColor(CONTROL_BG),
-                ))
-                .with_children(|box_parent| {
-                    box_parent.spawn((
-                        Text::new("✓"),
-                        TextFont {
-                            font_size: 10.0,
-                            ..default()
-                        },
-                        TextColor(ACCENT),
+            // Header line: [disclosure chevron] [visibility checkbox + filename]. The
+            // chevron collapses/expands this design's whole tree; the checkbox+label
+            // button keeps owning the scene-visibility toggle. They are siblings (not
+            // nested), so each click routes only to its own observer.
+            p.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(DESIGN_HEADER_GAP),
+                ..default()
+            })
+            .with_children(|header| {
+                add_design_disclosure(header, design.id, has_tree, expansion.design_expanded);
+                header
+                    .spawn((
+                        Button,
                         Node {
-                            display: glyph_display(checked),
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(7.0),
+                            padding: UiRect::all(px(1.0)),
                             ..default()
                         },
-                    ));
-                });
-                b.spawn((
-                    Text::new(label),
-                    TextFont {
-                        font_size: 11.0,
-                        ..default()
-                    },
-                    TextColor(TXT),
-                    TextLayout {
-                        linebreak: LineBreak::AnyCharacter,
-                        ..default()
-                    },
-                ));
+                        BackgroundColor(Color::NONE),
+                    ))
+                    .observe(on_action_click(Action::ToggleLoadedDesign(design.id)))
+                    .with_children(|b| {
+                        b.spawn((
+                            Node {
+                                width: px(13.0),
+                                height: px(13.0),
+                                flex_shrink: 0.0,
+                                border: UiRect::all(px(1.0)),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                border_radius: BorderRadius::all(px(3.0)),
+                                ..default()
+                            },
+                            BorderColor::all(LINE),
+                            BackgroundColor(CONTROL_BG),
+                        ))
+                        .with_children(|box_parent| {
+                            box_parent.spawn((
+                                Text::new("✓"),
+                                TextFont {
+                                    font_size: 10.0,
+                                    ..default()
+                                },
+                                TextColor(ACCENT),
+                                Node {
+                                    display: glyph_display(checked),
+                                    ..default()
+                                },
+                            ));
+                        });
+                        b.spawn((
+                            Text::new(label),
+                            TextFont {
+                                font_size: 11.0,
+                                ..default()
+                            },
+                            TextColor(TXT),
+                            TextLayout {
+                                linebreak: LineBreak::AnyCharacter,
+                                ..default()
+                            },
+                        ));
+                    });
             });
+            // Summary badge line — stays visible even when the tree is collapsed, so a
+            // collapsed file still shows its worst-case verdict. Indented past the
+            // chevron slot so it sits under the filename.
             p.spawn(Node {
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 column_gap: px(7.0),
-                margin: UiRect::left(px(21.0)),
+                margin: UiRect::left(px(DESIGN_CHEVRON_W + DESIGN_HEADER_GAP)),
                 ..default()
             })
             .with_children(|status| {
@@ -3113,7 +3220,9 @@ fn add_loaded_design_row(
             });
         })
         .id();
-    if target_rows.is_empty() {
+    // Collapsed (the default) or nothing to disclose → header line only. The chevron
+    // (when there is a tree) already shows `▸`, inviting expansion.
+    if !has_tree || !expansion.design_expanded {
         return;
     }
     // The per-target breakdown is spawned after the entry closure so its expandable
@@ -3124,16 +3233,121 @@ fn add_loaded_design_row(
         .spawn(Node {
             flex_direction: FlexDirection::Column,
             row_gap: px(1.0),
-            margin: UiRect::left(px(21.0)),
+            margin: UiRect::left(px(DESIGN_CHEVRON_W + DESIGN_HEADER_GAP)),
             ..default()
         })
         .insert(ChildOf(entry))
         .id();
     for row in &target_rows {
-        let is_expanded = expanded.is_expanded(design.id, &row.target_key);
+        let is_expanded = expansion.targets.is_expanded(design.id, &row.target_key);
         add_design_target_row(commands, targets, design.id, row, is_expanded);
         if is_expanded {
             add_design_coil_child_rows(commands, targets, hardware, design.id, &row.target_key);
+        }
+    }
+}
+
+/// Spawn a loaded design's disclosure control at the head of its header line. When
+/// the design has a per-target tree, this is a bare `▸`/`▾` triangle (collapsed shows
+/// only the file, expanded reveals the tree) routed through
+/// [`Action::ToggleDesignExpanded`]. Deliberately *not* a bordered/filled box: the
+/// per-target-row hover idiom fills a rounded box with [`CONTROL_HOVER`], which beside
+/// the visibility checkbox reads as a second (broken) checkbox — so this control draws
+/// no box and signals hover by brightening the glyph instead (see
+/// [`on_design_chevron_hover_enter`]). A design with nothing to disclose
+/// (clear/checking/hidden) gets a same-width blank slot, so every filename lines up on
+/// one left edge. Width is fixed to [`DESIGN_CHEVRON_W`]; the badge line and tree
+/// indent past it by that width plus [`DESIGN_HEADER_GAP`].
+fn add_design_disclosure(
+    parent: &mut ChildSpawnerCommands,
+    design_id: LoadedDesignId,
+    has_tree: bool,
+    is_expanded: bool,
+) {
+    if !has_tree {
+        parent.spawn(Node {
+            width: px(DESIGN_CHEVRON_W),
+            flex_shrink: 0.0,
+            ..default()
+        });
+        return;
+    }
+    parent
+        .spawn((
+            Button,
+            // Transparent vertical padding grows the click target without drawing a
+            // box; no background or border, ever — the glyph is the whole control.
+            Node {
+                width: px(DESIGN_CHEVRON_W),
+                flex_shrink: 0.0,
+                padding: UiRect::axes(px(0.0), px(3.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+            DesignChevron,
+        ))
+        .observe(on_action_click(Action::ToggleDesignExpanded(design_id)))
+        .observe(on_design_chevron_hover_enter)
+        .observe(on_design_chevron_hover_leave)
+        .with_children(|c| {
+            c.spawn((
+                Text::new(if is_expanded { "▾" } else { "▸" }),
+                TextFont {
+                    font_size: 10.0,
+                    ..default()
+                },
+                TextColor(DIM),
+                // The glyph never intercepts picking: hover/click target is the button
+                // alone, so `Pointer` events land on (and re-target to) it directly.
+                Pickable::IGNORE,
+            ));
+        });
+}
+
+/// Marks a per-design disclosure triangle button so its hover observers can find and
+/// recolour the glyph. Kept distinct from [`ExpandableTargetRow`] because the
+/// triangle's hover affordance is a glyph brighten, not a background fill (a fill
+/// would read as a checkbox beside the visibility box).
+#[derive(Component, Debug, Clone, Copy)]
+struct DesignChevron;
+
+/// Brighten the disclosure triangle to [`TXT`] on hover. The observer sits on the
+/// chevron button; `Pointer<Over>.entity` is the button (the child glyph is
+/// `Pickable::IGNORE`, and `Pointer` re-targets to the observed entity anyway — see
+/// `tools/bevy_0.18_api_notes.md`), so the button's `Children` resolve the glyph.
+fn on_design_chevron_hover_enter(
+    ev: On<Pointer<Over>>,
+    chevrons: Query<&Children, With<DesignChevron>>,
+    text: Query<&mut TextColor>,
+) {
+    recolor_chevron_glyph(ev.entity, &chevrons, text, TXT);
+}
+
+/// Restore the disclosure triangle to its resting [`DIM`] when the pointer leaves.
+fn on_design_chevron_hover_leave(
+    ev: On<Pointer<Out>>,
+    chevrons: Query<&Children, With<DesignChevron>>,
+    text: Query<&mut TextColor>,
+) {
+    recolor_chevron_glyph(ev.entity, &chevrons, text, DIM);
+}
+
+/// Set the colour of the glyph child(ren) of `chevron` (a [`DesignChevron`] button).
+/// A no-op if the entity is not a chevron or carries no text child.
+fn recolor_chevron_glyph(
+    chevron: Entity,
+    chevrons: &Query<&Children, With<DesignChevron>>,
+    mut text: Query<&mut TextColor>,
+    color: Color,
+) {
+    let Ok(children) = chevrons.get(chevron) else {
+        return;
+    };
+    for child in children {
+        if let Ok(mut glyph) = text.get_mut(*child) {
+            glyph.0 = color;
         }
     }
 }
@@ -4194,6 +4408,66 @@ mod tests {
         // Toggling again collapses it.
         expanded.toggle(0, "vessel".to_string());
         assert!(!expanded.is_expanded(0, "vessel"));
+    }
+
+    #[test]
+    fn expanded_designs_default_collapsed_and_toggle_per_design() {
+        // Default-empty means every design opens collapsed ("files only"), matching
+        // the panel's compact default; the open-state survives row despawn/respawn
+        // because it lives in the resource, keyed per design.
+        let mut expanded = ExpandedDesigns::default();
+        assert!(!expanded.is_expanded(0));
+
+        expanded.toggle(0);
+        assert!(expanded.is_expanded(0));
+        // A different design is unaffected — the key is the design id alone.
+        assert!(!expanded.is_expanded(1));
+
+        // Toggling again collapses it back to files-only.
+        expanded.toggle(0);
+        assert!(!expanded.is_expanded(0));
+    }
+
+    #[test]
+    fn ui_plugin_overwrites_the_default_font_id_with_bundled_dejavu() {
+        // `TextFont { ..default() }` resolves to `AssetId::<Font>::default()`, where
+        // Bevy's `TextPlugin` registers its symbol-poor embedded font. The override in
+        // `UiPlugin::build` cures the tofu only by *displacing* whatever font occupies
+        // that id with the bundled DejaVu Sans — appending at a different id would not.
+        // So pre-seed the default id with a non-DejaVu sentinel (standing in for Bevy's
+        // embedded font), run `UiPlugin::build` over it (no `AssetPlugin`/IO needed —
+        // build touches no other resource), and assert the default-id asset is now
+        // DejaVu, by byte length (the embedded `FiraMono-subset.ttf` is a different,
+        // smaller file). Guards a wrong-id regression (the sentinel would survive),
+        // swapped/corrupt-asset (`build` runs `try_from_bytes(..).expect(..)`), and that
+        // the insert overwrites rather than appends. The orthogonal risk — a `build_app`
+        // plugin-order change letting `TextPlugin` re-register *after* `UiPlugin` — is
+        // covered by the `HBT_SMOKE` boot harness, which runs the real plugin list.
+        // (Glyph coverage of the codepoints drawn is verified out-of-band, fonttools.)
+        use bevy::asset::{AssetId, Assets};
+        use std::sync::Arc;
+        let mut fonts = Assets::<Font>::default();
+        fonts
+            .insert(
+                AssetId::<Font>::default(),
+                Font {
+                    data: Arc::new(vec![0u8]),
+                },
+            )
+            .expect("seed the default-id sentinel font");
+        let mut app = App::new();
+        app.insert_resource(fonts);
+        app.add_plugins(UiPlugin);
+        let installed = app
+            .world()
+            .resource::<Assets<Font>>()
+            .get(AssetId::<Font>::default())
+            .expect("UiPlugin must keep a font at the default id");
+        assert_eq!(
+            installed.data.len(),
+            include_bytes!("../assets/fonts/DejaVuSans.ttf").len(),
+            "UiPlugin must overwrite the default-id font with bundled DejaVu Sans"
+        );
     }
 
     #[test]
