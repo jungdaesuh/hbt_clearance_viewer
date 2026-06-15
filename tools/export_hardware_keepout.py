@@ -5,15 +5,17 @@
 """Export hardware keep-out point clouds for coil optimization.
 
 Samples dense point clouds over the static hardware a coil design must not
-touch (sensor arrays, solenoid mounts, REMC mounts) from ``hbt_assembly.glb``,
+touch (conducting shells, sensor arrays, solenoid/REMC mounts, limiter, and
+quartz spools) from ``hbt_assembly.glb``,
 in the same physical Z-up metre frame the coils and the viewer's contact check
 use. The output ``hardware_keepout.json`` feeds a simsopt
 ``CurveSurfaceDistance``-style hinge-squared penalty (clone with the surface
 quadrature replaced by these points).
 
 Deliberately excluded targets (recorded in the JSON):
-- vessel/shell: not included in this point-cloud optimizer proxy; promotion
-  must still run the swept-solid contact oracle that includes vessel/shell;
+- vessel: a large smooth torus (~21 m^2) steered in-loop by the analytic
+  CurveVesselEnvelopeKeepout term rather than sampled as points; promotion
+  must still run the swept-solid contact oracle that includes the vessel;
 - banana frame channel/collars: legacy mounting for the old coils, removed if
   new coils are installed;
 - frame pieces / sample parts: never contacted at any toroidal phase in the
@@ -56,6 +58,7 @@ from banana_opt import hardware_contracts as hardware_contracts  # noqa: E402
 
 # Keep-out groups: viewer Group label -> GLB node names.
 GROUPS = {
+    "shells": ["shells"],
     "sensors": ["sensors_PA", "sensors_TA"],
     "solenoid": ["mounts_HFS_sol", "mounts_LFS_sol"],
     "remc": ["remc_end_flange", "remc_mid_chamber", "remc_shaft_collars"],
@@ -64,9 +67,10 @@ GROUPS = {
     "quartz-spools-thick": ["quartz_spools_thick"],
 }
 EXCLUDED = {
-    "vessel/shell": (
-        "excluded from this point-cloud optimizer proxy; promotion must run the "
-        "swept-solid contact oracle that includes vessel/shell"
+    "vessel": (
+        "large smooth torus (~21 m^2, ~600k pts at 6 mm) steered in-loop by the "
+        "analytic CurveVesselEnvelopeKeepout term, not sampled here; promotion "
+        "still runs the swept-solid oracle that includes the vessel"
     ),
     "banana_frame_channel/banana_collars": "legacy mounting for the old coils",
     "frame_pieces/sample": "never contacted at any phase in hardware_phase_scan",
