@@ -82,6 +82,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const WITNESS_MARGIN_M: Real = 10.0;
 /// Positive coil↔hardware gap below this threshold is an amber near miss.
 pub const HARDWARE_NEAR_MISS_MM: f32 = 5.0;
+/// Maximum depth claimed for the non-watertight CAD vessel before treating the
+/// pseudo-normal walk as an open-surface artifact. Real HBT vessel contacts found
+/// by the direct all-vertex probe are below 3 mm; the bracket cross-section is
+/// the physical scale, while synthetic open sheets can run away by hundreds of mm.
+const OPEN_VESSEL_DEPTH_CAP_MM: f32 = 25.0;
 /// Maximum coil-surface vertices sampled when placing a marker for an
 /// intersecting coil↔hardware pair. Classification still uses exact parry
 /// surface queries; this only bounds diagnostic-marker placement cost.
@@ -187,11 +192,10 @@ pub struct ContactRegion {
     pub representative: [f32; 3],
     /// Deepest coil-vertex penetration into the target within the connected
     /// penetrating component this region bounds, in **millimetres** (≥ 0).
-    /// `None` when the target is **not a closed manifold**: the inside/outside
-    /// test the depth relies on is a containment predicate only on a closed
-    /// surface, so on an open target (the vessel's port rims, the thin
-    /// sample/sensor shells) a numeric depth is not trustworthy and is not
-    /// claimed — see [`region_depth_mm`].
+    /// `None` when the target's depth policy suppresses the number: generic
+    /// open surfaces are not containment volumes, and the non-watertight vessel
+    /// path also suppresses a bounded walk if it exceeds the vessel cap — see
+    /// [`region_depth_mm`].
     pub deepest_mm: Option<f32>,
 }
 
@@ -228,8 +232,8 @@ impl HardwareTargetContact {
 
     /// Largest [`ContactRegion::deepest_mm`] across this record's regions, in
     /// **millimetres**; `None` when no regions carry a trustworthy depth — i.e.
-    /// near misses (no regions) or a non-closed-manifold target (depth suppressed,
-    /// see [`ContactRegion::deepest_mm`]).
+    /// near misses (no regions), suppressed open surfaces, or a capped vessel walk
+    /// that exceeded the artifact bound (see [`ContactRegion::deepest_mm`]).
     pub fn deepest_mm(&self) -> Option<f32> {
         self.regions
             .iter()
@@ -244,8 +248,9 @@ impl HardwareTargetContact {
     /// perpendicular onto the entered face, so the figure is tight, but a non-convex
     /// target can present a concave wall nearer than the entry surface, so the same
     /// measurement can only under-state the true penetration. `false` when there is
-    /// no depth (a near miss, or depth suppressed on a non-watertight target): there
-    /// is nothing to qualify.
+    /// no depth (a near miss, or suppressed open-surface depth): there is nothing
+    /// to qualify. A bounded non-watertight vessel depth is non-convex by policy, so
+    /// this reports it as a lower bound.
     pub fn depth_is_lower_bound(&self) -> bool {
         self.deepest_mm().is_some() && !self.target_convex
     }
@@ -877,12 +882,13 @@ fn hardware_violations_from_trimeshes(
             let trimesh = oriented_target_trimesh(&target.mesh)
                 .unwrap_or_else(|e| panic!("hardware TriMesh for '{}': {e:?}", target.label));
             let watertight = is_closed_manifold(&trimesh);
+            let depth_policy = depth_policy_for_target(&target.key, watertight);
             let convex = watertight && is_convex(&trimesh);
             TargetShape {
                 key: target.key.clone(),
                 label: target.label.clone(),
                 trimesh,
-                watertight,
+                depth_policy,
                 convex,
             }
         })
@@ -928,7 +934,7 @@ fn hardware_target_contact(
     let target_key = target.key.as_str();
     let target_label = target.label.as_str();
     let hw = &target.trimesh;
-    let hw_watertight = target.watertight;
+    let depth_policy = target.depth_policy;
     let hw_convex = target.convex;
     // The near band is half-open `[0, near_threshold_mm)`: a gap *at* the
     // threshold is Clear. This matches `surface_contact`'s BVH margin, which
@@ -940,7 +946,7 @@ fn hardware_target_contact(
         return None;
     }
     let regions = if contact.overlapping {
-        contact_regions(coil_tm, hw, hw_watertight)
+        contact_regions(coil_tm, hw, depth_policy)
     } else {
         Vec::new()
     };
@@ -1004,7 +1010,7 @@ fn hardware_target_contact(
 fn contact_regions(
     coil_tm: &TriMesh,
     target_tm: &TriMesh,
-    target_watertight: bool,
+    depth_policy: DepthPolicy,
 ) -> Vec<ContactRegion> {
     assert!(
         target_tm.pseudo_normals_if_oriented().is_some(),
@@ -1049,13 +1055,7 @@ fn contact_regions(
         .iter()
         .map(|cluster| ContactRegion {
             representative: cluster_representative(coil_tm, cluster),
-            deepest_mm: region_depth_mm(
-                coil_tm,
-                target_tm,
-                cluster,
-                &tris_by_vertex,
-                target_watertight,
-            ),
+            deepest_mm: region_depth_mm(coil_tm, target_tm, cluster, &tris_by_vertex, depth_policy),
         })
         .collect()
 }
@@ -1102,7 +1102,8 @@ fn cluster_representative(coil_tm: &TriMesh, cluster: &[u32]) -> [f32; 3] {
 }
 
 /// Max penetration of the coil into the target for one region, in
-/// **millimetres** (≥ 0), or `None` when `target_watertight` is false.
+/// **millimetres** (≥ 0), or `None` when the target's [`DepthPolicy`] cannot
+/// support an honest number.
 ///
 /// On a closed manifold the walk is a breadth-first traversal from the region's
 /// triangles over coil vertex adjacency; every visited vertex is classified
@@ -1112,30 +1113,36 @@ fn cluster_representative(coil_tm: &TriMesh, cluster: &[u32]) -> [f32; 3] {
 /// region bounds and stops at its surface-crossing ring.
 ///
 /// That whole scheme rests on `is_inside` being a *containment* test, which the
-/// pseudo-normal sign is **only on a closed manifold**. On an open target it is
-/// just the local nearest-face winding sign: vertices on the far side of an open
-/// patch read as "inside", the walk never stops at the crossing ring, and the
-/// "depth" runs away to a far vertex's full surface distance (the empirically
-/// reproduced 0.5–0.85 m artifact on a zero-thickness plate). Rather than
-/// fabricate a number the geometry cannot support — and per the feature's stated
-/// non-goal of not claiming signed penetration depth from open/non-watertight
-/// meshes — this returns `None` for non-watertight targets; the overlap, gap,
-/// regions, and marker are unaffected. (Two remaining honest limits on watertight
-/// targets: vertex sampling under-reports slivers shallower than the coil
-/// tessellation; and the nearest-surface distance is the true penetration only on a
-/// **convex** target — on a non-convex one a concave wall can sit nearer than the
-/// entry surface, making the figure a lower bound, which the caller surfaces via
-/// [`HardwareTargetContact::depth_is_lower_bound`].)
+/// pseudo-normal sign is exact only on a closed manifold. On a generic open
+/// target it is just the local nearest-face winding sign: vertices on the far side
+/// of an open patch can read as "inside", the walk never stops at the crossing
+/// ring, and the "depth" runs away to a far vertex's full surface distance (the
+/// empirically reproduced 0.5–0.85 m artifact on a zero-thickness plate). Generic
+/// open targets therefore return `None`.
+///
+/// The production CAD vessel is a narrow exception: it is a nearly closed volume
+/// whose port rims make the mesh non-watertight, and direct all-vertex validation
+/// found only bounded millimetre-scale inside vertices. For that target this walk
+/// is allowed, but any visited inside vertex past the physical cap suppresses the
+/// whole region as the same open-sheet artifact. The overlap, gap, regions, and
+/// marker are unaffected either way. Two remaining honest limits still apply:
+/// vertex sampling under-reports slivers shallower than the coil tessellation; and
+/// the nearest-surface distance is the true penetration only on a **convex** target
+/// — on a non-convex one a concave wall can sit nearer than the entry surface,
+/// making the figure a lower bound, which the caller surfaces via
+/// [`HardwareTargetContact::depth_is_lower_bound`].
 fn region_depth_mm(
     coil_tm: &TriMesh,
     target_tm: &TriMesh,
     cluster: &[u32],
     tris_by_vertex: &[Vec<u32>],
-    target_watertight: bool,
+    depth_policy: DepthPolicy,
 ) -> Option<f32> {
-    if !target_watertight {
-        return None;
-    }
+    let cap_mm = match depth_policy {
+        DepthPolicy::ClosedManifold => None,
+        DepthPolicy::BoundedOpenVessel { cap_mm } => Some(cap_mm),
+        DepthPolicy::SuppressedOpenSurface => return None,
+    };
     let coil_vertices = coil_tm.vertices();
     let coil_indices = coil_tm.indices();
     let mut visited = vec![false; coil_vertices.len()];
@@ -1149,14 +1156,20 @@ fn region_depth_mm(
         }
     }
 
-    let mut deepest_m: f32 = 0.0;
+    let mut deepest_mm: f32 = 0.0;
     while let Some(vertex) = frontier.pop_front() {
         let point = coil_vertices[vertex as usize];
         let (projection, _) = target_tm.project_local_point_and_get_location(point, true);
         if !projection.is_inside {
             continue;
         }
-        deepest_m = deepest_m.max((point - projection.point).length());
+        let depth_mm = (point - projection.point).length() * M_TO_MM;
+        if let Some(max_depth_mm) = cap_mm {
+            if depth_mm > max_depth_mm {
+                return None;
+            }
+        }
+        deepest_mm = deepest_mm.max(depth_mm);
         for &tri_id in &tris_by_vertex[vertex as usize] {
             for &neighbour in &coil_indices[tri_id as usize] {
                 if !visited[neighbour as usize] {
@@ -1166,7 +1179,7 @@ fn region_depth_mm(
             }
         }
     }
-    Some(deepest_m * M_TO_MM)
+    Some(deepest_mm)
 }
 
 /// Whether `tm` is a closed 2-manifold: every undirected edge is shared by
@@ -1292,19 +1305,40 @@ impl UnionFind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DepthPolicy {
+    /// Closed manifold: pseudo-normal inside/outside is a true containment test.
+    ClosedManifold,
+    /// CAD vessel: non-watertight because of ports, but locally volumetric around
+    /// real contacts. Suppress instead of reporting if the walk exceeds the cap.
+    BoundedOpenVessel { cap_mm: f32 },
+    /// Generic open sheets/shells: never claim a numeric penetration depth.
+    SuppressedOpenSurface,
+}
+
+fn depth_policy_for_target(target_key: &str, watertight: bool) -> DepthPolicy {
+    if watertight {
+        DepthPolicy::ClosedManifold
+    } else if target_key == HardwareGroup::Vessel.key() {
+        DepthPolicy::BoundedOpenVessel {
+            cap_mm: OPEN_VESSEL_DEPTH_CAP_MM,
+        }
+    } else {
+        DepthPolicy::SuppressedOpenSurface
+    }
+}
+
 /// One static-hardware target with its parry [`TriMesh`] prebuilt.
 struct TargetShape {
     key: String,
     label: String,
     trimesh: TriMesh,
-    /// Closed-manifold check ([`is_closed_manifold`]), computed once at build:
-    /// gates whether a trustworthy penetration depth can be reported.
-    watertight: bool,
-    /// Convexity check ([`is_convex`]), computed once at build but **only when
-    /// `watertight`** (the predicate is O(faces × vertices); the open vessel is
-    /// large and never reports a depth anyway), so `convex` implies `watertight`.
-    /// Distinguishes an exact penetration depth (convex target) from a conservative
-    /// lower bound (non-convex target).
+    /// Build-time policy for when [`region_depth_mm`] may claim a number.
+    depth_policy: DepthPolicy,
+    /// Convexity check ([`is_convex`]), computed once at build but only for closed
+    /// manifolds (the predicate is O(faces × vertices); the open vessel is large
+    /// and its bounded depths are lower bounds). Distinguishes an exact penetration
+    /// depth from a conservative lower bound.
     convex: bool,
 }
 
@@ -1380,15 +1414,15 @@ impl MachineShapes {
                 }
             })?;
             let watertight = is_closed_manifold(&trimesh);
+            let depth_policy = depth_policy_for_target(&target.key, watertight);
             // Gate convexity on watertight: keeps the O(faces × vertices) test off the
-            // large open vessel, and a depth — the only thing convexity qualifies — is
-            // reported solely for watertight targets.
+            // large open vessel. Bounded open-vessel depths are always lower bounds.
             let convex = watertight && is_convex(&trimesh);
             Ok(TargetShape {
                 key: target.key.clone(),
                 label: target.label.clone(),
                 trimesh,
-                watertight,
+                depth_policy,
                 convex,
             })
         })

@@ -358,13 +358,48 @@ mod hardware_contact_probe {
 mod contact_region_probe {
     use hbt_clearance_core::{
         hardware_violations_with_coil_meshes, hardware_violations_with_threshold, tube, Coil,
-        CoilSet, HardwareSeverity, HardwareTarget, Mesh, Params,
+        CoilSet, HardwareGroup, HardwareSeverity, HardwareTarget, Mesh, Params,
     };
 
     use super::{cube, cuboid};
 
     fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
         ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    fn open_quad_plate() -> Mesh {
+        Mesh {
+            positions: vec![
+                [-1.0, -0.2, 0.0],
+                [1.0, -0.2, 0.0],
+                [1.0, 0.2, 0.0],
+                [-1.0, 0.2, 0.0],
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        }
+    }
+
+    fn cuboid_with_minus_x_port(origin: [f32; 3], size: [f32; 3]) -> Mesh {
+        let Mesh { positions, indices } = cuboid(origin, size);
+        let indices = indices
+            .chunks_exact(3)
+            .filter(|tri| {
+                tri.iter()
+                    .any(|&idx| positions[idx as usize][0] != origin[0])
+            })
+            .flat_map(|tri| tri.iter().copied())
+            .collect();
+        Mesh { positions, indices }
+    }
+
+    fn ring_piercing_plate() -> Vec<(String, Mesh)> {
+        let centerline: Vec<[f64; 3]> = (0..96)
+            .map(|k| {
+                let theta = k as f64 / 96.0 * std::f64::consts::TAU;
+                [0.5 * theta.cos(), 0.0, 0.5 * theta.sin()]
+            })
+            .collect();
+        vec![("json1:ring".to_string(), tube(&centerline, 0.05, 24))]
     }
 
     /// A closed tube ring piercing a thin plate twice must report exactly two
@@ -501,24 +536,10 @@ mod contact_region_probe {
     /// the production vessel (port rims, thin shells) actually is.
     #[test]
     fn open_target_hit_claims_no_depth_closed_target_does() {
-        let centerline: Vec<[f64; 3]> = (0..96)
-            .map(|k| {
-                let t = k as f64 / 96.0 * std::f64::consts::TAU;
-                [0.5 * t.cos(), 0.0, 0.5 * t.sin()]
-            })
-            .collect();
-        let ring = vec![("json1:ring".to_string(), tube(&centerline, 0.05, 24))];
+        let ring = ring_piercing_plate();
 
         // OPEN plate: a single z = 0 quad, 2 triangles, 4 boundary edges.
-        let open_plate = Mesh {
-            positions: vec![
-                [-1.0, -0.2, 0.0],
-                [1.0, -0.2, 0.0],
-                [1.0, 0.2, 0.0],
-                [-1.0, 0.2, 0.0],
-            ],
-            indices: vec![0, 1, 2, 0, 2, 3],
-        };
+        let open_plate = open_quad_plate();
         let report = hardware_violations_with_coil_meshes(
             &ring,
             &[HardwareTarget::new("plate", "Plate", open_plate)],
@@ -554,6 +575,72 @@ mod contact_region_probe {
             (depth - 5.0).abs() < 0.2,
             "closed plate pierce depth ≈ half-thickness (5 mm), got {depth} mm"
         );
+    }
+
+    /// The CAD vessel is non-watertight because of ports, but it is still a
+    /// volume around the bracket-wall contact. A missing far face must not suppress
+    /// the local wall penetration when the target is the vessel key.
+    #[test]
+    fn non_watertight_vessel_reports_bounded_lower_bound_depth() {
+        let coil_meshes = vec![("json1:probe".to_string(), cube([0.997, 0.4, 0.4], 0.02))];
+        let vessel_with_port = cuboid_with_minus_x_port([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let report = hardware_violations_with_coil_meshes(
+            &coil_meshes,
+            &[HardwareTarget::new(
+                HardwareGroup::Vessel.key(),
+                "Vacuum vessel",
+                vessel_with_port,
+            )],
+            5.0,
+        );
+
+        let record = &report[0].targets[0];
+        assert!(record.contact.overlapping);
+        assert!(
+            !record.target_convex,
+            "bounded non-watertight vessel depths are lower bounds"
+        );
+        let depth = record
+            .deepest_mm()
+            .expect("vessel wall penetration below the cap should be reported");
+        assert!(
+            (depth - 3.0).abs() < 0.05,
+            "expected the same local 3 mm wall penetration, got {depth} mm"
+        );
+        assert!(
+            record.depth_is_lower_bound(),
+            "non-watertight vessel depth must be qualified as a lower bound"
+        );
+    }
+
+    /// The vessel exception is capped: target-keying the synthetic open-sheet
+    /// failure as `vessel` must still suppress the runaway rather than report the
+    /// far vertex distance as a penetration depth.
+    #[test]
+    fn open_vessel_sheet_artifact_still_claims_no_depth() {
+        let ring = ring_piercing_plate();
+        let report = hardware_violations_with_coil_meshes(
+            &ring,
+            &[HardwareTarget::new(
+                HardwareGroup::Vessel.key(),
+                "Vacuum vessel",
+                open_quad_plate(),
+            )],
+            5.0,
+        );
+
+        let record = &report[0].targets[0];
+        assert!(
+            record.contact.overlapping,
+            "the ring pierces the open sheet"
+        );
+        assert!(!record.regions.is_empty(), "a hit still carries regions");
+        assert!(
+            record.regions.iter().all(|r| r.deepest_mm.is_none()),
+            "open-sheet runaway must be suppressed even under the vessel key: {:?}",
+            record.regions
+        );
+        assert_eq!(record.deepest_mm(), None);
     }
 
     /// The depth a hit reports is qualified by the target's convexity (`is_convex`,
