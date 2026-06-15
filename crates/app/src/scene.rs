@@ -632,6 +632,10 @@ pub struct ViolationMarker {
     /// stands on — a hit that crosses a surface twice gets one marker per region.
     /// `0` for near-misses and region-less contacts (their single witness marker).
     pub region: usize,
+    /// Contact gap in millimetres. Hit markers carry `0`; near-miss markers carry
+    /// their positive gap. The read-through gizmo sphere uses this to match the
+    /// pickable mesh marker's colour and radius without re-reading the report.
+    pub gap_mm: f32,
 }
 
 /// Number of discrete steps the continuous gap ramp is quantised into for asset
@@ -802,6 +806,7 @@ fn respawn_violation_markers(
                         coil: violation.coil.clone(),
                         target_key,
                         region: 0,
+                        gap_mm: target.contact.gap_mm,
                     },
                 ));
                 continue;
@@ -815,6 +820,7 @@ fn respawn_violation_markers(
                         coil: violation.coil.clone(),
                         target_key,
                         region: region_index,
+                        gap_mm: target.contact.gap_mm,
                     },
                 ));
             }
@@ -851,18 +857,26 @@ fn coil_region_color() -> Color {
 }
 
 /// Per-frame gizmo callout: for each spawned violation marker, trace the nearest
-/// span of its coil's centerline (the "you are here on the coil" cue). Reads the
-/// marker *entities* (SSOT for which violations are shown and where), so it stays in
+/// span of its coil's centerline (the "you are here on the coil" cue) and redraw a
+/// matching wire sphere in the read-through gizmo layer. The pickable mesh sphere
+/// remains the click target, while the gizmo sphere stays visible when the marker
+/// sits on or just inside the translucent vessel surface. Reads the marker
+/// *entities* (SSOT for which violations are shown and where), so it stays in
 /// lockstep with the near-miss gate and the despawn-respawn without re-deriving the
 /// contact set.
 fn draw_nearest_coil_regions(
     markers: Query<(&ViolationMarker, &Transform)>,
     coils: Res<Coils>,
-    // The `AidGizmos` group (negative `depth_bias`) so the region trace reads through
-    // the translucent vessel alongside the marker it annotates.
+    // The `AidGizmos` group (negative `depth_bias`) so the pinpoint + region trace
+    // read through the translucent vessel alongside the marker they annotate.
     mut gizmos: Gizmos<AidGizmos>,
 ) {
     for (marker, transform) in &markers {
+        gizmos.sphere(
+            transform.translation,
+            gap_marker_radius(marker.gap_mm),
+            gap_ramp_color(marker.gap_mm),
+        );
         let Some(coil) = coils.0.iter().find(|coil| coil.id == marker.coil) else {
             continue;
         };
@@ -955,7 +969,10 @@ impl MeshAccum {
     /// indices. Meshes lacking `Float32x3` positions are skipped. Bevy's glTF
     /// loader emits these GLB surfaces as NON-indexed `TriangleList`s (positions
     /// only, no index buffer), so when `indices()` is absent we synthesize the
-    /// implicit run `0,1,2,…` (every 3 consecutive vertices = one triangle).
+    /// implicit run `0,1,2,…` (every 3 consecutive vertices = one triangle). The
+    /// shared-vertex topology the GLB stored is then rebuilt in [`Self::into_mesh`]
+    /// by welding coincident positions — the core's closed-manifold test (and the
+    /// penetration depth it gates) needs shared vertices, not one corner each.
     fn add(&mut self, mesh: &Mesh, transform: &Transform) {
         let Some(positions) = mesh
             .attribute(Mesh::ATTRIBUTE_POSITION)
@@ -984,10 +1001,39 @@ impl MeshAccum {
         if self.indices.is_empty() {
             return None;
         }
-        Some(geom::Mesh {
-            positions: self.positions,
-            indices: self.indices,
+        Some(weld_coincident_vertices(self.positions, &self.indices))
+    }
+}
+
+/// Rebuild shared-vertex topology by merging bitwise-coincident positions into
+/// one vertex and remapping the index stream. Bevy's glTF loader de-indexes each
+/// surface to one position per triangle corner; left as-is, no two triangles
+/// share a vertex, every edge is a boundary edge, and
+/// [`hbt_clearance_core`]'s closed-manifold test rejects the mesh — which
+/// silently suppresses the penetration-depth report for the watertight hardware
+/// targets (quartz spools, limiter, sensor shells). Every duplicate of a GLB
+/// shared vertex carries identical position bits (one node transform applied
+/// uniformly), so a bitwise weld reconstructs exactly the GLB's indexing.
+/// Geometry is unchanged — same triangles, fewer vertices; degenerate or
+/// genuinely-open surfaces (the vessel's port rims) stay open, as they should.
+fn weld_coincident_vertices(positions: Vec<[f32; 3]>, indices: &[u32]) -> geom::Mesh {
+    let mut vertex_for_position: HashMap<[u32; 3], u32> = HashMap::with_capacity(positions.len());
+    let mut welded: Vec<[f32; 3]> = Vec::new();
+    let remapped = indices
+        .iter()
+        .map(|&old| {
+            let p = positions[old as usize];
+            let key = [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
+            *vertex_for_position.entry(key).or_insert_with(|| {
+                let id = welded.len() as u32;
+                welded.push(p);
+                id
+            })
         })
+        .collect();
+    geom::Mesh {
+        positions: welded,
+        indices: remapped,
     }
 }
 
@@ -1020,6 +1066,143 @@ mod tests {
         );
     }
 
+    #[test]
+    fn vessel_hit_spawns_marker_with_gap_for_read_through_pinpoint() {
+        let target = hbt_clearance_core::HardwareTargetContact {
+            target_key: "vessel".to_string(),
+            target_label: "Vacuum vessel".to_string(),
+            contact: hbt_clearance_core::Contact {
+                gap_mm: 0.0,
+                witness: None,
+                overlapping: true,
+            },
+            severity: HardwareSeverity::Hit,
+            marker: Some(hbt_clearance_core::Witness {
+                on_a: [0.4, 0.2, 0.1],
+                on_b: [0.6, 0.4, 0.3],
+            }),
+            regions: Vec::new(),
+            target_convex: true,
+        };
+        let hardware = HardwareContacts(Some(vec![HardwareViolation {
+            coil: "banana_001".to_string(),
+            targets: vec![target],
+        }]));
+        let coils = Coils(CoilSet::from_coils(vec![Coil {
+            id: "banana_001".to_string(),
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        }]));
+
+        let mut app = App::new();
+        app.init_resource::<ViolationMarkerAssets>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .insert_resource(hardware)
+            .insert_resource(coils)
+            .insert_resource(ViolationFilter::default())
+            .add_systems(Update, respawn_violation_markers);
+        app.update();
+
+        let world = app.world_mut();
+        let mut query = world.query::<(&ViolationMarker, &Transform)>();
+        let markers: Vec<_> = query.iter(world).collect();
+        assert_eq!(markers.len(), 1, "vessel hit should create one marker");
+        let (marker, transform) = markers[0];
+        assert_eq!(marker.coil, "banana_001");
+        assert_eq!(marker.target_key, "vessel");
+        assert_eq!(marker.region, 0);
+        assert_eq!(marker.gap_mm, 0.0);
+        assert_eq!(
+            transform.translation,
+            zup_to_render([0.5, 0.3, 0.2]),
+            "region-less vessel hit marker should sit at the witness midpoint"
+        );
+    }
+
+    #[test]
+    fn multi_region_hit_fans_out_one_marker_per_region() {
+        use hbt_clearance_core::{Contact, ContactRegion, HardwareTargetContact, Witness};
+        // A coil surface crossing a target in two disjoint patches (the enter and
+        // exit faces of a thick wall) yields two contact regions. The respawn must
+        // place ONE marker per region — at that region's representative, tagged with
+        // its index — not a single witness marker. Exercises the regions-iteration
+        // branch the region-less test above does not.
+        let target = HardwareTargetContact {
+            target_key: "vessel".to_string(),
+            target_label: "Vacuum vessel".to_string(),
+            contact: Contact {
+                gap_mm: 0.0,
+                witness: None,
+                overlapping: true,
+            },
+            severity: HardwareSeverity::Hit,
+            // A hit with regions still carries a witness marker (the spawn gate
+            // requires one); the placement comes from each region's representative,
+            // not this point.
+            marker: Some(Witness {
+                on_a: [0.0, 0.0, 0.0],
+                on_b: [0.0, 0.0, 0.0],
+            }),
+            regions: vec![
+                ContactRegion {
+                    representative: [0.10, 0.20, 0.30],
+                    deepest_mm: None,
+                },
+                ContactRegion {
+                    representative: [0.40, 0.50, 0.60],
+                    deepest_mm: None,
+                },
+            ],
+            target_convex: true,
+        };
+        let hardware = HardwareContacts(Some(vec![HardwareViolation {
+            coil: "banana_001".to_string(),
+            targets: vec![target],
+        }]));
+        let coils = Coils(CoilSet::from_coils(vec![Coil {
+            id: "banana_001".to_string(),
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        }]));
+
+        let mut app = App::new();
+        app.init_resource::<ViolationMarkerAssets>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .insert_resource(hardware)
+            .insert_resource(coils)
+            .insert_resource(ViolationFilter::default())
+            .add_systems(Update, respawn_violation_markers);
+        app.update();
+
+        let world = app.world_mut();
+        let mut query = world.query::<(&ViolationMarker, &Transform)>();
+        let mut markers: Vec<_> = query.iter(world).collect();
+        assert_eq!(
+            markers.len(),
+            2,
+            "a two-region hit must fan out to two markers"
+        );
+        // ECS iteration order is unspecified; sort by region for a stable assertion.
+        markers.sort_by_key(|(marker, _)| marker.region);
+        for (marker, _) in &markers {
+            assert_eq!(marker.coil, "banana_001");
+            assert_eq!(marker.target_key, "vessel");
+            assert_eq!(marker.gap_mm, 0.0);
+        }
+        assert_eq!(markers[0].0.region, 0);
+        assert_eq!(markers[1].0.region, 1);
+        assert_eq!(
+            markers[0].1.translation,
+            zup_to_render([0.10, 0.20, 0.30]),
+            "region 0 marker sits at region 0's representative"
+        );
+        assert_eq!(
+            markers[1].1.translation,
+            zup_to_render([0.40, 0.50, 0.60]),
+            "region 1 marker sits at region 1's representative"
+        );
+    }
+
     /// A one-coil report whose only target overlaps the sensor arrays.
     fn report_with_sensor_hit() -> HardwareContacts {
         use hbt_clearance_core::{Contact, HardwareTargetContact};
@@ -1036,6 +1219,7 @@ mod tests {
                 severity: HardwareSeverity::Hit,
                 marker: None,
                 regions: Vec::new(),
+                target_convex: true,
             }],
         }]))
     }
@@ -1336,6 +1520,7 @@ mod tests {
             severity: HardwareSeverity::Hit,
             marker: None,
             regions: Vec::new(),
+            target_convex: true,
         };
         let hardware = HardwareContacts(Some(vec![HardwareViolation {
             coil: "json2:banana_001".to_string(),
@@ -1409,6 +1594,58 @@ mod tests {
                 "bucket midpoint round-trips"
             );
         }
+    }
+
+    /// Whether every undirected edge is shared by exactly two triangles — the
+    /// closed-manifold predicate `hbt_clearance_core` gates penetration depth on.
+    fn is_closed_manifold(indices: &[u32]) -> bool {
+        let mut incidence: HashMap<(u32, u32), u32> = HashMap::new();
+        for face in indices.chunks_exact(3) {
+            for k in 0..3 {
+                let (a, b) = (face[k], face[(k + 1) % 3]);
+                *incidence
+                    .entry(if a < b { (a, b) } else { (b, a) })
+                    .or_insert(0) += 1;
+            }
+        }
+        !incidence.is_empty() && incidence.values().all(|&count| count == 2)
+    }
+
+    /// The harvest's central failure mode: Bevy hands us a de-indexed surface (one
+    /// position per triangle corner, no shared vertices), which reads as fully
+    /// open. Welding must reconstruct the shared-vertex topology so the closed
+    /// cube is recognised as a closed manifold — the gate the depth report needs.
+    #[test]
+    fn weld_recovers_closed_manifold_from_deindexed_surface() {
+        let indexed = cube_mesh([0.0, 0.0, 0.0], 0.5);
+        // Simulate Bevy's non-indexed TriangleList: expand to one vertex per corner.
+        let deindexed_positions: Vec<[f32; 3]> = indexed
+            .indices
+            .iter()
+            .map(|&i| indexed.positions[i as usize])
+            .collect();
+        let deindexed_indices: Vec<u32> = (0..deindexed_positions.len() as u32).collect();
+        assert_eq!(deindexed_positions.len(), 36, "12 triangles × 3 corners");
+        assert!(
+            !is_closed_manifold(&deindexed_indices),
+            "de-indexed surface shares no vertices, so it must read as open"
+        );
+
+        let welded = weld_coincident_vertices(deindexed_positions, &deindexed_indices);
+        assert_eq!(
+            welded.positions.len(),
+            8,
+            "a cube welds back to its 8 corners"
+        );
+        assert_eq!(
+            welded.indices.len(),
+            36,
+            "triangles are preserved, only re-indexed"
+        );
+        assert!(
+            is_closed_manifold(&welded.indices),
+            "welding must restore the closed-manifold topology depth relies on"
+        );
     }
 
     fn cube_mesh(center: [f32; 3], half: f32) -> geom::Mesh {

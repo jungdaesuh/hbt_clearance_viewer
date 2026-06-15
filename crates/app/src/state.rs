@@ -1055,6 +1055,7 @@ mod tests {
                     severity: HardwareSeverity::Near,
                     marker: None,
                     regions: Vec::new(),
+                    target_convex: true,
                 }],
                 HardwareSeverity::Hit => vec![hbt_clearance_core::HardwareTargetContact {
                     target_key: "vessel".to_string(),
@@ -1067,6 +1068,7 @@ mod tests {
                     severity: HardwareSeverity::Hit,
                     marker: None,
                     regions: Vec::new(),
+                    target_convex: true,
                 }],
             },
         };
@@ -1123,6 +1125,7 @@ mod tests {
             },
             marker: None,
             regions: Vec::new(),
+            target_convex: true,
         };
         // banana_003 overlaps sensors (and is near remc); banana_002 is near vessel
         // only; banana_005 is clear.

@@ -269,12 +269,17 @@ mod hardware_contact_probe {
     /// accessors that the app consumes (only the legacy boolean API tested them).
     #[test]
     fn production_near_miss_cutoff_is_five_mm_and_clear_path_accessors() {
-        let target = vec![HardwareTarget::new("cube", "Cube", cube([0.0, 0.0, 0.0], 1.0))];
+        let target = vec![HardwareTarget::new(
+            "cube",
+            "Cube",
+            cube([0.0, 0.0, 0.0], 1.0),
+        )];
         // 20 mm coil cubes facing the target's x = 1 m face at known gaps.
         let near = vec![("coil:near".to_string(), cube([1.004, 0.4, 0.4], 0.02))]; // 4 mm
         let clear = vec![("coil:clear".to_string(), cube([1.006, 0.4, 0.4], 0.02))]; // 6 mm
 
-        let near_report = hardware_violations_with_coil_meshes(&near, &target, HARDWARE_NEAR_MISS_MM);
+        let near_report =
+            hardware_violations_with_coil_meshes(&near, &target, HARDWARE_NEAR_MISS_MM);
         assert_eq!(near_report.len(), 1);
         assert_eq!(near_report[0].severity(), HardwareSeverity::Near);
         assert_eq!(near_report[0].targets.len(), 1);
@@ -287,10 +292,14 @@ mod hardware_contact_probe {
         );
         assert!(rec.marker.is_some());
 
-        let clear_report = hardware_violations_with_coil_meshes(&clear, &target, HARDWARE_NEAR_MISS_MM);
+        let clear_report =
+            hardware_violations_with_coil_meshes(&clear, &target, HARDWARE_NEAR_MISS_MM);
         assert_eq!(clear_report.len(), 1);
         let coil = &clear_report[0];
-        assert!(coil.targets.is_empty(), "a 6 mm gap is past the 5 mm cutoff → Clear");
+        assert!(
+            coil.targets.is_empty(),
+            "a 6 mm gap is past the 5 mm cutoff → Clear"
+        );
         assert_eq!(coil.severity(), HardwareSeverity::Clear);
         assert!(!coil.overlapping());
         assert_eq!(coil.worst_gap_mm(), None);
@@ -445,7 +454,9 @@ mod contact_region_probe {
             "one overlap slab must yield one region, got {:?}",
             record.regions
         );
-        let depth = record.deepest_mm().expect("closed cube target → trustworthy depth");
+        let depth = record
+            .deepest_mm()
+            .expect("closed cube target → trustworthy depth");
         assert!(
             (depth - 3.0).abs() < 0.05,
             "expected ~3 mm penetration, got {depth} mm"
@@ -514,7 +525,10 @@ mod contact_region_probe {
             5.0,
         );
         let record = &report[0].targets[0];
-        assert!(record.contact.overlapping, "the ring pierces the plate → Hit");
+        assert!(
+            record.contact.overlapping,
+            "the ring pierces the plate → Hit"
+        );
         assert!(!record.regions.is_empty(), "a hit carries regions");
         assert!(
             record.regions.iter().all(|r| r.deepest_mm.is_none()),
@@ -539,6 +553,115 @@ mod contact_region_probe {
         assert!(
             (depth - 5.0).abs() < 0.2,
             "closed plate pierce depth ≈ half-thickness (5 mm), got {depth} mm"
+        );
+    }
+
+    /// The depth a hit reports is qualified by the target's convexity (`is_convex`,
+    /// run at build on watertight targets): exact on a convex target, a conservative
+    /// lower bound on a non-convex one. The SAME overlapping coil slab — identical
+    /// contact, identical depth — against a convex cube vs a non-convex target (two
+    /// disjoint cubes, each closed so the union is still watertight): both report a
+    /// real depth, but only the non-convex target flags it a lower bound.
+    #[test]
+    fn hit_depth_is_exact_on_a_convex_target_and_a_lower_bound_on_a_nonconvex_one() {
+        let coil_meshes = vec![("json1:probe".to_string(), cube([0.997, 0.4, 0.4], 0.02))];
+
+        let convex_report = hardware_violations_with_coil_meshes(
+            &coil_meshes,
+            &[HardwareTarget::new(
+                "cube",
+                "Cube",
+                cube([0.0, 0.0, 0.0], 1.0),
+            )],
+            5.0,
+        );
+        let convex = &convex_report[0].targets[0];
+        assert!(convex.target_convex, "a single cube is convex");
+        assert!(
+            convex.deepest_mm().is_some(),
+            "closed convex target → trustworthy depth"
+        );
+        assert!(
+            !convex.depth_is_lower_bound(),
+            "a convex target's depth is exact, not a lower bound"
+        );
+
+        // Same near cube + a second cube a clear gap away, in one mesh buffer. The
+        // coil still overlaps only the near cube (identical contact), but the target
+        // is non-convex as a whole, so the identical depth becomes a lower bound.
+        let near = cube([0.0, 0.0, 0.0], 1.0);
+        let far = cube([5.0, 0.0, 0.0], 1.0);
+        let base = near.positions.len() as u32;
+        let split = Mesh {
+            positions: near
+                .positions
+                .iter()
+                .chain(&far.positions)
+                .copied()
+                .collect(),
+            indices: near
+                .indices
+                .iter()
+                .copied()
+                .chain(far.indices.iter().map(|&i| i + base))
+                .collect(),
+        };
+        let nonconvex_report = hardware_violations_with_coil_meshes(
+            &coil_meshes,
+            &[HardwareTarget::new("split", "Split", split)],
+            5.0,
+        );
+        let nonconvex = &nonconvex_report[0].targets[0];
+        assert!(
+            !nonconvex.target_convex,
+            "two disjoint cubes are not convex as a whole"
+        );
+        assert!(
+            nonconvex.deepest_mm().is_some(),
+            "each cube is closed → target watertight → depth still reported"
+        );
+        assert!(
+            nonconvex.depth_is_lower_bound(),
+            "a non-convex target's depth is a conservative lower bound"
+        );
+    }
+
+    /// A CONNECTED concave part — a cube with one corner dented inward — driven
+    /// through the real report path. The other depth tests use only convex targets;
+    /// this proves `region_depth_mm`'s pseudo-normal containment + nearest-surface
+    /// walk still yields a trustworthy depth on a non-convex closed manifold, and
+    /// that the engine flags it a lower bound. The coil pierces the **un-dented**
+    /// `x = 0` face (the dent is at the far `[1,1,1]` corner), so the depth there is
+    /// the same analytic 3 mm as the convex case — the point is the concave solid
+    /// flowing through `oriented_target_trimesh → is_convex → region_depth_mm`.
+    #[test]
+    fn connected_concave_target_reports_a_real_depth_flagged_as_a_lower_bound() {
+        let coil_meshes = vec![("json1:probe".to_string(), cube([-0.017, 0.4, 0.4], 0.02))];
+        let mut dimpled = cube([0.0, 0.0, 0.0], 1.0);
+        // Pull the [1,1,1] corner (vertex 6) inward → a reflex vertex, non-convex.
+        dimpled.positions[6] = [0.8, 0.8, 0.8];
+
+        let report = hardware_violations_with_coil_meshes(
+            &coil_meshes,
+            &[HardwareTarget::new("dimpled", "Dimpled cube", dimpled)],
+            5.0,
+        );
+        let record = &report[0].targets[0];
+        assert!(
+            record.contact.overlapping,
+            "the coil pierces the dimpled cube"
+        );
+        assert!(!record.target_convex, "a dented cube is not convex");
+        let depth = record
+            .deepest_mm()
+            .expect("a closed (watertight) concave target still reports a depth");
+        assert!(
+            (depth - 3.0).abs() < 0.05,
+            "depth at the un-dented face equals the convex 3 mm, got {depth} mm"
+        );
+        assert!(
+            record.depth_is_lower_bound(),
+            "a non-convex target's depth is flagged a lower bound"
         );
     }
 }
@@ -861,7 +984,10 @@ fn banana_step_overlay_asset_has_registered_nodes() {
     names.sort();
     let mut expected: Vec<_> = (1..=10).map(|i| format!("banana_coil_{i}")).collect();
     expected.sort();
-    assert_eq!(names, expected, "CAD banana GLB must expose the 10 banana_coil_* nodes");
+    assert_eq!(
+        names, expected,
+        "CAD banana GLB must expose the 10 banana_coil_* nodes"
+    );
 
     let triangle_count: usize = document
         .meshes()
@@ -964,8 +1090,7 @@ fn assembly_nodes_cover_full_step_extent() {
         ("quartz_spools_thick", [2.3936, 0.2741, 0.5334]),
         ("umbilic", [1.8445, 1.8843, 0.3027]),
     ];
-    let (document, buffers, _images) =
-        gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
+    let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
     for (node, expected) in EXPECTED_SPAN_M {
         let mesh = extract_meshes(&document, &buffers, &[node]);
         let (lo, hi) = bbox_extent(&mesh.positions);
@@ -1579,7 +1704,11 @@ fn engine_overlap_is_wired_to_exact_geometry_not_parry() {
 
     // The engine must detect it anyway.
     let coil_meshes = vec![("coil-001".to_string(), one_tri(coil_tri))];
-    let hardware = vec![HardwareTarget::new("vessel", "Vacuum vessel", one_tri(target_tri))];
+    let hardware = vec![HardwareTarget::new(
+        "vessel",
+        "Vacuum vessel",
+        one_tri(target_tri),
+    )];
     let report =
         hbt_clearance_core::hardware_violations_with_coil_meshes(&coil_meshes, &hardware, 5.0);
 
