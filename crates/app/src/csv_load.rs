@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use crate::coils::to_bevy_mesh;
 use crate::materials::{clip_material, ClipMaterial};
 use crate::state::{
-    AppParams, Coils, CoilsChanged, DesignLoadSeverity, DesignLoadStatus, Group,
+    AppParams, CoilSolidTag, Coils, CoilsChanged, DesignLoadSeverity, DesignLoadStatus, Group,
     LoadedDesignEntityTag, LoadedDesignId, LoadedDesignInfo, LoadedJsonDesigns, MachineRoot,
     PartLabel,
 };
@@ -617,6 +617,11 @@ fn spawn_generated_meshes(
                 Mesh3d(handle),
                 MeshMaterial3d(material),
                 LoadedDesignEntityTag { design_id },
+                CoilSolidTag {
+                    mesh_id: rendered.id.clone(),
+                    design_id: Some(design_id),
+                    fallback_group: Group::GeneratedCoil,
+                },
                 PartLabel(rendered.id.clone()),
                 Visibility::Inherited,
                 ChildOf(root),
@@ -966,7 +971,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_design_solids_keep_default_cyan_material() {
+    fn generated_design_solids_spawn_with_default_generated_material() {
         let artifact_path = write_temp_design(BOOZER_ARTIFACT);
         let mut app = drop_test_app();
         let window = app.world_mut().spawn_empty().id();
@@ -982,7 +987,7 @@ mod tests {
         let (color, emissive) = solid_look(&app, solid);
         assert_eq!(
             color, default_material.base_color,
-            "generated solids keep their normal cyan; violations are local gizmo overlays"
+            "spawned generated solids start from the normal material before the color plugin pass"
         );
         assert_eq!(emissive, default_material.emissive);
 

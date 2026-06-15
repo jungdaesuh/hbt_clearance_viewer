@@ -7,11 +7,10 @@
 //! per-group in code (the asset carries no materials). Colours are sRGB hex.
 
 use bevy::prelude::*;
-#[cfg(test)]
-use hbt_clearance_core::parse_coil_csv;
 use hbt_clearance_core::{
-    compute, geom, CadDeviationError, CadDeviationReport, ClearanceReport, Coil, CoilSet,
-    HardwareGroup, HardwareSeverity, HardwareViolation, InterferenceReport, MachineShapes, Params,
+    compute, geom, parse_coil_csv, CadDeviationError, CadDeviationReport, ClearanceReport, Coil,
+    CoilSet, HardwareGroup, HardwareSeverity, HardwareViolation, InterferenceReport, MachineShapes,
+    Params,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -23,9 +22,8 @@ pub struct StatePlugin;
 
 impl Plugin for StatePlugin {
     fn build(&self, app: &mut App) {
-        let params = AppParams(Params::default());
-        let coils = Coils(CoilSet::default());
-        let clearance = Clearance(compute(&coils.0, &params.0));
+        let (params, coils, clearance) = default_dataset();
+        let coil_count = coils.len();
         app.add_message::<CoilsChanged>()
             .init_resource::<ViewMode>()
             .init_resource::<ColorMode>()
@@ -39,24 +37,22 @@ impl Plugin for StatePlugin {
             .init_resource::<LoadedJsonDesigns>()
             .insert_resource(CadOverlayInfo::from_contract())
             .insert_resource(DesignLoadStatus::default())
-            .insert_resource(LoadedDesignInfo::none())
-            .insert_resource(params)
-            .insert_resource(coils)
-            .insert_resource(clearance);
+            .insert_resource(LoadedDesignInfo::bundled_default(coil_count))
+            .insert_resource(AppParams(params))
+            .insert_resource(Coils(coils))
+            .insert_resource(Clearance(clearance));
     }
 }
 
 /// Bundled `sample_coils.csv`, parsed + its metadata overlaid onto `Params`, with
 /// the analytic clearance precomputed. Inlined at compile time so the default
 /// dataset is always available without a runtime asset round-trip.
-#[cfg(test)]
 const SAMPLE_CSV: &str = include_str!("../../../assets/sample_coils.csv");
 const FRAME_CONTRACT: &str = include_str!("../assets/frame_contract.json");
 
 /// Parse the bundled CSV, overlay its metadata, and compute the analytic report.
 /// A malformed bundle is a build-time invariant (the file ships with the crate),
 /// so a parse failure here is a programmer error and `expect` is the honest signal.
-#[cfg(test)]
 fn default_dataset() -> (Params, CoilSet, ClearanceReport) {
     let parsed = parse_coil_csv(SAMPLE_CSV).expect("bundled sample_coils.csv must parse");
     let mut params = Params::default();
@@ -92,6 +88,15 @@ pub struct CoilTag {
 /// fallback).
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct PartLabel(pub String);
+
+/// Per-coil solid overlay, keyed by its raw mesh/node id and optional loaded
+/// design id. The color pass maps this back to the matching scene coil.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct CoilSolidTag {
+    pub mesh_id: String,
+    pub design_id: Option<LoadedDesignId>,
+    pub fallback_group: Group,
+}
 
 /// The Z-up→Y-up root the machine + coils are parented under (`rotation.x = -π/2`),
 /// so the Y-up orbit camera frames the Z-up physical geometry correctly.
@@ -210,12 +215,18 @@ pub struct LoadedDesignInfo {
 pub const BUNDLED_DEFAULT_SOURCE_NAME: &str = "Bundled sample_coils.csv (default)";
 
 impl LoadedDesignInfo {
-    /// The boot / no-design-loaded state: the bundled sample dataset is showing.
+    /// No loaded external design; callers that do not own startup coil state use
+    /// a zero count while still naming the bundled default as the visible source.
     pub fn none() -> Self {
+        Self::bundled_default(0)
+    }
+
+    /// The boot state after the bundled sample dataset has been inserted.
+    pub fn bundled_default(coil_count: usize) -> Self {
         Self {
             source_name: BUNDLED_DEFAULT_SOURCE_NAME.to_string(),
             source_kind: "bundled_default".to_string(),
-            coil_count: 0,
+            coil_count,
             mesh_triangle_count: 0,
             contract_family: None,
             source_object_class: None,
@@ -358,6 +369,23 @@ pub fn trailing_number(id: &str) -> Option<u64> {
         return None;
     }
     id[id.len() - digits..].parse().ok()
+}
+
+/// Scene coil id corresponding to a solid overlay's numeric suffix. When a
+/// solid belongs to a loaded design, only that design's scene-prefixed coils can
+/// match; built-in solids match the currently visible coil with the same suffix.
+pub fn coil_id_for_solid<'a>(coils: &'a CoilSet, solid: &CoilSolidTag) -> Option<&'a str> {
+    let solid_number = trailing_number(&solid.mesh_id)?;
+    coils
+        .iter()
+        .find(|coil| {
+            trailing_number(&coil.id) == Some(solid_number)
+                && match solid.design_id {
+                    Some(design_id) => design_id_of_scene_coil(&coil.id) == Some(design_id),
+                    None => true,
+                }
+        })
+        .map(|coil| coil.id.as_str())
 }
 
 /// Rollup of one loaded design's hardware status in the latest report.
@@ -1039,6 +1067,46 @@ mod tests {
     }
 
     #[test]
+    fn coil_solid_identity_uses_design_scope_when_present() {
+        let coils = CoilSet::from_coils(vec![
+            Coil {
+                id: scene_coil_id(0, "banana_001"),
+                points: Vec::new(),
+            },
+            Coil {
+                id: scene_coil_id(1, "banana_001"),
+                points: Vec::new(),
+            },
+            Coil {
+                id: "2".to_string(),
+                points: Vec::new(),
+            },
+        ]);
+
+        let design_solid = CoilSolidTag {
+            mesh_id: "generated_coil_001".to_string(),
+            design_id: Some(1),
+            fallback_group: Group::GeneratedCoil,
+        };
+        assert_eq!(
+            coil_id_for_solid(&coils, &design_solid),
+            Some("json2:banana_001"),
+            "loaded-design solids should color from the matching design's scene coil"
+        );
+
+        let built_in_solid = CoilSolidTag {
+            mesh_id: "banana_coil_2".to_string(),
+            design_id: None,
+            fallback_group: Group::CadCoil,
+        };
+        assert_eq!(
+            coil_id_for_solid(&coils, &built_in_solid),
+            Some("2"),
+            "built-in coil solids should color from the visible coil with the same suffix"
+        );
+    }
+
+    #[test]
     fn design_violation_summary_rolls_up_hit_and_near_coils_per_design() {
         let violation = |coil: &str, severity: HardwareSeverity| HardwareViolation {
             coil: coil.to_string(),
@@ -1165,6 +1233,32 @@ mod tests {
         let (_, coils, report) = default_dataset();
         assert!(!coils.is_empty(), "sample CSV must yield coils");
         assert!(report.cc_min.is_finite());
+    }
+
+    #[test]
+    fn state_plugin_boots_with_bundled_dataset() {
+        let (_, expected_coils, expected_report) = default_dataset();
+        let mut app = App::new();
+        app.add_plugins(StatePlugin);
+
+        let coils = app.world().resource::<Coils>();
+        let clearance = app.world().resource::<Clearance>();
+        let loaded_info = app.world().resource::<LoadedDesignInfo>();
+
+        assert_eq!(
+            coils.0.len(),
+            expected_coils.len(),
+            "startup must expose the bundled sample coils to the render/color systems"
+        );
+        assert_eq!(
+            clearance.0.cc_pair, expected_report.cc_pair,
+            "startup clearance must be computed from the bundled sample"
+        );
+        assert_eq!(
+            loaded_info.coil_count,
+            expected_coils.len(),
+            "startup HUD provenance should match the visible bundled sample"
+        );
     }
 
     #[test]

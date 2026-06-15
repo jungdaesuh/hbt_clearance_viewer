@@ -16,14 +16,14 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use hbt_clearance_core::geom;
-use hbt_clearance_core::{Coil, Status};
+use hbt_clearance_core::{Coil, CoilSet, Status};
 
 use crate::materials::{clip_material, ClipMaterial};
 use crate::orient::AidGizmos;
 use crate::palette::Severity;
 use crate::state::{
-    hit_coil_ids, AppParams, Clearance, CoilKind, CoilTag, Coils, CoilsChanged, ColorMode,
-    HardwareContacts, MachineRoot, ViewMode, ViolationFilter,
+    coil_id_for_solid, hit_coil_ids, AppParams, Clearance, CoilKind, CoilSolidTag, CoilTag, Coils,
+    CoilsChanged, ColorMode, HardwareContacts, MachineRoot, ViewMode, ViolationFilter,
 };
 
 /// Spawns the coil tubes + frames under `MachineRoot`, keeps their visibility and
@@ -38,6 +38,7 @@ impl Plugin for CoilsPlugin {
                 rebuild_coils.run_if(needs_rebuild),
                 apply_view.run_if(view_dirty),
                 apply_color.run_if(color_dirty),
+                apply_solid_color.run_if(solid_color_dirty),
                 draw_callout,
             ),
         );
@@ -58,9 +59,6 @@ const TUBE_RADIAL_SEGMENTS: usize = 16;
 const PAIR_PALETTE: [u32; 7] = [
     0xff5a5a, 0xffb020, 0x47d17a, 0x4aa9ff, 0xc06bff, 0xff8ad0, 0x66e0d0,
 ];
-
-/// Neutral grey for frames in `Pair` mode (HTML `0x9aa6b6`).
-const FRAME_GREY: u32 = 0x9aa6b6;
 
 /// Two coils whose |circular-mean φ| differ by less than this (rad) share a
 /// palette colour — the HTML's `< 0.04` ± pair tolerance.
@@ -94,14 +92,34 @@ fn view_dirty(
     mode.is_changed() || filter.is_changed() || hardware.is_changed() || !fresh.is_empty()
 }
 
-/// `apply_color` runs when the colour mode changes, the clearance report changes
-/// (so `Clearance` recolouring stays live), or freshly rebuilt coils appear.
+/// `apply_color` runs when the colour mode, coil set, or clearance report changes
+/// (so pair/clearance recolouring stays live), or freshly rebuilt coils appear.
 fn color_dirty(
     mode: Res<ColorMode>,
+    coils: Res<Coils>,
     clearance: Res<Clearance>,
     fresh: Query<(), Added<CoilTag>>,
 ) -> bool {
-    mode.is_changed() || clearance.is_changed() || !fresh.is_empty()
+    color_inputs_dirty(&mode, &coils, &clearance) || !fresh.is_empty()
+}
+
+/// Solid overlays load through `scene`/`csv_load`, not `rebuild_coils`, so they
+/// need their own fresh-entity trigger while sharing the coil color policy.
+fn solid_color_dirty(
+    mode: Res<ColorMode>,
+    coils: Res<Coils>,
+    clearance: Res<Clearance>,
+    fresh: Query<(), Added<CoilSolidTag>>,
+) -> bool {
+    color_inputs_dirty(&mode, &coils, &clearance) || !fresh.is_empty()
+}
+
+fn color_inputs_dirty(
+    mode: &Res<ColorMode>,
+    coils: &Res<Coils>,
+    clearance: &Res<Clearance>,
+) -> bool {
+    mode.is_changed() || coils.is_changed() || clearance.is_changed()
 }
 
 // --- geom::Mesh → Bevy Mesh -------------------------------------------------
@@ -230,11 +248,10 @@ fn coil_visible(kind: CoilKind, show_frames: bool, isolate: bool, is_hit: bool) 
 
 // --- colour -----------------------------------------------------------------
 
-/// Recolour every coil's tube + frame material in place (HTML `applyColor`):
-/// `Pair` colours tubes by ±pair group and frames neutral grey; `Clearance`
-/// colours both tube and frame by the coil's red/amber/green status. A coil
-/// hardware hit/near overlays are drawn separately as local gizmo segments, so
-/// the whole candidate coil keeps its normal pair/clearance colour.
+/// Recolour every coil's tube + frame material in place. `Pair` colours the whole
+/// coil by ±pair group; `Clearance` colours the whole coil by red/amber/green
+/// status. Hardware hit/near overlays are drawn separately as local gizmo
+/// segments, so the candidate coil keeps its normal pair/clearance colour.
 fn apply_color(
     mode: Res<ColorMode>,
     coils: Res<Coils>,
@@ -242,20 +259,64 @@ fn apply_color(
     mut materials: ResMut<Assets<ClipMaterial>>,
     tags: Query<(&CoilTag, &MeshMaterial3d<ClipMaterial>)>,
 ) {
-    let pair = pair_palette(coils.0.iter());
+    let colors = CoilColorLookup::new(*mode, &coils.0, &clearance);
 
     for (tag, handle) in &tags {
         let Some(material) = materials.get_mut(&handle.0) else {
             continue;
         };
-        material.base.base_color = srgb_hex(match *mode {
-            ColorMode::Pair => match tag.kind {
-                CoilKind::Tube => pair_color(&pair, &tag.id),
-                CoilKind::Frame => FRAME_GREY,
-            },
-            ColorMode::Clearance => status_color(status_of(&clearance, &tag.id)),
-        });
-        material.base.emissive = LinearRgba::BLACK;
+        paint_material(material, colors.color(&tag.id));
+    }
+}
+
+fn apply_solid_color(
+    mode: Res<ColorMode>,
+    coils: Res<Coils>,
+    clearance: Res<Clearance>,
+    mut materials: ResMut<Assets<ClipMaterial>>,
+    solids: Query<(&CoilSolidTag, &MeshMaterial3d<ClipMaterial>)>,
+) {
+    let colors = CoilColorLookup::new(*mode, &coils.0, &clearance);
+
+    for (solid, handle) in &solids {
+        let Some(material) = materials.get_mut(&handle.0) else {
+            continue;
+        };
+        let alpha = material.base.base_color.alpha();
+        let color = coil_id_for_solid(&coils.0, solid)
+            .map(|coil_id| colors.color(coil_id).with_alpha(alpha))
+            .unwrap_or_else(|| solid.fallback_group.material().base_color.with_alpha(alpha));
+        paint_material(material, color);
+    }
+}
+
+fn paint_material(material: &mut ClipMaterial, color: Color) {
+    material.base.base_color = color;
+    material.base.emissive = LinearRgba::BLACK;
+}
+
+/// Color lookup shared by filament coils and solid coil overlays. It owns the
+/// pair palette for one pass and reads clearance status by coil id.
+struct CoilColorLookup<'a> {
+    mode: ColorMode,
+    pair: Vec<(String, u32)>,
+    clearance: &'a Clearance,
+}
+
+impl<'a> CoilColorLookup<'a> {
+    fn new(mode: ColorMode, coils: &CoilSet, clearance: &'a Clearance) -> Self {
+        Self {
+            mode,
+            pair: pair_palette(coils.iter()),
+            clearance,
+        }
+    }
+
+    fn color(&self, coil_id: &str) -> Color {
+        srgb_hex(match self.mode {
+            ColorMode::Pair => pair_color(&self.pair, coil_id),
+            ColorMode::Clearance => status_color(status_of(self.clearance, coil_id)),
+        })
     }
 }
 
@@ -364,6 +425,9 @@ fn point_to_vec3(p: [f64; 3]) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Group;
+
+    const SAMPLE_CSV: &str = include_str!("../../../assets/sample_coils.csv");
 
     #[test]
     fn coil_visible_obeys_view_kind_then_hit_isolation() {
@@ -435,6 +499,140 @@ mod tests {
         // "a" sorts first and is the first distinct mean → slot 0.
         assert_eq!(pair_color(&palette, "a"), PAIR_PALETTE[0]);
         assert_eq!(pair_color(&palette, "z"), PAIR_PALETTE[1]);
+    }
+
+    #[test]
+    fn bundled_sample_pair_mode_colors_physical_pairs_together() {
+        let parsed = hbt_clearance_core::parse_coil_csv(SAMPLE_CSV)
+            .expect("bundled sample_coils.csv must parse");
+        let palette = pair_palette(parsed.coils.iter());
+        let color = |id: &str| pair_color(&palette, id);
+
+        for [first, second] in [["1", "2"], ["3", "4"], ["5", "6"], ["7", "8"], ["9", "10"]] {
+            assert_eq!(
+                color(first),
+                color(second),
+                "sample coils {first}/{second} should share a ±pair color"
+            );
+        }
+        for [first, second] in [["1", "3"], ["3", "5"], ["5", "7"], ["7", "9"]] {
+            assert_ne!(
+                color(first),
+                color(second),
+                "sample pair groups {first} and {second} should use distinct colors"
+            );
+        }
+    }
+
+    #[test]
+    fn pair_mode_colors_frames_with_their_tubes() {
+        let parsed = hbt_clearance_core::parse_coil_csv(SAMPLE_CSV)
+            .expect("bundled sample_coils.csv must parse");
+        let clearance =
+            hbt_clearance_core::compute(&parsed.coils, &hbt_clearance_core::Params::default());
+        let mut materials = Assets::<ClipMaterial>::default();
+        let tube = materials.add(clip_material(coil_base_material()));
+        let frame = materials.add(clip_material(coil_base_material()));
+
+        let mut app = App::new();
+        app.insert_resource(ColorMode::Pair)
+            .insert_resource(Coils(parsed.coils))
+            .insert_resource(Clearance(clearance))
+            .insert_resource(materials)
+            .add_systems(Update, apply_color);
+        for (kind, handle) in [
+            (CoilKind::Tube, tube.clone()),
+            (CoilKind::Frame, frame.clone()),
+        ] {
+            app.world_mut().spawn((
+                CoilTag {
+                    id: "1".to_string(),
+                    kind,
+                },
+                MeshMaterial3d(handle),
+            ));
+        }
+
+        app.update();
+
+        let color_of = |handle: &Handle<ClipMaterial>| {
+            app.world()
+                .resource::<Assets<ClipMaterial>>()
+                .get(handle)
+                .expect("test material exists")
+                .base
+                .base_color
+        };
+        assert_eq!(
+            color_of(&tube),
+            color_of(&frame),
+            "Pair mode should color the whole coil, including as-built frames"
+        );
+    }
+
+    #[test]
+    fn solid_coil_overlays_follow_pair_color_mode() {
+        let parsed = hbt_clearance_core::parse_coil_csv(SAMPLE_CSV)
+            .expect("bundled sample_coils.csv must parse");
+        let clearance =
+            hbt_clearance_core::compute(&parsed.coils, &hbt_clearance_core::Params::default());
+        let mut materials = Assets::<ClipMaterial>::default();
+        let first = materials.add(clip_material(Group::CadCoil.material()));
+        let second = materials.add(clip_material(Group::GeneratedCoil.material()));
+        let third = materials.add(clip_material(Group::CadCoil.material()));
+
+        let mut app = App::new();
+        app.insert_resource(ColorMode::Pair)
+            .insert_resource(Coils(parsed.coils))
+            .insert_resource(Clearance(clearance))
+            .insert_resource(materials)
+            .add_systems(Update, apply_solid_color);
+        for (mesh_id, handle, fallback_group) in [
+            ("banana_coil_1", first.clone(), Group::CadCoil),
+            ("generated_coil_2", second.clone(), Group::GeneratedCoil),
+            ("banana_coil_3", third.clone(), Group::CadCoil),
+        ] {
+            app.world_mut().spawn((
+                CoilSolidTag {
+                    mesh_id: mesh_id.to_string(),
+                    design_id: None,
+                    fallback_group,
+                },
+                MeshMaterial3d(handle),
+            ));
+        }
+
+        app.update();
+
+        let color_of = |handle: &Handle<ClipMaterial>| {
+            app.world()
+                .resource::<Assets<ClipMaterial>>()
+                .get(handle)
+                .expect("test material exists")
+                .base
+                .base_color
+        };
+        let default_color = Group::GeneratedCoil.material().base_color;
+        assert_eq!(
+            color_of(&first),
+            color_of(&second),
+            "solid overlays 1/2 should share the visible ±pair color even across CAD/generated groups"
+        );
+        assert_ne!(
+            color_of(&first),
+            color_of(&third),
+            "solid overlay 3 should move to the next pair color"
+        );
+        assert_ne!(
+            color_of(&first),
+            Group::CadCoil.material().base_color,
+            "pair mode should visibly recolor CAD solids away from default gold/grey"
+        );
+        assert_ne!(
+            color_of(&second),
+            default_color,
+            "pair mode should visibly recolor generated solids away from default cyan"
+        );
     }
 
     #[test]
