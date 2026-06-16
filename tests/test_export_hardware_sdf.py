@@ -24,6 +24,7 @@ class Mesh:
         self.faces = np.zeros((2, 3), dtype=int)
         self.vertices = np.zeros((4, 3), dtype=float)
         self.bounds = np.asarray([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]])
+        self.edges_unique_length = np.asarray([0.25, 0.5, 1.0])
 
 
 class HardwareSdfExporterContractTests(unittest.TestCase):
@@ -71,6 +72,18 @@ class HardwareSdfExporterContractTests(unittest.TestCase):
             exporter.REPRESENTED_SDF_ROLE,
         )
         self.assertFalse(groups["shells"]["exportable"])
+        self.assertEqual(
+            groups["shells"]["field_kind"],
+            exporter.SIGN_AMBIGUOUS_FIELD_KIND,
+        )
+        self.assertEqual(
+            groups["sensors"]["field_kind"],
+            exporter.SIGNED_FIELD_KIND,
+        )
+        self.assertEqual(
+            groups["sensors"]["mesh_quality"]["smallest_edge_length_m"],
+            0.25,
+        )
         self.assertEqual(
             groups["vessel"]["role"],
             exporter.COVERED_BY_OTHER_IN_LOOP_ROLE,
@@ -125,6 +138,10 @@ class HardwareSdfExporterContractTests(unittest.TestCase):
         self.assertEqual(
             groups["future-group"]["role"],
             exporter.EXTRA_REPRESENTED_SDF_ROLE,
+        )
+        self.assertEqual(
+            groups["future-group"]["field_kind"],
+            exporter.SIGN_AMBIGUOUS_FIELD_KIND,
         )
 
     def test_diagnostics_json_writer_creates_parent_directory(self) -> None:

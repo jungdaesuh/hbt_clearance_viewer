@@ -51,6 +51,8 @@ REPRESENTED_SDF_ROLE = "represented_sdf"
 EXTRA_REPRESENTED_SDF_ROLE = "extra_represented_sdf"
 COVERED_BY_OTHER_IN_LOOP_ROLE = "covered_by_other_in_loop"
 DOCUMENTED_GATE_ONLY_ROLE = "documented_gate_only"
+SIGNED_FIELD_KIND = "signed"
+SIGN_AMBIGUOUS_FIELD_KIND = "sign_ambiguous_diagnostic_only"
 
 COVERED_BY_OTHER_IN_LOOP = {
     "vessel": {
@@ -153,6 +155,18 @@ def represented_group_meshes(
 
 def mesh_quality(mesh) -> dict[str, object]:
     bounds = np.asarray(mesh.bounds, dtype=float)
+    edge_lengths = np.asarray(
+        getattr(mesh, "edges_unique_length", ()),
+        dtype=float,
+    )
+    finite_positive_edges = edge_lengths[
+        np.isfinite(edge_lengths) & (edge_lengths > 0.0)
+    ]
+    smallest_edge_length_m = (
+        None
+        if finite_positive_edges.size == 0
+        else float(np.min(finite_positive_edges))
+    )
     return {
         "watertight": bool(getattr(mesh, "is_watertight", False)),
         "winding_consistent": bool(getattr(mesh, "is_winding_consistent", False)),
@@ -160,6 +174,7 @@ def mesh_quality(mesh) -> dict[str, object]:
         "vertex_count": int(len(mesh.vertices)),
         "bounds_m": bounds.tolist(),
         "extents_m": (bounds[1] - bounds[0]).tolist(),
+        "smallest_edge_length_m": smallest_edge_length_m,
     }
 
 
@@ -187,12 +202,14 @@ def hardware_sdf_diagnostics(
             nodes, mesh = represented_meshes[label]
             quality = mesh_quality(mesh)
             exportable = bool(quality["watertight"])
+            field_kind = SIGNED_FIELD_KIND if exportable else SIGN_AMBIGUOUS_FIELD_KIND
             records.append(
                 {
                     "label": label,
                     "role": REPRESENTED_SDF_ROLE,
                     "nodes": list(nodes),
                     "exportable": exportable,
+                    "field_kind": field_kind,
                     "sign_method": SIGN_METHOD,
                     "mesh_quality": quality,
                     "reason": (
@@ -242,6 +259,11 @@ def hardware_sdf_diagnostics(
                 "role": EXTRA_REPRESENTED_SDF_ROLE,
                 "nodes": list(nodes),
                 "exportable": bool(quality["watertight"]),
+                "field_kind": (
+                    SIGNED_FIELD_KIND
+                    if bool(quality["watertight"])
+                    else SIGN_AMBIGUOUS_FIELD_KIND
+                ),
                 "sign_method": SIGN_METHOD,
                 "mesh_quality": quality,
                 "reason": "represented in SDF_GROUPS but absent from STATIC_HARDWARE",
