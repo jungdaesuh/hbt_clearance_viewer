@@ -47,6 +47,10 @@ SDF_GROUPS: dict[str, tuple[str, ...]] = {
     "quartz-spools-generic": ("quartz_spools_generic",),
     "quartz-spools-thick": ("quartz_spools_thick",),
 }
+REPRESENTED_SDF_ROLE = "represented_sdf"
+EXTRA_REPRESENTED_SDF_ROLE = "extra_represented_sdf"
+COVERED_BY_OTHER_IN_LOOP_ROLE = "covered_by_other_in_loop"
+DOCUMENTED_GATE_ONLY_ROLE = "documented_gate_only"
 
 COVERED_BY_OTHER_IN_LOOP = {
     "vessel": {
@@ -136,6 +140,147 @@ def group_mesh(meshes: Mapping[str, object], nodes: Sequence[str]):
     if missing:
         raise ValueError(f"GLB nodes not found: {missing}; available: {sorted(meshes)}")
     return trimesh.util.concatenate([meshes[node] for node in nodes])
+
+
+def represented_group_meshes(
+    meshes: Mapping[str, object],
+) -> dict[str, tuple[tuple[str, ...], object]]:
+    return {
+        label: (tuple(nodes), group_mesh(meshes, nodes))
+        for label, nodes in SDF_GROUPS.items()
+    }
+
+
+def mesh_quality(mesh) -> dict[str, object]:
+    bounds = np.asarray(mesh.bounds, dtype=float)
+    return {
+        "watertight": bool(getattr(mesh, "is_watertight", False)),
+        "winding_consistent": bool(getattr(mesh, "is_winding_consistent", False)),
+        "triangle_count": int(len(mesh.faces)),
+        "vertex_count": int(len(mesh.vertices)),
+        "bounds_m": bounds.tolist(),
+        "extents_m": (bounds[1] - bounds[0]).tolist(),
+    }
+
+
+def non_watertight_represented_groups(
+    represented_meshes: Mapping[str, tuple[Sequence[str], object]],
+) -> list[str]:
+    return [
+        label
+        for label, (_, mesh) in represented_meshes.items()
+        if not bool(getattr(mesh, "is_watertight", False))
+    ]
+
+
+def hardware_sdf_diagnostics(
+    *,
+    represented_meshes: Mapping[str, tuple[Sequence[str], object]],
+    static_hardware_keys: Sequence[str],
+) -> dict[str, object]:
+    represented = set(represented_meshes)
+    static = list(static_hardware_keys)
+    records: list[dict[str, object]] = []
+    non_watertight = non_watertight_represented_groups(represented_meshes)
+    for label in static:
+        if label in represented_meshes:
+            nodes, mesh = represented_meshes[label]
+            quality = mesh_quality(mesh)
+            exportable = bool(quality["watertight"])
+            records.append(
+                {
+                    "label": label,
+                    "role": REPRESENTED_SDF_ROLE,
+                    "nodes": list(nodes),
+                    "exportable": exportable,
+                    "sign_method": SIGN_METHOD,
+                    "mesh_quality": quality,
+                    "reason": (
+                        "signed SDF export requires a watertight mesh"
+                        if not exportable
+                        else "represented in the optimizer SDF proxy"
+                    ),
+                }
+            )
+        elif label in COVERED_BY_OTHER_IN_LOOP:
+            records.append(
+                {
+                    "label": label,
+                    "role": COVERED_BY_OTHER_IN_LOOP_ROLE,
+                    "exportable": False,
+                    "reason": COVERED_BY_OTHER_IN_LOOP[label]["reason"],
+                    "covered_by": COVERED_BY_OTHER_IN_LOOP[label]["covered_by"],
+                }
+            )
+        elif label in DOCUMENTED_GATE_ONLY:
+            records.append(
+                {
+                    "label": label,
+                    "role": DOCUMENTED_GATE_ONLY_ROLE,
+                    "exportable": False,
+                    "reason": DOCUMENTED_GATE_ONLY[label]["reason"],
+                    "covered_by": DOCUMENTED_GATE_ONLY[label]["covered_by"],
+                }
+            )
+        else:
+            records.append(
+                {
+                    "label": label,
+                    "role": "missing",
+                    "exportable": False,
+                    "reason": "STATIC_HARDWARE key has no SDF, gate-only, or other in-loop coverage",
+                }
+            )
+
+    extra_represented = sorted(represented - set(static))
+    for label in extra_represented:
+        nodes, mesh = represented_meshes[label]
+        quality = mesh_quality(mesh)
+        records.append(
+            {
+                "label": label,
+                "role": EXTRA_REPRESENTED_SDF_ROLE,
+                "nodes": list(nodes),
+                "exportable": bool(quality["watertight"]),
+                "sign_method": SIGN_METHOD,
+                "mesh_quality": quality,
+                "reason": "represented in SDF_GROUPS but absent from STATIC_HARDWARE",
+            }
+        )
+    return {
+        "schema_version": 1,
+        "kind": "hardware_sdf_mesh_diagnostics",
+        "sign_method": SIGN_METHOD,
+        "static_hardware_keys": static,
+        "represented_sdf_groups": sorted(represented),
+        "covered_by_other_in_loop": COVERED_BY_OTHER_IN_LOOP,
+        "documented_gate_only": DOCUMENTED_GATE_ONLY,
+        "groups": records,
+        "summary": {
+            "non_watertight_represented_groups": non_watertight,
+            "extra_represented_groups": extra_represented,
+        },
+    }
+
+
+def write_hardware_sdf_diagnostics(
+    path: Path,
+    diagnostics: Mapping[str, object],
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(diagnostics, indent=2, sort_keys=True))
+
+
+def validate_represented_meshes_exportable(
+    represented_meshes: Mapping[str, tuple[Sequence[str], object]],
+) -> None:
+    non_watertight = non_watertight_represented_groups(represented_meshes)
+    if non_watertight:
+        raise ValueError(
+            "cannot export optimizer-safe hardware SDF for non-watertight "
+            f"represented groups {non_watertight}; repair the CAD groups or "
+            "mark them gate-only before producing hardware_sdf.json"
+        )
 
 
 def sdf_error_budget(
@@ -325,10 +470,23 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
 
     scene = trimesh.load(args.glb, force="scene")
     meshes = world_meshes(scene)
+    represented_meshes = represented_group_meshes(meshes)
+    static_hardware_keys = load_static_hardware_keys(args.static_hardware_keys)
+    diagnostics = hardware_sdf_diagnostics(
+        represented_meshes=represented_meshes,
+        static_hardware_keys=static_hardware_keys,
+    )
+    write_hardware_sdf_diagnostics(args.diagnostics_json, diagnostics)
+    validate_static_hardware_coverage(
+        represented_groups=tuple(represented_meshes),
+        documented_gate_only=DOCUMENTED_GATE_ONLY,
+        covered_by_other_in_loop=COVERED_BY_OTHER_IN_LOOP,
+        static_hardware_keys=static_hardware_keys,
+    )
+    validate_represented_meshes_exportable(represented_meshes)
     fields: dict[str, np.ndarray] = {}
     group_specs = []
-    for label, nodes in SDF_GROUPS.items():
-        mesh = group_mesh(meshes, nodes)
+    for label, (nodes, mesh) in represented_meshes.items():
         grid, origin = signed_distance_grid(
             mesh,
             spacing_m=spacing_m,
@@ -349,14 +507,7 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
                 "shape": list(grid.shape),
                 "sign_method": SIGN_METHOD,
                 "effective_margin_m": effective_margin_m,
-                "mesh_quality": {
-                    "watertight": bool(getattr(mesh, "is_watertight", False)),
-                    "winding_consistent": bool(
-                        getattr(mesh, "is_winding_consistent", False)
-                    ),
-                    "triangle_count": int(len(mesh.faces)),
-                    "bounds_m": np.asarray(mesh.bounds, dtype=float).tolist(),
-                },
+                "mesh_quality": mesh_quality(mesh),
             }
         )
         print(
@@ -373,7 +524,7 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
         glb_path=args.glb,
         glb_sha256=sha256_file(args.glb),
         groups=group_specs,
-        static_hardware_keys=load_static_hardware_keys(args.static_hardware_keys),
+        static_hardware_keys=static_hardware_keys,
         spacing_m=spacing_m,
         narrow_band_m=narrow_band_m,
         safety_margin_m=safety_margin_m,
@@ -383,6 +534,7 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
     args.out_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True))
     print(f"wrote {args.out_manifest}")
     print(f"wrote {args.out_data}")
+    print(f"wrote {args.diagnostics_json}")
 
 
 def main() -> None:
@@ -411,6 +563,11 @@ def main() -> None:
         "--out-data",
         type=Path,
         default=Path(__file__).resolve().parent / "hardware_sdf.npz",
+    )
+    parser.add_argument(
+        "--diagnostics-json",
+        type=Path,
+        default=Path(__file__).resolve().parent / "hardware_sdf_diagnostics.json",
     )
     export_hardware_sdf(parser.parse_args())
 

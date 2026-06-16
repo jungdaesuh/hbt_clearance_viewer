@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -14,6 +15,15 @@ if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
 
 import export_hardware_sdf as exporter  # noqa: E402
+
+
+class Mesh:
+    def __init__(self, *, watertight: bool) -> None:
+        self.is_watertight = watertight
+        self.is_winding_consistent = watertight
+        self.faces = np.zeros((2, 3), dtype=int)
+        self.vertices = np.zeros((4, 3), dtype=float)
+        self.bounds = np.asarray([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]])
 
 
 class HardwareSdfExporterContractTests(unittest.TestCase):
@@ -42,6 +52,97 @@ class HardwareSdfExporterContractTests(unittest.TestCase):
                 documented_gate_only=exporter.DOCUMENTED_GATE_ONLY,
                 covered_by_other_in_loop=exporter.COVERED_BY_OTHER_IN_LOOP,
                 static_hardware_keys=exporter.load_static_hardware_keys(),
+            )
+
+    def test_diagnostics_record_every_static_hardware_role(self) -> None:
+        represented_meshes = {
+            label: (nodes, Mesh(watertight=label != "shells"))
+            for label, nodes in exporter.SDF_GROUPS.items()
+        }
+
+        diagnostics = exporter.hardware_sdf_diagnostics(
+            represented_meshes=represented_meshes,
+            static_hardware_keys=exporter.load_static_hardware_keys(),
+        )
+        groups = {group["label"]: group for group in diagnostics["groups"]}
+
+        self.assertEqual(
+            groups["shells"]["role"],
+            exporter.REPRESENTED_SDF_ROLE,
+        )
+        self.assertFalse(groups["shells"]["exportable"])
+        self.assertEqual(
+            groups["vessel"]["role"],
+            exporter.COVERED_BY_OTHER_IN_LOOP_ROLE,
+        )
+        self.assertEqual(
+            groups["frame"]["role"],
+            exporter.DOCUMENTED_GATE_ONLY_ROLE,
+        )
+        self.assertEqual(
+            groups["sample"]["role"],
+            exporter.DOCUMENTED_GATE_ONLY_ROLE,
+        )
+        self.assertEqual(
+            diagnostics["summary"]["non_watertight_represented_groups"],
+            ["shells"],
+        )
+
+    def test_represented_mesh_validation_reports_all_non_watertight_groups(self) -> None:
+        represented_meshes = {
+            "shells": (("shells",), Mesh(watertight=False)),
+            "sensors": (("sensors_PA",), Mesh(watertight=False)),
+            "solenoid": (("mounts_HFS_sol",), Mesh(watertight=True)),
+        }
+
+        with self.assertRaisesRegex(ValueError, "shells.*sensors"):
+            exporter.validate_represented_meshes_exportable(represented_meshes)
+
+    def test_diagnostics_include_extra_represented_group_quality(self) -> None:
+        represented_meshes = {
+            label: (nodes, Mesh(watertight=True))
+            for label, nodes in exporter.SDF_GROUPS.items()
+        }
+        represented_meshes["future-group"] = (
+            ("future_node",),
+            Mesh(watertight=False),
+        )
+
+        diagnostics = exporter.hardware_sdf_diagnostics(
+            represented_meshes=represented_meshes,
+            static_hardware_keys=exporter.load_static_hardware_keys(),
+        )
+        groups = {group["label"]: group for group in diagnostics["groups"]}
+
+        self.assertEqual(
+            diagnostics["summary"]["extra_represented_groups"],
+            ["future-group"],
+        )
+        self.assertIn(
+            "future-group",
+            diagnostics["summary"]["non_watertight_represented_groups"],
+        )
+        self.assertEqual(
+            groups["future-group"]["role"],
+            exporter.EXTRA_REPRESENTED_SDF_ROLE,
+        )
+
+    def test_diagnostics_json_writer_creates_parent_directory(self) -> None:
+        represented_meshes = {
+            label: (nodes, Mesh(watertight=True))
+            for label, nodes in exporter.SDF_GROUPS.items()
+        }
+        diagnostics = exporter.hardware_sdf_diagnostics(
+            represented_meshes=represented_meshes,
+            static_hardware_keys=exporter.load_static_hardware_keys(),
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nested" / "hardware_sdf_diagnostics.json"
+            exporter.write_hardware_sdf_diagnostics(path, diagnostics)
+            self.assertEqual(
+                path.read_text().count("hardware_sdf_mesh_diagnostics"),
+                1,
             )
 
     def test_manifest_records_proxy_boundary_and_deterministic_seed(self) -> None:
