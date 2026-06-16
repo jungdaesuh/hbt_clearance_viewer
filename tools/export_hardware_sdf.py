@@ -174,6 +174,18 @@ def effective_margin(
     return float(safety_margin_m) + total
 
 
+def validate_narrow_band_margin(narrow_band_m: float, effective_margin_m: float) -> None:
+    if not math.isfinite(narrow_band_m) or narrow_band_m <= 0.0:
+        raise ValueError("narrow_band_m must be finite and positive")
+    if not math.isfinite(effective_margin_m) or effective_margin_m <= 0.0:
+        raise ValueError("effective_margin_m must be finite and positive")
+    if narrow_band_m + 1.0e-12 < effective_margin_m:
+        raise ValueError(
+            "narrow_band_m must cover effective_margin_m so outside-grid "
+            f"samples are safe ({narrow_band_m} < {effective_margin_m})"
+        )
+
+
 def _signed_surface_values(mesh, points: np.ndarray, batch_size: int) -> np.ndarray:
     values = np.empty(points.shape[0], dtype=np.float64)
     for start in range(0, points.shape[0], batch_size):
@@ -261,6 +273,7 @@ def build_manifest(
         static_hardware_keys=static_hardware_keys,
     )
     effective_margin_m = effective_margin(safety_margin_m, error_budget_m)
+    validate_narrow_band_margin(narrow_band_m, effective_margin_m)
     return {
         "schema_version": 1,
         "kind": "hardware_sdf",
@@ -308,6 +321,7 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
         raise ValueError("--spacing-mm must be finite and positive")
     if not math.isfinite(narrow_band_m) or narrow_band_m <= 0.0:
         raise ValueError("--narrow-band-mm must be finite and positive")
+    validate_narrow_band_margin(narrow_band_m, effective_margin_m)
 
     scene = trimesh.load(args.glb, force="scene")
     meshes = world_meshes(scene)
