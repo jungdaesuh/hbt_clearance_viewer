@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["trimesh>=4", "numpy", "scipy"]
+# dependencies = ["trimesh>=4", "numpy", "rtree"]
 # ///
 """Export CAD-derived hardware SDF grids for banana-coil optimization.
 
@@ -29,6 +29,14 @@ REPO = Path(__file__).resolve().parent.parent
 GLB = REPO.parent.parent.parent / "CAD" / "banana_coils" / "hbt_assembly.glb"
 STATIC_HARDWARE_KEYS_PATH = Path(__file__).resolve().parent / "static_hardware_keys.json"
 SEED = 0
+SIGN_METHOD = "watertight_contains_trimesh_nearest"
+ERROR_BUDGET_COMPONENT_KEYS = (
+    "e_sweep_sample_m",
+    "e_grid_m",
+    "e_sign_m",
+    "e_mesh_m",
+    "e_oracle_mapping_m",
+)
 
 SDF_GROUPS: dict[str, tuple[str, ...]] = {
     "shells": ("shells",),
@@ -121,14 +129,6 @@ def world_meshes(scene) -> dict[str, object]:
     return out
 
 
-def sample_cloud(mesh, spacing_m: float) -> np.ndarray:
-    import trimesh
-
-    count = max(int(math.ceil(mesh.area / spacing_m**2)), 100)
-    samples, _ = trimesh.sample.sample_surface(mesh, count, seed=SEED)
-    return np.vstack([np.asarray(samples), np.asarray(mesh.vertices)])
-
-
 def group_mesh(meshes: Mapping[str, object], nodes: Sequence[str]):
     import trimesh
 
@@ -138,15 +138,79 @@ def group_mesh(meshes: Mapping[str, object], nodes: Sequence[str]):
     return trimesh.util.concatenate([meshes[node] for node in nodes])
 
 
-def unsigned_distance_grid(
+def sdf_error_budget(
+    *,
+    spacing_m: float,
+    sweep_sample_error_m: float,
+    sign_error_m: float,
+    mesh_error_m: float,
+    oracle_mapping_error_m: float,
+) -> dict[str, float]:
+    """Return the optimizer margin budget carried by the SDF manifest."""
+    values = (
+        float(sweep_sample_error_m),
+        0.5 * math.sqrt(3.0) * float(spacing_m),
+        float(sign_error_m),
+        float(mesh_error_m),
+        float(oracle_mapping_error_m),
+    )
+    components = dict(zip(ERROR_BUDGET_COMPONENT_KEYS, values))
+    for key, value in components.items():
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"{key} must be finite and non-negative")
+    components["e_total_m"] = sum(components.values())
+    return components
+
+
+def effective_margin(
+    safety_margin_m: float,
+    error_budget_m: Mapping[str, float],
+) -> float:
+    if not math.isfinite(safety_margin_m) or safety_margin_m <= 0.0:
+        raise ValueError("safety_margin_m must be finite and positive")
+    total = float(error_budget_m["e_total_m"])
+    if not math.isfinite(total):
+        raise ValueError("error_budget_m.e_total_m must be finite")
+    return float(safety_margin_m) + total
+
+
+def _signed_surface_values(mesh, points: np.ndarray, batch_size: int) -> np.ndarray:
+    values = np.empty(points.shape[0], dtype=np.float64)
+    for start in range(0, points.shape[0], batch_size):
+        stop = min(start + batch_size, points.shape[0])
+        batch = np.ascontiguousarray(points[start:stop], dtype=np.float64)
+        _, distances, _ = mesh.nearest.on_surface(batch)
+        distances = np.asarray(distances, dtype=np.float64)
+        if not np.isfinite(distances).all():
+            raise ValueError("SDF surface distances must be finite")
+        inside = mesh.contains(batch)
+        inside = np.asarray(inside, dtype=bool)
+        if inside.shape != distances.shape:
+            raise ValueError("mesh.contains returned an unexpected shape")
+        values[start:stop] = np.where(inside, -distances, distances)
+    return values
+
+
+def signed_distance_grid(
     mesh,
     *,
     spacing_m: float,
     narrow_band_m: float,
     max_cells: int,
+    query_batch_size: int,
+    group_label: str,
 ) -> tuple[np.ndarray, np.ndarray]:
-    from scipy.spatial import cKDTree
-
+    if query_batch_size <= 0:
+        raise ValueError("--query-batch-size must be positive")
+    if not math.isfinite(spacing_m) or spacing_m <= 0.0:
+        raise ValueError("spacing_m must be finite and positive")
+    if not math.isfinite(narrow_band_m) or narrow_band_m < 0.0:
+        raise ValueError("narrow_band_m must be finite and non-negative")
+    if not bool(getattr(mesh, "is_watertight", False)):
+        raise ValueError(
+            "cannot export optimizer-safe hardware SDF for non-watertight "
+            f"group {group_label!r}; repair the CAD group or keep it gate-only"
+        )
     bounds = np.asarray(mesh.bounds, dtype=float)
     origin = bounds[0] - narrow_band_m
     upper = bounds[1] + narrow_band_m
@@ -158,8 +222,6 @@ def unsigned_distance_grid(
             f"{max_cells}; increase spacing or reduce narrow-band"
         )
 
-    surface_points = sample_cloud(mesh, spacing_m * 0.5)
-    tree = cKDTree(surface_points)
     grid = np.empty(tuple(shape), dtype=np.float32)
     xs = origin[0] + spacing_m * np.arange(shape[0])
     ys = origin[1] + spacing_m * np.arange(shape[1])
@@ -170,8 +232,10 @@ def unsigned_distance_grid(
         query_points = np.column_stack(
             [np.full(yz.shape[0], x), yz[:, 0], yz[:, 1]]
         )
-        distances, _ = tree.query(query_points)
-        grid[i, :, :] = distances.reshape((shape[1], shape[2]))
+        values = _signed_surface_values(mesh, query_points, query_batch_size)
+        if not np.isfinite(values).all():
+            raise ValueError(f"SDF values for group {group_label!r} must be finite")
+        grid[i, :, :] = values.reshape((shape[1], shape[2]))
     return grid, origin
 
 
@@ -185,7 +249,8 @@ def build_manifest(
     static_hardware_keys: Sequence[str],
     spacing_m: float,
     narrow_band_m: float,
-    effective_margin_m: float,
+    safety_margin_m: float,
+    error_budget_m: Mapping[str, float],
     exporter_commit: str,
 ) -> dict[str, object]:
     represented_groups = [str(group["label"]) for group in groups]
@@ -195,6 +260,7 @@ def build_manifest(
         covered_by_other_in_loop=COVERED_BY_OTHER_IN_LOOP,
         static_hardware_keys=static_hardware_keys,
     )
+    effective_margin_m = effective_margin(safety_margin_m, error_budget_m)
     return {
         "schema_version": 1,
         "kind": "hardware_sdf",
@@ -204,6 +270,8 @@ def build_manifest(
         "data_sha256": data_sha256,
         "spacing_m": spacing_m,
         "narrow_band_m": narrow_band_m,
+        "safety_margin_m": safety_margin_m,
+        "error_budget_m": dict(error_budget_m),
         "effective_margin_m": effective_margin_m,
         "sampling_seed": SEED,
         "static_hardware_keys": list(static_hardware_keys),
@@ -227,13 +295,19 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
 
     spacing_m = args.spacing_mm / 1000.0
     narrow_band_m = args.narrow_band_mm / 1000.0
-    effective_margin_m = args.effective_margin_mm / 1000.0
-    if spacing_m <= 0.0:
-        raise ValueError("--spacing-mm must be positive")
-    if narrow_band_m <= 0.0:
-        raise ValueError("--narrow-band-mm must be positive")
-    if effective_margin_m <= 0.0:
-        raise ValueError("--effective-margin-mm must be positive")
+    safety_margin_m = args.safety_margin_mm / 1000.0
+    error_budget_m = sdf_error_budget(
+        spacing_m=spacing_m,
+        sweep_sample_error_m=args.sweep_sample_error_mm / 1000.0,
+        sign_error_m=args.sign_error_mm / 1000.0,
+        mesh_error_m=args.mesh_error_mm / 1000.0,
+        oracle_mapping_error_m=args.oracle_mapping_error_mm / 1000.0,
+    )
+    effective_margin_m = effective_margin(safety_margin_m, error_budget_m)
+    if not math.isfinite(spacing_m) or spacing_m <= 0.0:
+        raise ValueError("--spacing-mm must be finite and positive")
+    if not math.isfinite(narrow_band_m) or narrow_band_m <= 0.0:
+        raise ValueError("--narrow-band-mm must be finite and positive")
 
     scene = trimesh.load(args.glb, force="scene")
     meshes = world_meshes(scene)
@@ -241,11 +315,13 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
     group_specs = []
     for label, nodes in SDF_GROUPS.items():
         mesh = group_mesh(meshes, nodes)
-        grid, origin = unsigned_distance_grid(
+        grid, origin = signed_distance_grid(
             mesh,
             spacing_m=spacing_m,
             narrow_band_m=narrow_band_m,
             max_cells=args.max_cells_per_group,
+            query_batch_size=args.query_batch_size,
+            group_label=label,
         )
         key = field_key(label)
         fields[key] = grid
@@ -257,10 +333,13 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
                 "origin_m": [float(v) for v in origin],
                 "spacing_m": spacing_m,
                 "shape": list(grid.shape),
-                "sign_method": "unsigned_conservative",
+                "sign_method": SIGN_METHOD,
                 "effective_margin_m": effective_margin_m,
                 "mesh_quality": {
                     "watertight": bool(getattr(mesh, "is_watertight", False)),
+                    "winding_consistent": bool(
+                        getattr(mesh, "is_winding_consistent", False)
+                    ),
                     "triangle_count": int(len(mesh.faces)),
                     "bounds_m": np.asarray(mesh.bounds, dtype=float).tolist(),
                 },
@@ -283,7 +362,8 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
         static_hardware_keys=load_static_hardware_keys(args.static_hardware_keys),
         spacing_m=spacing_m,
         narrow_band_m=narrow_band_m,
-        effective_margin_m=effective_margin_m,
+        safety_margin_m=safety_margin_m,
+        error_budget_m=error_budget_m,
         exporter_commit=source_commit(REPO),
     )
     args.out_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True))
@@ -301,8 +381,13 @@ def main() -> None:
     )
     parser.add_argument("--spacing-mm", type=float, default=4.0)
     parser.add_argument("--narrow-band-mm", type=float, default=35.0)
-    parser.add_argument("--effective-margin-mm", type=float, default=8.0)
+    parser.add_argument("--safety-margin-mm", type=float, default=8.0)
+    parser.add_argument("--sweep-sample-error-mm", type=float, required=True)
+    parser.add_argument("--sign-error-mm", type=float, required=True)
+    parser.add_argument("--mesh-error-mm", type=float, required=True)
+    parser.add_argument("--oracle-mapping-error-mm", type=float, required=True)
     parser.add_argument("--max-cells-per-group", type=int, default=8_000_000)
+    parser.add_argument("--query-batch-size", type=int, default=200_000)
     parser.add_argument(
         "--out-manifest",
         type=Path,
