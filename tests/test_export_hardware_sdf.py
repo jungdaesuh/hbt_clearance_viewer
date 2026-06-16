@@ -116,6 +116,44 @@ class HardwareSdfExporterContractTests(unittest.TestCase):
             "tools/export_hardware_sdf.py",
         )
 
+    def test_manifest_rejects_narrow_band_smaller_than_effective_margin(self) -> None:
+        error_budget = exporter.sdf_error_budget(
+            spacing_m=0.004,
+            sweep_sample_error_m=0.0,
+            sign_error_m=0.0,
+            mesh_error_m=0.0,
+            oracle_mapping_error_m=0.0,
+        )
+        groups = [
+            {
+                "label": label,
+                "field_key": exporter.field_key(label),
+                "origin_m": [0.0, 0.0, 0.0],
+                "spacing_m": 0.004,
+                "shape": [2, 2, 2],
+                "sign_method": exporter.SIGN_METHOD,
+                "effective_margin_m": exporter.effective_margin(
+                    0.008, error_budget
+                ),
+            }
+            for label in exporter.SDF_GROUPS
+        ]
+
+        with self.assertRaisesRegex(ValueError, "narrow_band_m"):
+            exporter.build_manifest(
+                data_file=Path("hardware_sdf.npz"),
+                data_sha256="0" * 64,
+                glb_path=Path("/cad/hbt_assembly.glb"),
+                glb_sha256="1" * 64,
+                groups=groups,
+                static_hardware_keys=exporter.load_static_hardware_keys(),
+                spacing_m=0.004,
+                narrow_band_m=0.004,
+                safety_margin_m=0.008,
+                error_budget_m=error_budget,
+                exporter_commit="abc123",
+            )
+
     def test_signed_export_fails_closed_for_non_watertight_mesh(self) -> None:
         class Mesh:
             is_watertight = False
