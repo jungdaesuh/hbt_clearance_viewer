@@ -5,9 +5,11 @@
 """Export CAD-derived hardware SDF grids for banana-coil optimization.
 
 The existing ``export_hardware_keepout.py`` point-cloud contract is left intact.
-This tool emits ``hardware_sdf.json`` plus ``hardware_sdf.npz`` for the opt-in
-SDF backend in simsopt-surrogate.  The SDF is optimizer proxy evidence only:
-``hardware_contact_report`` remains the direct CAD oracle.
+This tool emits a manifest/data pair for the opt-in SDF backend in
+simsopt-surrogate; single-spacing mode writes ``hardware_sdf.json`` plus
+``hardware_sdf.npz``, while sweep mode writes one suffixed pair per spacing.
+The SDF is optimizer proxy evidence only: ``hardware_contact_report`` remains
+the direct CAD oracle.
 """
 
 from __future__ import annotations
@@ -301,7 +303,7 @@ def validate_represented_meshes_exportable(
         raise ValueError(
             "cannot export optimizer-safe hardware SDF for non-watertight "
             f"represented groups {non_watertight}; repair the CAD groups or "
-            "mark them gate-only before producing hardware_sdf.json"
+            "mark them gate-only before producing optimizer-loadable SDF manifests"
         )
 
 
@@ -351,6 +353,49 @@ def validate_narrow_band_margin(narrow_band_m: float, effective_margin_m: float)
             "narrow_band_m must cover effective_margin_m so outside-grid "
             f"samples are safe ({narrow_band_m} < {effective_margin_m})"
         )
+
+
+def spacing_slug(spacing_mm: float) -> str:
+    if not math.isfinite(spacing_mm) or spacing_mm <= 0.0:
+        raise ValueError("spacing_mm must be finite and positive")
+    return f"{spacing_mm:g}".replace(".", "p") + "mm"
+
+
+def suffixed_sdf_path(path: Path, spacing_mm: float) -> Path:
+    return path.with_name(f"{path.stem}_{spacing_slug(spacing_mm)}{path.suffix}")
+
+
+def requested_spacing_mm(args: argparse.Namespace) -> tuple[float, ...]:
+    sweep_spacing_mm = getattr(args, "sweep_spacing_mm", None)
+    if sweep_spacing_mm is None:
+        spacing_values = (float(args.spacing_mm),)
+    else:
+        spacing_values = tuple(float(spacing_mm) for spacing_mm in sweep_spacing_mm)
+    for spacing_mm in spacing_values:
+        spacing_slug(spacing_mm)
+    return spacing_values
+
+
+def planned_sdf_outputs(args: argparse.Namespace) -> tuple[tuple[float, Path, Path], ...]:
+    spacing_values_mm = requested_spacing_mm(args)
+    sweep_mode = getattr(args, "sweep_spacing_mm", None) is not None
+    outputs = tuple(
+        (
+            spacing_mm,
+            suffixed_sdf_path(args.out_manifest, spacing_mm)
+            if sweep_mode
+            else args.out_manifest,
+            suffixed_sdf_path(args.out_data, spacing_mm)
+            if sweep_mode
+            else args.out_data,
+        )
+        for spacing_mm in spacing_values_mm
+    )
+    paths = [path for _, out_manifest, out_data in outputs for path in (out_manifest, out_data)]
+    duplicates = sorted({path for path in paths if paths.count(path) > 1})
+    if duplicates:
+        raise ValueError(f"SDF output paths must be unique: {duplicates}")
+    return outputs
 
 
 def _signed_surface_values(mesh, points: np.ndarray, batch_size: int) -> np.ndarray:
@@ -470,10 +515,16 @@ def build_manifest(
     }
 
 
-def export_hardware_sdf(args: argparse.Namespace) -> None:
-    import trimesh
-
-    spacing_m = args.spacing_mm / 1000.0
+def export_hardware_sdf_at_spacing(
+    *,
+    args: argparse.Namespace,
+    represented_meshes: Mapping[str, tuple[Sequence[str], object]],
+    static_hardware_keys: Sequence[str],
+    spacing_mm: float,
+    out_manifest: Path,
+    out_data: Path,
+) -> None:
+    spacing_m = spacing_mm / 1000.0
     narrow_band_m = args.narrow_band_mm / 1000.0
     safety_margin_m = args.safety_margin_mm / 1000.0
     error_budget_m = sdf_error_budget(
@@ -490,22 +541,6 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
         raise ValueError("--narrow-band-mm must be finite and positive")
     validate_narrow_band_margin(narrow_band_m, effective_margin_m)
 
-    scene = trimesh.load(args.glb, force="scene")
-    meshes = world_meshes(scene)
-    represented_meshes = represented_group_meshes(meshes)
-    static_hardware_keys = load_static_hardware_keys(args.static_hardware_keys)
-    diagnostics = hardware_sdf_diagnostics(
-        represented_meshes=represented_meshes,
-        static_hardware_keys=static_hardware_keys,
-    )
-    write_hardware_sdf_diagnostics(args.diagnostics_json, diagnostics)
-    validate_static_hardware_coverage(
-        represented_groups=tuple(represented_meshes),
-        documented_gate_only=DOCUMENTED_GATE_ONLY,
-        covered_by_other_in_loop=COVERED_BY_OTHER_IN_LOOP,
-        static_hardware_keys=static_hardware_keys,
-    )
-    validate_represented_meshes_exportable(represented_meshes)
     fields: dict[str, np.ndarray] = {}
     group_specs = []
     for label, (nodes, mesh) in represented_meshes.items():
@@ -533,16 +568,16 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
             }
         )
         print(
-            f"{label:23s} grid={grid.shape} spacing={args.spacing_mm:.3g} mm "
+            f"{label:23s} grid={grid.shape} spacing={spacing_mm:.3g} mm "
             f"origin={[round(float(v), 5) for v in origin]}"
         )
 
-    args.out_data.parent.mkdir(parents=True, exist_ok=True)
-    args.out_manifest.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(args.out_data, **fields)
+    out_data.parent.mkdir(parents=True, exist_ok=True)
+    out_manifest.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out_data, **fields)
     manifest = build_manifest(
-        data_file=Path(os.path.relpath(args.out_data, args.out_manifest.parent)),
-        data_sha256=sha256_file(args.out_data),
+        data_file=Path(os.path.relpath(out_data, out_manifest.parent)),
+        data_sha256=sha256_file(out_data),
         glb_path=args.glb,
         glb_sha256=sha256_file(args.glb),
         groups=group_specs,
@@ -553,9 +588,41 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
         error_budget_m=error_budget_m,
         exporter_commit=source_commit(REPO),
     )
-    args.out_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True))
-    print(f"wrote {args.out_manifest}")
-    print(f"wrote {args.out_data}")
+    out_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+    print(f"wrote {out_manifest}")
+    print(f"wrote {out_data}")
+
+
+def export_hardware_sdf(args: argparse.Namespace) -> None:
+    outputs = planned_sdf_outputs(args)
+
+    import trimesh
+
+    scene = trimesh.load(args.glb, force="scene")
+    meshes = world_meshes(scene)
+    represented_meshes = represented_group_meshes(meshes)
+    static_hardware_keys = load_static_hardware_keys(args.static_hardware_keys)
+    diagnostics = hardware_sdf_diagnostics(
+        represented_meshes=represented_meshes,
+        static_hardware_keys=static_hardware_keys,
+    )
+    write_hardware_sdf_diagnostics(args.diagnostics_json, diagnostics)
+    validate_static_hardware_coverage(
+        represented_groups=tuple(represented_meshes),
+        documented_gate_only=DOCUMENTED_GATE_ONLY,
+        covered_by_other_in_loop=COVERED_BY_OTHER_IN_LOOP,
+        static_hardware_keys=static_hardware_keys,
+    )
+    validate_represented_meshes_exportable(represented_meshes)
+    for spacing_mm, out_manifest, out_data in outputs:
+        export_hardware_sdf_at_spacing(
+            args=args,
+            represented_meshes=represented_meshes,
+            static_hardware_keys=static_hardware_keys,
+            spacing_mm=spacing_mm,
+            out_manifest=out_manifest,
+            out_data=out_data,
+        )
     print(f"wrote {args.diagnostics_json}")
 
 
@@ -568,6 +635,15 @@ def main() -> None:
         default=STATIC_HARDWARE_KEYS_PATH,
     )
     parser.add_argument("--spacing-mm", type=float, default=4.0)
+    parser.add_argument(
+        "--sweep-spacing-mm",
+        type=float,
+        nargs="+",
+        help=(
+            "Generate one suffixed manifest/data pair for each listed spacing; "
+            "when set, this replaces --spacing-mm."
+        ),
+    )
     parser.add_argument("--narrow-band-mm", type=float, default=35.0)
     parser.add_argument("--safety-margin-mm", type=float, default=8.0)
     parser.add_argument("--sweep-sample-error-mm", type=float, required=True)

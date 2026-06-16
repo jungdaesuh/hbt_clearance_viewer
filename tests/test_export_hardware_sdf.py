@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -354,6 +356,91 @@ class HardwareSdfExporterContractTests(unittest.TestCase):
                 query_batch_size=10,
                 group_label="test-group",
             )
+
+    def test_sweep_spacing_dispatch_uses_suffixed_manifest_data_paths(self) -> None:
+        args = SimpleNamespace(
+            glb=Path("hbt_assembly.glb"),
+            static_hardware_keys=Path("static_hardware_keys.json"),
+            spacing_mm=4.0,
+            sweep_spacing_mm=[4.0, 2.5],
+            diagnostics_json=Path("out") / "hardware_sdf_diagnostics.json",
+            out_manifest=Path("out") / "hardware_sdf.json",
+            out_data=Path("out") / "hardware_sdf.npz",
+        )
+        represented_meshes = {
+            "sensors": (("sensors_PA",), Mesh(watertight=True)),
+        }
+        captured: list[tuple[float, Path, Path]] = []
+
+        def capture_export(**kwargs) -> None:
+            captured.append(
+                (
+                    kwargs["spacing_mm"],
+                    kwargs["out_manifest"],
+                    kwargs["out_data"],
+                )
+            )
+
+        fake_trimesh = SimpleNamespace(load=lambda _path, force: object())
+        with (
+            patch.dict(sys.modules, {"trimesh": fake_trimesh}),
+            patch.object(exporter, "world_meshes", return_value={}),
+            patch.object(
+                exporter,
+                "represented_group_meshes",
+                return_value=represented_meshes,
+            ),
+            patch.object(
+                exporter,
+                "load_static_hardware_keys",
+                return_value=["sensors"],
+            ),
+            patch.object(exporter, "hardware_sdf_diagnostics", return_value={}),
+            patch.object(exporter, "write_hardware_sdf_diagnostics") as write_diag,
+            patch.object(exporter, "validate_static_hardware_coverage") as validate,
+            patch.object(exporter, "validate_represented_meshes_exportable"),
+            patch.object(exporter, "export_hardware_sdf_at_spacing", capture_export),
+        ):
+            exporter.export_hardware_sdf(args)
+
+        self.assertEqual(
+            captured,
+            [
+                (
+                    4.0,
+                    Path("out") / "hardware_sdf_4mm.json",
+                    Path("out") / "hardware_sdf_4mm.npz",
+                ),
+                (
+                    2.5,
+                    Path("out") / "hardware_sdf_2p5mm.json",
+                    Path("out") / "hardware_sdf_2p5mm.npz",
+                ),
+            ],
+        )
+        write_diag.assert_called_once_with(args.diagnostics_json, {})
+        validate.assert_called_once()
+
+    def test_sweep_spacing_preflight_rejects_late_invalid_spacing_before_export(
+        self,
+    ) -> None:
+        args = SimpleNamespace(
+            glb=Path("hbt_assembly.glb"),
+            static_hardware_keys=Path("static_hardware_keys.json"),
+            spacing_mm=4.0,
+            sweep_spacing_mm=[4.0, float("nan")],
+            diagnostics_json=Path("out") / "hardware_sdf_diagnostics.json",
+            out_manifest=Path("out") / "hardware_sdf.json",
+            out_data=Path("out") / "hardware_sdf.npz",
+        )
+
+        with (
+            self.assertRaisesRegex(ValueError, "spacing_mm"),
+            patch.object(exporter, "export_hardware_sdf_at_spacing") as export_one,
+        ):
+            exporter.export_hardware_sdf(args)
+
+        export_one.assert_not_called()
 
     def test_nonfinite_signed_distances_fail_closed(self) -> None:
         class Nearest:
