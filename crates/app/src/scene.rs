@@ -22,8 +22,8 @@ use crate::orient::AidGizmos;
 use crate::palette::Severity;
 use crate::state::{
     hit_target_keys, nice_label, AppParams, CadDeviation, Clearance, CoilSolidTag, Coils,
-    CoilsChanged, Group, GroupTag, HardwareContacts, Interference, MachineMeshes, MachineRoot,
-    PartLabel, ReportComputeStatus, ViolationFilter,
+    CoilsChanged, Group, GroupTag, HardwareContacts, Interference, LoadedDesignInfo, MachineMeshes,
+    MachineRoot, PartLabel, ReportComputeStatus, ViolationFilter,
 };
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::{Gltf, GltfMesh, GltfNode};
@@ -326,11 +326,14 @@ struct MeshHarvest {
     hardware: HashMap<Group, MeshAccum>,
 }
 
-/// Recompute the clearance + interference reports. Runs the analytic clearance
-/// every time the coils change (it never needs the machine meshes), and the
-/// swept-solid interference once the machine meshes are available and either the
-/// coils changed or interference has not yet been computed. Cheap + idempotent:
-/// it does nothing on a steady-state frame.
+/// Recompute the clearance + interference reports — but only for a real loaded
+/// design. On the bundled boot scene (`LoadedDesignInfo::is_bundled_default`) the
+/// pipeline stays idle and every report is left empty, so the reference geometry
+/// renders without any contact/clearance verdict. Once a design is loaded, runs
+/// the analytic clearance every time the coils change (it never needs the machine
+/// meshes), and the swept-solid interference once the machine meshes are available
+/// and either the coils changed or interference has not yet been computed. Cheap +
+/// idempotent: it does nothing on a steady-state frame.
 #[derive(SystemParam)]
 struct ReportCtx<'w> {
     clearance: ResMut<'w, Clearance>,
@@ -346,14 +349,19 @@ fn recompute_reports(
     coils: Res<Coils>,
     params: Res<AppParams>,
     machine_meshes: Res<MachineMeshes>,
+    loaded_design: Res<LoadedDesignInfo>,
     mut report: ReportCtx,
 ) {
     drain_report_worker(&mut report);
 
+    // The bundled boot scene is render-only: no clearance/interference/hardware/CAD
+    // analysis runs until a real design is loaded, so every report stays empty and
+    // no swept-solid job is scheduled.
+    let analysis_active = !loaded_design.is_bundled_default();
     let coils_dirty = coils_changed.read().count() > 0;
 
     if coils_dirty {
-        report.clearance.0 = compute(&coils.0, &params.0);
+        report.clearance.0 = analysis_active.then(|| compute(&coils.0, &params.0));
         report.interference.0 = None;
         report.hardware.0 = None;
         report.cad_deviation.0 = None;
@@ -362,7 +370,7 @@ fn recompute_reports(
         report.status.pending = false;
     }
 
-    if coils.0.is_empty() || !machine_meshes.ready() {
+    if !analysis_active || coils.0.is_empty() || !machine_meshes.ready() {
         return;
     }
 
@@ -1398,11 +1406,13 @@ mod tests {
             .init_resource::<ReportComputeWorker>()
             .insert_resource(AppParams(params))
             .insert_resource(Coils(coils))
-            .insert_resource(Clearance(clearance))
+            .insert_resource(Clearance(Some(clearance)))
             .insert_resource(Interference::default())
             .insert_resource(HardwareContacts::default())
             .insert_resource(CadDeviation::default())
             .insert_resource(ReportComputeStatus::default())
+            // A real loaded design, so the analysis pipeline is active.
+            .insert_resource(LoadedDesignInfo::csv("test_design", 1))
             .insert_resource(MachineMeshes {
                 // Far-away vessel/shells (required structure targets) plus a test
                 // target whose face at x=0.55 cuts across the coil's [0.5,0.6]
@@ -1472,6 +1482,95 @@ mod tests {
         assert!(contacts[0].targets[0].contact.overlapping);
     }
 
+    /// The bundled boot scene runs no analysis. With `LoadedDesignInfo` still the
+    /// bundled default, a `CoilsChanged` must NOT schedule a report job, and every
+    /// report resource must stay empty even though the coils and machine meshes are
+    /// present and the test hardware face cuts the coil span (the exact geometry
+    /// that produces a hit once a real design is loaded). Hardware "hits" appear
+    /// only for an actually-loaded design.
+    #[test]
+    fn bundled_default_runs_no_analysis() {
+        // Init the async pool so a (wrongly) scheduled job would actually run and
+        // populate the reports — making a broken gate fail the assertions below
+        // rather than panic on an uninitialised pool.
+        AsyncComputeTaskPool::get_or_init(|| {
+            TaskPoolBuilder::default()
+                .num_threads(2)
+                .thread_name("scene-test-bundled-default".to_string())
+                .build()
+        });
+
+        let coils = CoilSet::from_coils(vec![Coil {
+            id: "banana_001".to_string(),
+            points: vec![[0.5, 0.5, 0.0], [0.55, 0.5, 0.0], [0.6, 0.5, 0.0]],
+        }]);
+
+        let mut app = App::new();
+        app.add_message::<CoilsChanged>()
+            .init_resource::<ReportComputeWorker>()
+            .insert_resource(AppParams(Params::default()))
+            .insert_resource(Coils(coils))
+            .insert_resource(Clearance::default())
+            .insert_resource(Interference::default())
+            .insert_resource(HardwareContacts::default())
+            .insert_resource(CadDeviation::default())
+            .insert_resource(ReportComputeStatus::default())
+            // No external design loaded: the boot reference scene.
+            .insert_resource(LoadedDesignInfo::bundled_default(1))
+            .insert_resource(MachineMeshes {
+                shapes: Some(Arc::new(
+                    MachineShapes::build(&[
+                        HardwareTarget::new(
+                            "vessel",
+                            "Vacuum vessel",
+                            cube_mesh([5.0, 5.0, 5.0], 1.0),
+                        ),
+                        HardwareTarget::new(
+                            "shells",
+                            "Conducting shells",
+                            cube_mesh([-5.0, -5.0, -5.0], 1.0),
+                        ),
+                        HardwareTarget::new(
+                            "test",
+                            "test hardware",
+                            cube_mesh([0.55, 0.5, 0.0], 0.2),
+                        ),
+                    ])
+                    .expect("test machine shapes build"),
+                )),
+                cad_coils: vec![("banana_coil_1".to_string(), cube_mesh([0.0, 0.0, 0.0], 1.0))],
+            })
+            .add_systems(PreUpdate, recompute_reports);
+
+        app.world_mut().write_message(CoilsChanged);
+        // Several frames: a (wrongly) scheduled async job would have landed by now.
+        for _ in 0..5 {
+            app.update();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            !app.world().resource::<ReportComputeStatus>().pending,
+            "bundled default must not schedule a swept-solid report job"
+        );
+        assert!(
+            app.world().resource::<Clearance>().0.is_none(),
+            "bundled default must not compute clearance"
+        );
+        assert!(
+            app.world().resource::<Interference>().0.is_none(),
+            "bundled default must not compute interference"
+        );
+        assert!(
+            app.world().resource::<HardwareContacts>().0.is_none(),
+            "bundled default must not compute hardware contacts"
+        );
+        assert!(
+            app.world().resource::<CadDeviation>().0.is_none(),
+            "bundled default must not compute CAD deviation"
+        );
+    }
+
     /// `recompute_reports` must be idempotent on a steady-state frame: with no
     /// pending task and no `CoilsChanged`, it must not mark the report resources
     /// changed. A false per-frame change on `HardwareContacts` makes
@@ -1495,11 +1594,12 @@ mod tests {
             .init_resource::<SawChange>()
             .insert_resource(AppParams(Params::default()))
             .insert_resource(Coils(CoilSet::default()))
-            .insert_resource(Clearance(compute(&CoilSet::default(), &Params::default())))
+            .insert_resource(Clearance::default())
             .insert_resource(Interference::default())
             .insert_resource(HardwareContacts::default())
             .insert_resource(CadDeviation::default())
             .insert_resource(ReportComputeStatus::default())
+            .insert_resource(LoadedDesignInfo::csv("steady", 0))
             .insert_resource(MachineMeshes::default())
             .add_systems(PreUpdate, recompute_reports)
             .add_systems(Update, watch_hardware);
