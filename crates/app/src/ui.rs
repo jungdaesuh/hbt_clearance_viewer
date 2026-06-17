@@ -345,20 +345,25 @@ const SLIDER_FILL: Color = Color::srgb(
 );
 
 const PANEL_WIDTH: f32 = 236.0;
+/// Interior text width of a [`panel_node`]/[`flex_panel_node`] panel: the panel
+/// width minus the shared chrome (`padding` 11 px each side + `border` 1 px each
+/// side = 24 px). The single source for wrapping long HUD lines, so the wrap budget
+/// tracks `PANEL_WIDTH` instead of a hand-computed literal.
+const PANEL_CONTENT_WIDTH: f32 = PANEL_WIDTH - 24.0;
 const BODY_FONT: f32 = 12.0;
 const SMALL_FONT: f32 = 11.0;
-/// Right-column vertical split. The tools/violations panel takes the top region,
-/// the clearance HUD the bottom; both are anchored with definite top *and* bottom
-/// insets so each panel's height is definite. That is what makes
-/// `overflow: scroll_y` actually clamp and scroll its own content — a percentage
-/// `max_height` alone did not resolve for these absolutely-positioned panels, so
-/// the tall selection inspector grew past its budget and painted through the HUD.
-/// The regions are disjoint (a [`RIGHT_SPLIT_GAP_PERCENT`] gap between them), so
-/// they cannot overlap regardless of content height or window size.
-const RIGHT_SPLIT_PERCENT: f32 = 60.0;
-const RIGHT_SPLIT_GAP_PERCENT: f32 = 2.0;
-const RIGHT_HUD_TOP_PERCENT: f32 = RIGHT_SPLIT_PERCENT + RIGHT_SPLIT_GAP_PERCENT;
-const RIGHT_TOOLS_BOTTOM_PERCENT: f32 = 100.0 - RIGHT_SPLIT_PERCENT;
+/// Right-column layout. The tools/violations panel and the clearance HUD are the
+/// two children of one flex column ([`spawn_right_column`]): the tools panel
+/// `flex_grow`s into all spare height with an inner `overflow: scroll_y` region, and
+/// the HUD takes only its content height, capped at [`HUD_MAX_HEIGHT_PERCENT`] of the
+/// column with its own scroll. This is what makes the column responsive to window
+/// size — a short window shrinks the tools scroll region (and the design list scrolls
+/// inside it) instead of clipping rows under a fixed split, and the HUD never
+/// reserves space it does not use. `min_height: 0` on the flex-grow scroll region is
+/// what lets `overflow: scroll_y` resolve a definite height inside the column's
+/// definite (absolute top+bottom) height; the two flex children cannot overlap.
+const RIGHT_COLUMN_GAP: f32 = 8.0;
+const HUD_MAX_HEIGHT_PERCENT: f32 = 46.0;
 
 // --- Action / marker components ---------------------------------------------
 
@@ -557,12 +562,39 @@ fn spawn_ui(mut commands: Commands, cad_info: Res<CadOverlayInfo>, params: Res<A
     spawn_title(&mut commands);
     spawn_legend(&mut commands);
     spawn_cutaway_panel(&mut commands);
-    spawn_hud(&mut commands, &params.0);
-    spawn_tools(&mut commands);
+    spawn_right_column(&mut commands, &params.0);
     spawn_warning_banner(&mut commands);
     spawn_controls_overlay(&mut commands);
     spawn_fly_badge(&mut commands);
     spawn_loading_overlay(&mut commands, &cad_info);
+}
+
+/// The right column: a single flex-column container holding the tools/violations
+/// panel over the clearance HUD (see [`RIGHT_COLUMN_GAP`]). Anchoring one container
+/// top+bottom and letting flex divide the height — tools grows, HUD takes its
+/// content — is what makes the two panels responsive together; two independent
+/// absolutely-positioned panels could not, since neither knew the other's size.
+/// The container is transparent and carries [`Pickable::IGNORE`] so only the two
+/// child panels block 3D picks and the inter-panel gap stays click-through.
+fn spawn_right_column(commands: &mut Commands, params: &Params) {
+    let column = commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: px(12.0),
+                bottom: px(12.0),
+                right: px(12.0),
+                width: px(PANEL_WIDTH),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(RIGHT_COLUMN_GAP),
+                ..default()
+            },
+            Pickable::IGNORE,
+        ))
+        .id();
+    // Tools first so the column lays it above the HUD.
+    spawn_tools(commands, column);
+    spawn_hud(commands, column, params);
 }
 
 /// The "FLY" mode badge: bottom-centre, shown only while [`CameraMode::Fly`] is
@@ -833,19 +865,23 @@ fn spawn_cutaway_panel(commands: &mut Commands) {
 
 /// Bottom-right HUD: the section header plus the live multi-line clearance text
 /// with three leading status dots and the static methodology note.
-fn spawn_hud(commands: &mut Commands, params: &Params) {
+fn spawn_hud(commands: &mut Commands, parent: Entity, params: &Params) {
     let panel = commands
         .spawn((
-            panel_node(Node {
-                top: percent(RIGHT_HUD_TOP_PERCENT),
-                bottom: px(12.0),
-                right: px(12.0),
-                width: px(250.0),
+            flex_panel_node(Node {
+                width: percent(100.0),
+                // Natural content height, but capped so a tall HUD (e.g. expanded
+                // provenance) never starves the tools panel; its own scroll then
+                // handles the overflow. `flex_shrink: 0` keeps it at content height
+                // until the cap bites.
+                flex_shrink: 0.0,
+                max_height: percent(HUD_MAX_HEIGHT_PERCENT),
                 overflow: Overflow::scroll_y(),
                 ..default()
             }),
             ScrollPosition::default(),
         ))
+        .insert(ChildOf(parent))
         .id();
 
     add_section_header(commands, panel, "Clearance");
@@ -956,7 +992,7 @@ fn spawn_hud(commands: &mut Commands, params: &Params) {
             TextColor(DIM),
             Node {
                 margin: UiRect::top(px(6.0)),
-                max_width: px(226.0),
+                max_width: px(PANEL_CONTENT_WIDTH),
                 ..default()
             },
         ))
@@ -1025,7 +1061,7 @@ fn spawn_provenance_subpanel(commands: &mut Commands, panel: Entity) {
             Node {
                 // Collapsed by default; `sync_provenance_panel` reveals it.
                 display: Display::None,
-                max_width: px(226.0),
+                max_width: px(PANEL_CONTENT_WIDTH),
                 ..default()
             },
             HudProvenanceText,
@@ -1034,34 +1070,50 @@ fn spawn_provenance_subpanel(commands: &mut Commands, panel: Entity) {
 }
 
 /// Top-right tools: design load/drop target plus camera buttons.
-fn spawn_tools(commands: &mut Commands) {
+fn spawn_tools(commands: &mut Commands, parent: Entity) {
+    // The tools panel is a flex child that grows into the column's spare height. It
+    // is itself a column of two parts: a scroll region holding the controls + lists,
+    // and a pinned action bar that never scrolls out of reach.
     let panel = commands
-        .spawn((
-            panel_node(Node {
-                position_type: PositionType::Absolute,
-                top: px(12.0),
-                bottom: percent(RIGHT_TOOLS_BOTTOM_PERCENT),
-                right: px(12.0),
-                width: px(PANEL_WIDTH),
-                row_gap: px(7.0),
-                // Definite top+bottom insets cap this panel above the HUD, so the
-                // overflow scrolls inside the panel instead of painting through the
-                // HUD below. The design list keeps its own inner scroll region;
-                // `scrollable_ancestor` routes the wheel to the innermost one.
-                overflow: Overflow::scroll_y(),
-                ..default()
-            }),
-            ScrollPosition::default(),
-        ))
+        .spawn(flex_panel_node(Node {
+            width: percent(100.0),
+            flex_grow: 1.0,
+            min_height: px(0.0),
+            row_gap: px(7.0),
+            ..default()
+        }))
+        .insert(ChildOf(parent))
         .id();
 
-    add_design_load_target(commands, panel);
-    add_violation_toggle(commands, panel, ViolationToggle::IsolateHits);
-    add_violation_toggle(commands, panel, ViolationToggle::NearMisses);
-    add_violation_toggle(commands, panel, ViolationToggle::ViolationsOnly);
-    add_loaded_design_list(commands, panel);
-    add_selection_inspector(commands, panel);
+    // Scrollable content region: grows to fill the panel above the pinned bar.
+    // `min_height: 0` lets it shrink below its content so `overflow: scroll_y`
+    // resolves and clamps; the design list inside it now grows freely, so this is
+    // the single scrollbar for every violation row.
+    let scroll = commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(7.0),
+                flex_grow: 1.0,
+                min_height: px(0.0),
+                overflow: Overflow::scroll_y(),
+                ..default()
+            },
+            ScrollPosition::default(),
+        ))
+        .insert(ChildOf(panel))
+        .id();
 
+    add_design_load_target(commands, scroll);
+    add_violation_toggle(commands, scroll, ViolationToggle::IsolateHits);
+    add_violation_toggle(commands, scroll, ViolationToggle::NearMisses);
+    add_violation_toggle(commands, scroll, ViolationToggle::ViolationsOnly);
+    add_loaded_design_list(commands, scroll);
+    add_selection_inspector(commands, scroll);
+
+    // Pinned action bar: a flex sibling below the scroll region (`flex_shrink: 0`),
+    // so the controls stay visible no matter how long the violations list grows.
     let bar = commands
         .spawn(Node {
             flex_direction: FlexDirection::Row,
@@ -1072,6 +1124,7 @@ fn spawn_tools(commands: &mut Commands) {
             column_gap: px(6.0),
             row_gap: px(6.0),
             width: percent(100.0),
+            flex_shrink: 0.0,
             ..default()
         })
         .insert(ChildOf(panel))
@@ -1173,11 +1226,27 @@ fn spawn_warning_banner(commands: &mut Commands) {
 const VESSEL_ALPHA_DEFAULT: f32 = 0.16;
 
 /// A dark-glass panel: the shared visual chrome, with the caller's positioning /
-/// sizing merged into a vertical-flex container.
+/// sizing merged into a vertical-flex container. Absolutely positioned — anchored
+/// directly to the window (legend, cutaway, overlays).
 fn panel_node(layout: Node) -> impl Bundle {
+    panel_style(PositionType::Absolute, layout)
+}
+
+/// The same dark-glass panel as [`panel_node`] but positioned as a flex child
+/// (`Relative`), for panels that live inside a flex container (the right column's
+/// tools + HUD) rather than being anchored straight to the window. `position_type`
+/// is a parameter, not part of `layout`, because `panel_style` sets it *before*
+/// `..layout` — a `position_type` in `layout` would be silently dropped.
+fn flex_panel_node(layout: Node) -> impl Bundle {
+    panel_style(PositionType::Relative, layout)
+}
+
+/// Shared panel chrome (SSOT for the glass look + padding/border), parameterised by
+/// positioning so [`panel_node`] and [`flex_panel_node`] do not duplicate it.
+fn panel_style(position_type: PositionType, layout: Node) -> impl Bundle {
     (
         Node {
-            position_type: PositionType::Absolute,
+            position_type,
             padding: UiRect::axes(px(11.0), px(9.0)),
             flex_direction: FlexDirection::Column,
             border: UiRect::all(px(1.0)),
@@ -1595,10 +1664,6 @@ fn add_violation_toggle(commands: &mut Commands, parent: Entity, toggle: Violati
         });
 }
 
-/// Max height of the design list before it scrolls — roughly six rows; beyond that
-/// the list scrolls rather than pushing the camera buttons off-panel.
-const DESIGN_LIST_MAX_HEIGHT: f32 = 180.0;
-
 fn add_loaded_design_list(commands: &mut Commands, parent: Entity) {
     add_caption(commands, parent, "Hardware violations");
     commands
@@ -1608,12 +1673,12 @@ fn add_loaded_design_list(commands: &mut Commands, parent: Entity) {
                 flex_direction: FlexDirection::Column,
                 row_gap: px(3.0),
                 margin: UiRect::bottom(px(5.0)),
-                max_height: px(DESIGN_LIST_MAX_HEIGHT),
-                overflow: Overflow::scroll_y(),
                 ..default()
             },
-            // Wheel-scrollable once the rows exceed `DESIGN_LIST_MAX_HEIGHT`.
-            ScrollPosition::default(),
+            // The full list grows naturally; the tools panel's scroll region (see
+            // `spawn_tools`) is the single scrollbar for every violation row, so each
+            // loaded design is reachable on any window size instead of clipped under a
+            // fixed cap. The camera buttons are pinned outside that scroll region.
             LoadedDesignList,
         ))
         .insert(ChildOf(parent));
@@ -3757,51 +3822,53 @@ fn update_hud(mut hud_params: HudParams) {
         || hud_params.clearance.is_changed()
         || hud_params.params.is_changed();
 
+    // A loaded design with nothing visible: the geometry itself is empty.
     if hud_params.coils.0.is_empty() {
         if headline_changed {
-            set_hud_text(&mut hud_params.hud, "No visible Boozer JSON design");
-            set_interference_text(&mut hud_params.interference_text, String::new(), DIM);
-            for (_, mut bg) in hud_params.dots.iter_mut() {
-                if bg.0 != DIM {
-                    bg.0 = DIM;
-                }
-            }
-            for (_, mut text, mut color) in hud_params.glyphs.iter_mut() {
-                if text.0 != " " {
-                    text.0 = " ".to_string();
-                }
-                if color.0 != DIM {
-                    color.0 = DIM;
-                }
-            }
+            set_hud_empty_state(&mut hud_params, "No visible Boozer JSON design");
+        }
+        return;
+    }
+
+    // The bundled boot scene runs no analysis, so there is no clearance report —
+    // prompt for a design instead of reporting the reference geometry's gaps. (The
+    // hardware-contact, interference, and CAD-overlay panels read their own `None`
+    // resources and stay empty on the same condition.)
+    if hud_params.clearance.0.is_none() {
+        if headline_changed {
+            set_hud_empty_state(&mut hud_params, "Load a design to compute clearances");
         }
         return;
     }
 
     if headline_changed {
-        let headline = headline_text(&hud_params.clearance.0);
-        set_hud_text(&mut hud_params.hud, &headline);
+        // `clearance` is `Some` here — the `None` case returned above. Read it
+        // through `if let` so the field borrow ends before `write_interference_block`
+        // below takes `&mut hud_params`.
+        if let Some(c) = hud_params.clearance.0.as_ref() {
+            let headline = headline_text(c);
+            set_hud_text(&mut hud_params.hud, &headline);
 
-        let c = &hud_params.clearance.0;
-        // Dot bands, ported verbatim from the HTML thresholds. The contract limits are
-        // read from the live `AppParams` (SSOT) — the HTML reads `PARAMS.cc_limit_mm` /
-        // `PARAMS.coil_plasma_limit_mm`, so this tracks the active run rather than a
-        // freshly-constructed default. Each dot's `Severity` drives BOTH the dot colour
-        // and the redundant glyph beside it (colourblind-safe).
-        let params = &hud_params.params.0;
-        for (dot, mut bg) in hud_params.dots.iter_mut() {
-            let color = dot_severity(dot, c, params).color();
-            if bg.0 != color {
-                bg.0 = color;
+            // Dot bands, ported verbatim from the HTML thresholds. The contract limits are
+            // read from the live `AppParams` (SSOT) — the HTML reads `PARAMS.cc_limit_mm` /
+            // `PARAMS.coil_plasma_limit_mm`, so this tracks the active run rather than a
+            // freshly-constructed default. Each dot's `Severity` drives BOTH the dot colour
+            // and the redundant glyph beside it (colourblind-safe).
+            let params = &hud_params.params.0;
+            for (dot, mut bg) in hud_params.dots.iter_mut() {
+                let color = dot_severity(dot, c, params).color();
+                if bg.0 != color {
+                    bg.0 = color;
+                }
             }
-        }
-        for (glyph, mut text, mut color) in hud_params.glyphs.iter_mut() {
-            let severity = dot_severity(&glyph.0, c, params);
-            if text.0 != severity.glyph() {
-                text.0 = severity.glyph().to_string();
-            }
-            if color.0 != severity.color() {
-                color.0 = severity.color();
+            for (glyph, mut text, mut color) in hud_params.glyphs.iter_mut() {
+                let severity = dot_severity(&glyph.0, c, params);
+                if text.0 != severity.glyph() {
+                    text.0 = severity.glyph().to_string();
+                }
+                if color.0 != severity.color() {
+                    color.0 = severity.color();
+                }
             }
         }
     }
@@ -3813,6 +3880,28 @@ fn update_hud(mut hud_params: HudParams) {
         || headline_changed
     {
         write_interference_block(&mut hud_params);
+    }
+}
+
+/// Drive the HUD into its empty state: a one-line message, an empty interference
+/// block, dim status dots, and blank glyphs. Shared by the two no-report cases —
+/// no design loaded (the bundled boot scene) and a loaded design with nothing
+/// visible — which differ only in the headline message.
+fn set_hud_empty_state(hud_params: &mut HudParams, headline: &str) {
+    set_hud_text(&mut hud_params.hud, headline);
+    set_interference_text(&mut hud_params.interference_text, String::new(), DIM);
+    for (_, mut bg) in hud_params.dots.iter_mut() {
+        if bg.0 != DIM {
+            bg.0 = DIM;
+        }
+    }
+    for (_, mut text, mut color) in hud_params.glyphs.iter_mut() {
+        if text.0 != " " {
+            text.0 = " ".to_string();
+        }
+        if color.0 != DIM {
+            color.0 = DIM;
+        }
     }
 }
 
@@ -4134,31 +4223,51 @@ mod tests {
         assert!(design_sort_rank(DesignBadge::Checking) > design_sort_rank(DesignBadge::Hidden));
     }
 
+    /// The responsive contract of [`spawn_right_column`]: one absolutely-positioned
+    /// container holds a `flex_grow` tools scroll region (with `min_height: 0` so the
+    /// scroll resolves) above a non-growing, height-capped HUD scroll panel. If the
+    /// refactor ever dropped the grow, the `min_height: 0`, or the HUD cap, the design
+    /// list would clip on short windows again — this catches that structurally.
     #[test]
-    fn right_side_panel_split_keeps_tools_and_hud_disjoint() {
-        fn right_panel_split_values() -> (f32, f32, f32, f32) {
-            (
-                RIGHT_SPLIT_PERCENT,
-                RIGHT_SPLIT_GAP_PERCENT,
-                RIGHT_HUD_TOP_PERCENT,
-                RIGHT_TOOLS_BOTTOM_PERCENT,
-            )
-        }
+    fn right_column_grows_tools_over_a_capped_hud() {
+        let mut app = App::new();
+        app.add_systems(Startup, |mut commands: Commands| {
+            spawn_right_column(&mut commands, &Params::default());
+        });
+        app.update();
 
-        let (split, gap, hud_top, tools_bottom) = right_panel_split_values();
-        assert!(gap > 0.0);
-        assert!(split > 0.0);
-        assert!(hud_top < 100.0);
-        assert!(tools_bottom > 0.0);
+        let world = app.world_mut();
+        let nodes: Vec<Node> = world.query::<&Node>().iter(world).cloned().collect();
+
         assert!(
-            (hud_top - split - gap).abs() < f32::EPSILON,
-            "HUD must start after the tools split plus the explicit gap"
+            nodes.iter().any(|n| n.position_type == PositionType::Absolute
+                && n.flex_direction == FlexDirection::Column
+                && n.row_gap == px(RIGHT_COLUMN_GAP)
+                && matches!(n.top, Val::Px(_))
+                && matches!(n.bottom, Val::Px(_))),
+            "the absolute flex-column container must be anchored top+bottom so it has a \
+             definite height — that is what lets the tools panel's flex-grow scroll \
+             region resolve instead of clipping"
         );
         assert!(
-            (tools_bottom + split - 100.0).abs() < f32::EPSILON,
-            "tools panel bottom anchor must end at the split"
+            nodes.iter().any(|n| n.flex_grow > 0.0
+                && n.min_height == px(0.0)
+                && n.overflow.y == OverflowAxis::Scroll),
+            "a flex-grow scroll region with min_height 0 must exist so the tools list \
+             scrolls instead of clipping"
         );
-        assert!(split < hud_top);
+        assert!(
+            nodes.iter().any(|n| n.flex_shrink == 0.0
+                && matches!(n.max_height, Val::Percent(_))
+                && n.overflow.y == OverflowAxis::Scroll),
+            "the HUD must be a non-shrinking, height-capped scroll panel"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.flex_wrap == FlexWrap::Wrap && n.flex_shrink == 0.0),
+            "the action button bar must be pinned (flex_shrink 0), not in the scroll region"
+        );
     }
 
     #[test]
@@ -4901,7 +5010,7 @@ mod tests {
         let mut app = App::new();
         let params = AppParams(Params::default());
         let coils = Coils(hbt_clearance_core::CoilSet::default());
-        let clearance_report = Clearance(hbt_clearance_core::compute(&coils.0, &params.0));
+        let clearance_report = Clearance(Some(hbt_clearance_core::compute(&coils.0, &params.0)));
         app.insert_resource(params)
             .insert_resource(coils)
             .insert_resource(clearance_report)

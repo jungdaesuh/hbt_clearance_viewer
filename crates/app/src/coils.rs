@@ -366,14 +366,19 @@ fn pair_color(palette: &[(String, u32)], id: &str) -> u32 {
         .unwrap_or(PAIR_PALETTE[0])
 }
 
-/// The clearance `Status` for a coil id, defaulting to `Green` if absent.
+/// The clearance `Status` for a coil id, defaulting to `Green` when the id is
+/// absent or no clearance report exists yet (the bundled boot scene runs none).
 fn status_of(clearance: &Clearance, id: &str) -> Status {
     clearance
         .0
-        .per
-        .iter()
-        .find(|(coil_id, _)| coil_id == id)
-        .map(|(_, pc)| pc.status)
+        .as_ref()
+        .and_then(|report| {
+            report
+                .per
+                .iter()
+                .find(|(coil_id, _)| coil_id == id)
+                .map(|(_, pc)| pc.status)
+        })
         .unwrap_or(Status::Green)
 }
 
@@ -405,7 +410,9 @@ fn srgb_hex(hex: u32) -> Color {
 /// Drawn in the `AidGizmos` group so the callout reads THROUGH the translucent
 /// vessel (the Phase-4 negative `depth_bias` layer).
 fn draw_callout(clearance: Res<Clearance>, mut gizmos: Gizmos<AidGizmos>) {
-    let Some([a, b]) = clearance.0.cc_loc else {
+    // No callout for the bundled boot scene (no report) or when the worst pair has
+    // no recorded location.
+    let Some([a, b]) = clearance.0.as_ref().and_then(|report| report.cc_loc) else {
         return;
     };
     let rot = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
@@ -537,7 +544,7 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(ColorMode::Pair)
             .insert_resource(Coils(parsed.coils))
-            .insert_resource(Clearance(clearance))
+            .insert_resource(Clearance(Some(clearance)))
             .insert_resource(materials)
             .add_systems(Update, apply_color);
         for (kind, handle) in [
@@ -584,7 +591,7 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(ColorMode::Pair)
             .insert_resource(Coils(parsed.coils))
-            .insert_resource(Clearance(clearance))
+            .insert_resource(Clearance(Some(clearance)))
             .insert_resource(materials)
             .add_systems(Update, apply_solid_color);
         for (mesh_id, handle, fallback_group) in [

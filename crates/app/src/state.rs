@@ -8,9 +8,8 @@
 
 use bevy::prelude::*;
 use hbt_clearance_core::{
-    compute, geom, parse_coil_csv, CadDeviationError, CadDeviationReport, ClearanceReport, Coil,
-    CoilSet, HardwareGroup, HardwareSeverity, HardwareViolation, InterferenceReport, MachineShapes,
-    Params,
+    geom, parse_coil_csv, CadDeviationError, CadDeviationReport, ClearanceReport, Coil, CoilSet,
+    HardwareGroup, HardwareSeverity, HardwareViolation, InterferenceReport, MachineShapes, Params,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -22,13 +21,14 @@ pub struct StatePlugin;
 
 impl Plugin for StatePlugin {
     fn build(&self, app: &mut App) {
-        let (params, coils, clearance) = default_dataset();
+        let (params, coils) = default_dataset();
         let coil_count = coils.len();
         app.add_message::<CoilsChanged>()
             .init_resource::<ViewMode>()
             .init_resource::<ColorMode>()
             .init_resource::<CutawayState>()
             .init_resource::<MachineMeshes>()
+            .init_resource::<Clearance>()
             .init_resource::<Interference>()
             .init_resource::<HardwareContacts>()
             .init_resource::<ViolationFilter>()
@@ -39,26 +39,26 @@ impl Plugin for StatePlugin {
             .insert_resource(DesignLoadStatus::default())
             .insert_resource(LoadedDesignInfo::bundled_default(coil_count))
             .insert_resource(AppParams(params))
-            .insert_resource(Coils(coils))
-            .insert_resource(Clearance(clearance));
+            .insert_resource(Coils(coils));
     }
 }
 
-/// Bundled `sample_coils.csv`, parsed + its metadata overlaid onto `Params`, with
-/// the analytic clearance precomputed. Inlined at compile time so the default
-/// dataset is always available without a runtime asset round-trip.
+/// Bundled `sample_coils.csv`, parsed + its metadata overlaid onto `Params`.
+/// Inlined at compile time so the default dataset is always available without a
+/// runtime asset round-trip.
 const SAMPLE_CSV: &str = include_str!("../../../assets/sample_coils.csv");
 const FRAME_CONTRACT: &str = include_str!("../assets/frame_contract.json");
 
-/// Parse the bundled CSV, overlay its metadata, and compute the analytic report.
-/// A malformed bundle is a build-time invariant (the file ships with the crate),
-/// so a parse failure here is a programmer error and `expect` is the honest signal.
-fn default_dataset() -> (Params, CoilSet, ClearanceReport) {
+/// Parse the bundled CSV and overlay its metadata. No clearance/contact analysis
+/// runs at boot: the bundled sample is a render-only reference scene until a real
+/// design is loaded, so every report resource stays empty (`None`). A malformed
+/// bundle is a build-time invariant (the file ships with the crate), so a parse
+/// failure here is a programmer error and `expect` is the honest signal.
+fn default_dataset() -> (Params, CoilSet) {
     let parsed = parse_coil_csv(SAMPLE_CSV).expect("bundled sample_coils.csv must parse");
     let mut params = Params::default();
     params.apply_meta(parsed.meta.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    let report = compute(&parsed.coils, &params);
-    (params, parsed.coils, report)
+    (params, parsed.coils)
 }
 
 // --- Components -------------------------------------------------------------
@@ -113,9 +113,12 @@ pub struct AppParams(pub Params);
 #[derive(Resource, Debug, Clone)]
 pub struct Coils(pub CoilSet);
 
-/// The analytic clearance report for the current coils + params (the f64 SSOT).
-#[derive(Resource, Debug, Clone)]
-pub struct Clearance(pub ClearanceReport);
+/// The analytic clearance report for the current coils + params (the f64 SSOT),
+/// or `None` while no real design is loaded. The bundled boot scene runs no
+/// analysis, so this — like [`Interference`], [`HardwareContacts`], and
+/// [`CadDeviation`] — is empty until a design is loaded.
+#[derive(Resource, Debug, Clone, Default)]
+pub struct Clearance(pub Option<ClearanceReport>);
 
 /// The static machine surfaces extracted from the GLB, in the same physical
 /// metre frame as the coils (so swept-solid interference registers against
@@ -214,6 +217,11 @@ pub struct LoadedDesignInfo {
 /// "nothing loaded" sentinel names the default rather than claiming emptiness.
 pub const BUNDLED_DEFAULT_SOURCE_NAME: &str = "Bundled sample_coils.csv (default)";
 
+/// `source_kind` value marking the boot reference scene — the state where no
+/// external design has been loaded. The single discriminant the analysis pipeline
+/// gates on, so "is a real design loaded?" has one source of truth.
+pub const BUNDLED_DEFAULT_SOURCE_KIND: &str = "bundled_default";
+
 impl LoadedDesignInfo {
     /// No loaded external design; callers that do not own startup coil state use
     /// a zero count while still naming the bundled default as the visible source.
@@ -225,7 +233,7 @@ impl LoadedDesignInfo {
     pub fn bundled_default(coil_count: usize) -> Self {
         Self {
             source_name: BUNDLED_DEFAULT_SOURCE_NAME.to_string(),
-            source_kind: "bundled_default".to_string(),
+            source_kind: BUNDLED_DEFAULT_SOURCE_KIND.to_string(),
             coil_count,
             mesh_triangle_count: 0,
             contract_family: None,
@@ -238,6 +246,13 @@ impl LoadedDesignInfo {
             validation_mean_mm: None,
             validation_max_mm: None,
         }
+    }
+
+    /// True while the viewer shows the bundled boot scene with no external design
+    /// loaded. The analysis pipeline runs only for a real design, so this is the
+    /// gate for clearance/interference/hardware/CAD-deviation computation.
+    pub fn is_bundled_default(&self) -> bool {
+        self.source_kind == BUNDLED_DEFAULT_SOURCE_KIND
     }
 
     pub fn csv(source_name: impl Into<String>, coil_count: usize) -> Self {
@@ -1229,20 +1244,22 @@ mod tests {
     }
 
     #[test]
-    fn bundled_dataset_parses_and_computes() {
-        let (_, coils, report) = default_dataset();
+    fn bundled_dataset_parses_sample_coils() {
+        let (_, coils) = default_dataset();
         assert!(!coils.is_empty(), "sample CSV must yield coils");
+        // Boot runs no analysis, but the bundled coils must still be a valid
+        // clearance input once a real design path computes them.
+        let report = hbt_clearance_core::compute(&coils, &Params::default());
         assert!(report.cc_min.is_finite());
     }
 
     #[test]
-    fn state_plugin_boots_with_bundled_dataset() {
-        let (_, expected_coils, expected_report) = default_dataset();
+    fn state_plugin_boots_with_bundled_reference_scene() {
+        let (_, expected_coils) = default_dataset();
         let mut app = App::new();
         app.add_plugins(StatePlugin);
 
         let coils = app.world().resource::<Coils>();
-        let clearance = app.world().resource::<Clearance>();
         let loaded_info = app.world().resource::<LoadedDesignInfo>();
 
         assert_eq!(
@@ -1250,9 +1267,27 @@ mod tests {
             expected_coils.len(),
             "startup must expose the bundled sample coils to the render/color systems"
         );
-        assert_eq!(
-            clearance.0.cc_pair, expected_report.cc_pair,
-            "startup clearance must be computed from the bundled sample"
+        // The bundled boot scene is render-only: no analysis runs until a real
+        // design is loaded, so every report resource is empty.
+        assert!(
+            app.world().resource::<Clearance>().0.is_none(),
+            "no clearance analysis at boot"
+        );
+        assert!(
+            app.world().resource::<Interference>().0.is_none(),
+            "no interference analysis at boot"
+        );
+        assert!(
+            app.world().resource::<HardwareContacts>().0.is_none(),
+            "no hardware-contact analysis at boot"
+        );
+        assert!(
+            app.world().resource::<CadDeviation>().0.is_none(),
+            "no CAD-deviation analysis at boot"
+        );
+        assert!(
+            loaded_info.is_bundled_default(),
+            "boot state is the bundled default until a design is loaded"
         );
         assert_eq!(
             loaded_info.coil_count,

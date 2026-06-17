@@ -171,11 +171,13 @@ fn on_out(mut out: On<Pointer<Out>>, mut tooltip: Query<&mut Node, With<Tooltip>
 }
 
 /// Build the per-coil tooltip line `Coil {id} · cc {cc}mm (as-built {cc-w}mm)`
-/// from the analytic report and the as-built bracket width. `None` if the id has no
-/// entry in the report (geometry without a clearance row should show nothing).
+/// from the analytic report and the as-built bracket width. `None` when no report
+/// exists yet (the bundled boot scene) or the id has no entry in it (geometry
+/// without a clearance row should show nothing).
 fn coil_tooltip(coil: &CoilTag, clearance: &Clearance, bracket_w_mm: f64) -> Option<String> {
     clearance
         .0
+        .as_ref()?
         .per
         .iter()
         .find(|(id, _)| *id == coil.id)
