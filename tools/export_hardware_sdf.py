@@ -32,6 +32,7 @@ GLB = REPO.parent.parent.parent / "CAD" / "banana_coils" / "hbt_assembly.glb"
 STATIC_HARDWARE_KEYS_PATH = Path(__file__).resolve().parent / "static_hardware_keys.json"
 SEED = 0
 SIGN_METHOD = "watertight_contains_trimesh_nearest"
+SPARSE_NARROW_BAND_SHELL_STORAGE_KIND = "sparse_narrow_band_shell"
 ERROR_BUDGET_COMPONENT_KEYS = (
     "e_sweep_sample_m",
     "e_grid_m",
@@ -367,6 +368,9 @@ def suffixed_sdf_path(path: Path, spacing_mm: float) -> Path:
 
 def requested_spacing_mm(args: argparse.Namespace) -> tuple[float, ...]:
     sweep_spacing_mm = getattr(args, "sweep_spacing_mm", None)
+    per_group_spacing = getattr(args, "per_group_spacing", None)
+    if sweep_spacing_mm is not None and per_group_spacing:
+        raise ValueError("--per-group-spacing cannot be combined with --sweep-spacing-mm")
     if sweep_spacing_mm is None:
         spacing_values = (float(args.spacing_mm),)
     else:
@@ -396,6 +400,49 @@ def planned_sdf_outputs(args: argparse.Namespace) -> tuple[tuple[float, Path, Pa
     if duplicates:
         raise ValueError(f"SDF output paths must be unique: {duplicates}")
     return outputs
+
+
+def parse_per_group_spacing_mm(
+    records: Sequence[str] | None,
+    *,
+    allowed_labels: Sequence[str],
+) -> dict[str, float]:
+    if not records:
+        return {}
+    allowed = set(allowed_labels)
+    spacings: dict[str, float] = {}
+    for record in records:
+        if "=" not in record:
+            raise ValueError(
+                "--per-group-spacing entries must use label=spacing_mm format"
+            )
+        label, raw_spacing = record.split("=", 1)
+        label = label.strip()
+        if label not in allowed:
+            raise ValueError(
+                f"unknown --per-group-spacing label {label!r}; expected one of "
+                f"{sorted(allowed)}"
+            )
+        if label in spacings:
+            raise ValueError(f"duplicate --per-group-spacing label {label!r}")
+        try:
+            spacing_mm = float(raw_spacing)
+        except ValueError as exc:
+            raise ValueError(
+                f"--per-group-spacing for {label!r} must be numeric"
+            ) from exc
+        spacing_slug(spacing_mm)
+        spacings[label] = spacing_mm
+    return spacings
+
+
+def group_spacing_mm(
+    *,
+    label: str,
+    default_spacing_mm: float,
+    per_group_spacing_mm: Mapping[str, float],
+) -> float:
+    return float(per_group_spacing_mm.get(label, default_spacing_mm))
 
 
 def _signed_surface_values(mesh, points: np.ndarray, batch_size: int) -> np.ndarray:
@@ -476,6 +523,8 @@ def build_manifest(
     safety_margin_m: float,
     error_budget_m: Mapping[str, float],
     exporter_commit: str,
+    storage_kind: str | None = None,
+    per_group_spacing_policy_m: Mapping[str, float] | None = None,
 ) -> dict[str, object]:
     represented_groups = [str(group["label"]) for group in groups]
     validate_static_hardware_coverage(
@@ -486,7 +535,7 @@ def build_manifest(
     )
     effective_margin_m = effective_margin(safety_margin_m, error_budget_m)
     validate_narrow_band_margin(narrow_band_m, effective_margin_m)
-    return {
+    manifest: dict[str, object] = {
         "schema_version": 1,
         "kind": "hardware_sdf",
         "frame": "machine_metres_zup",
@@ -513,6 +562,27 @@ def build_manifest(
             ).isoformat(),
         },
     }
+    if storage_kind is not None:
+        manifest["storage_kind"] = storage_kind
+    if per_group_spacing_policy_m is not None:
+        group_labels = {str(group["label"]) for group in groups}
+        unknown_labels = sorted(set(per_group_spacing_policy_m) - group_labels)
+        if unknown_labels:
+            raise ValueError(
+                "per_group_spacing_policy_m contains labels not present in groups: "
+                f"{unknown_labels}"
+            )
+        policy: dict[str, float] = {}
+        for label in sorted(per_group_spacing_policy_m):
+            spacing_m = float(per_group_spacing_policy_m[label])
+            if not math.isfinite(spacing_m) or spacing_m <= 0.0:
+                raise ValueError(
+                    "per_group_spacing_policy_m values must be finite and positive"
+                )
+            policy[label] = spacing_m
+        manifest["spacing_mode"] = "per_group"
+        manifest["per_group_spacing_policy"] = policy
+    return manifest
 
 
 def export_hardware_sdf_at_spacing(
@@ -523,6 +593,7 @@ def export_hardware_sdf_at_spacing(
     spacing_mm: float,
     out_manifest: Path,
     out_data: Path,
+    per_group_spacing_mm: Mapping[str, float] | None = None,
 ) -> None:
     spacing_m = spacing_mm / 1000.0
     narrow_band_m = args.narrow_band_mm / 1000.0
@@ -543,10 +614,36 @@ def export_hardware_sdf_at_spacing(
 
     fields: dict[str, np.ndarray] = {}
     group_specs = []
+    spacing_overrides = {} if per_group_spacing_mm is None else per_group_spacing_mm
+    per_group_spacing_policy_m: dict[str, float] | None = (
+        {}
+        if spacing_overrides
+        else None
+    )
     for label, (nodes, mesh) in represented_meshes.items():
+        group_spacing_m = (
+            group_spacing_mm(
+                label=label,
+                default_spacing_mm=spacing_mm,
+                per_group_spacing_mm=spacing_overrides,
+            )
+            / 1000.0
+        )
+        group_error_budget_m = sdf_error_budget(
+            spacing_m=group_spacing_m,
+            sweep_sample_error_m=args.sweep_sample_error_mm / 1000.0,
+            sign_error_m=args.sign_error_mm / 1000.0,
+            mesh_error_m=args.mesh_error_mm / 1000.0,
+            oracle_mapping_error_m=args.oracle_mapping_error_mm / 1000.0,
+        )
+        group_effective_margin_m = effective_margin(
+            safety_margin_m,
+            group_error_budget_m,
+        )
+        validate_narrow_band_margin(narrow_band_m, group_effective_margin_m)
         grid, origin = signed_distance_grid(
             mesh,
-            spacing_m=spacing_m,
+            spacing_m=group_spacing_m,
             narrow_band_m=narrow_band_m,
             max_cells=args.max_cells_per_group,
             query_batch_size=args.query_batch_size,
@@ -554,21 +651,23 @@ def export_hardware_sdf_at_spacing(
         )
         key = field_key(label)
         fields[key] = grid
-        group_specs.append(
-            {
-                "label": label,
-                "field_key": key,
-                "nodes": list(nodes),
-                "origin_m": [float(v) for v in origin],
-                "spacing_m": spacing_m,
-                "shape": list(grid.shape),
-                "sign_method": SIGN_METHOD,
-                "effective_margin_m": effective_margin_m,
-                "mesh_quality": mesh_quality(mesh),
-            }
-        )
+        group_spec = {
+            "label": label,
+            "field_key": key,
+            "nodes": list(nodes),
+            "origin_m": [float(v) for v in origin],
+            "spacing_m": group_spacing_m,
+            "shape": list(grid.shape),
+            "sign_method": SIGN_METHOD,
+            "effective_margin_m": group_effective_margin_m,
+            "error_budget_m": group_error_budget_m,
+            "mesh_quality": mesh_quality(mesh),
+        }
+        if per_group_spacing_policy_m is not None:
+            per_group_spacing_policy_m[label] = group_spacing_m
+        group_specs.append(group_spec)
         print(
-            f"{label:23s} grid={grid.shape} spacing={spacing_mm:.3g} mm "
+            f"{label:23s} grid={grid.shape} spacing={1000.0 * group_spacing_m:.3g} mm "
             f"origin={[round(float(v), 5) for v in origin]}"
         )
 
@@ -587,6 +686,10 @@ def export_hardware_sdf_at_spacing(
         safety_margin_m=safety_margin_m,
         error_budget_m=error_budget_m,
         exporter_commit=source_commit(REPO),
+        storage_kind=(
+            SPARSE_NARROW_BAND_SHELL_STORAGE_KIND if spacing_overrides else None
+        ),
+        per_group_spacing_policy_m=per_group_spacing_policy_m,
     )
     out_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True))
     print(f"wrote {out_manifest}")
@@ -595,6 +698,10 @@ def export_hardware_sdf_at_spacing(
 
 def export_hardware_sdf(args: argparse.Namespace) -> None:
     outputs = planned_sdf_outputs(args)
+    per_group_spacing_mm = parse_per_group_spacing_mm(
+        getattr(args, "per_group_spacing", None),
+        allowed_labels=tuple(SDF_GROUPS),
+    )
 
     import trimesh
 
@@ -622,6 +729,7 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
             spacing_mm=spacing_mm,
             out_manifest=out_manifest,
             out_data=out_data,
+            per_group_spacing_mm=per_group_spacing_mm,
         )
     print(f"wrote {args.diagnostics_json}")
 
@@ -635,6 +743,17 @@ def main() -> None:
         default=STATIC_HARDWARE_KEYS_PATH,
     )
     parser.add_argument("--spacing-mm", type=float, default=4.0)
+    parser.add_argument(
+        "--per-group-spacing",
+        action="append",
+        metavar="LABEL=MM",
+        help=(
+            "Override grid spacing for one represented SDF group. Repeat for "
+            "multiple groups. This mode writes spacing_mode=per_group, "
+            "per_group_spacing_policy, and storage_kind=sparse_narrow_band_shell "
+            "in the manifest; it cannot be combined with --sweep-spacing-mm."
+        ),
+    )
     parser.add_argument(
         "--sweep-spacing-mm",
         type=float,

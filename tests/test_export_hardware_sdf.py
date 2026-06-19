@@ -236,6 +236,59 @@ class HardwareSdfExporterContractTests(unittest.TestCase):
             "tools/export_hardware_sdf.py",
         )
 
+    def test_manifest_records_per_group_spacing_storage_contract(self) -> None:
+        error_budget = exporter.sdf_error_budget(
+            spacing_m=0.004,
+            sweep_sample_error_m=0.0,
+            sign_error_m=0.0,
+            mesh_error_m=0.0,
+            oracle_mapping_error_m=0.0,
+        )
+        groups = [
+            {
+                "label": label,
+                "field_key": exporter.field_key(label),
+                "origin_m": [0.0, 0.0, 0.0],
+                "spacing_m": 0.004,
+                "shape": [2, 2, 2],
+                "sign_method": exporter.SIGN_METHOD,
+                "effective_margin_m": exporter.effective_margin(
+                    0.008, error_budget
+                ),
+                "mesh_quality": {"watertight": True, "winding_consistent": True},
+            }
+            for label in exporter.SDF_GROUPS
+        ]
+
+        manifest = exporter.build_manifest(
+            data_file=Path("hardware_sdf.npz"),
+            data_sha256="0" * 64,
+            glb_path=Path("/cad/hbt_assembly.glb"),
+            glb_sha256="1" * 64,
+            groups=groups,
+            static_hardware_keys=exporter.load_static_hardware_keys(),
+            spacing_m=0.004,
+            narrow_band_m=0.035,
+            safety_margin_m=0.008,
+            error_budget_m=error_budget,
+            exporter_commit="abc123",
+            storage_kind=exporter.SPARSE_NARROW_BAND_SHELL_STORAGE_KIND,
+            per_group_spacing_policy_m={
+                "sensors": 0.004,
+                "solenoid": 0.05,
+            },
+        )
+
+        self.assertEqual(
+            manifest["storage_kind"],
+            exporter.SPARSE_NARROW_BAND_SHELL_STORAGE_KIND,
+        )
+        self.assertEqual(manifest["spacing_mode"], "per_group")
+        self.assertEqual(
+            manifest["per_group_spacing_policy"],
+            {"sensors": 0.004, "solenoid": 0.05},
+        )
+
     def test_manifest_rejects_narrow_band_smaller_than_effective_margin(self) -> None:
         error_budget = exporter.sdf_error_budget(
             spacing_m=0.004,
@@ -441,6 +494,60 @@ class HardwareSdfExporterContractTests(unittest.TestCase):
             exporter.export_hardware_sdf(args)
 
         export_one.assert_not_called()
+
+    def test_per_group_spacing_preflight_rejects_sweep_mode(self) -> None:
+        args = SimpleNamespace(
+            spacing_mm=4.0,
+            sweep_spacing_mm=[4.0, 50.0],
+            per_group_spacing=["sensors=4.0"],
+        )
+
+        with self.assertRaisesRegex(ValueError, "--per-group-spacing"):
+            exporter.requested_spacing_mm(args)
+
+    def test_per_group_spacing_dispatch_threads_export_policy(self) -> None:
+        args = SimpleNamespace(
+            glb=Path("hbt_assembly.glb"),
+            static_hardware_keys=Path("static_hardware_keys.json"),
+            spacing_mm=4.0,
+            sweep_spacing_mm=None,
+            per_group_spacing=["sensors=4.0", "solenoid=50.0"],
+            diagnostics_json=Path("out") / "hardware_sdf_diagnostics.json",
+            out_manifest=Path("out") / "hardware_sdf.json",
+            out_data=Path("out") / "hardware_sdf.npz",
+        )
+        represented_meshes = {
+            "sensors": (("sensors_PA",), Mesh(watertight=True)),
+            "solenoid": (("mounts_HFS_sol",), Mesh(watertight=True)),
+        }
+        captured: list[dict[str, float]] = []
+
+        def capture_export(**kwargs) -> None:
+            captured.append(dict(kwargs["per_group_spacing_mm"]))
+
+        fake_trimesh = SimpleNamespace(load=lambda _path, force: object())
+        with (
+            patch.dict(sys.modules, {"trimesh": fake_trimesh}),
+            patch.object(exporter, "world_meshes", return_value={}),
+            patch.object(
+                exporter,
+                "represented_group_meshes",
+                return_value=represented_meshes,
+            ),
+            patch.object(
+                exporter,
+                "load_static_hardware_keys",
+                return_value=["sensors", "solenoid"],
+            ),
+            patch.object(exporter, "hardware_sdf_diagnostics", return_value={}),
+            patch.object(exporter, "write_hardware_sdf_diagnostics"),
+            patch.object(exporter, "validate_static_hardware_coverage"),
+            patch.object(exporter, "validate_represented_meshes_exportable"),
+            patch.object(exporter, "export_hardware_sdf_at_spacing", capture_export),
+        ):
+            exporter.export_hardware_sdf(args)
+
+        self.assertEqual(captured, [{"sensors": 4.0, "solenoid": 50.0}])
 
     def test_nonfinite_signed_distances_fail_closed(self) -> None:
         class Nearest:
