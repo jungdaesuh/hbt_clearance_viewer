@@ -155,8 +155,9 @@ pub struct Interference(pub Option<InterferenceReport>);
 #[derive(Resource, Debug, Clone, Default)]
 pub struct HardwareContacts(pub Option<Vec<HardwareViolation>>);
 
-/// Display options for the hardware-violation overlay — the single source of truth
-/// for the three tools-panel toggles:
+/// View options for the hardware-violation panel — the single source of truth for
+/// the tools-panel toggles (not all are filters: two highlight the scene and one
+/// reorders the list):
 /// - `show_violations_only`: filter the loaded-design list to designs in violation
 ///   (the panel only; scene geometry is unaffected).
 /// - `show_near_misses`: tint hardware and draw markers for near-misses (within the
@@ -165,11 +166,15 @@ pub struct HardwareContacts(pub Option<Vec<HardwareViolation>>);
 /// - `isolate_hits`: hide every coil and hardware group that is not part of an
 ///   actual overlap, spotlighting the offending coils and the parts they touch. A
 ///   transient override — leaving isolate restores groups to their default visibility.
+/// - `newest_loaded_first`: tie-break the worst-first list by load order. `false`
+///   (default) puts the oldest-loaded design first within a severity rank; `true`
+///   puts the most recently loaded first. Severity remains the primary sort either way.
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ViolationFilter {
     pub show_violations_only: bool,
     pub show_near_misses: bool,
     pub isolate_hits: bool,
+    pub newest_loaded_first: bool,
 }
 
 /// Centerline-to-CAD STEP surface deviation for the current coils. `None` until
