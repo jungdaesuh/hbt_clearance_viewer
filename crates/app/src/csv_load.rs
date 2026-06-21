@@ -70,20 +70,30 @@ pub struct CsvPlugin;
 impl Plugin for CsvPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<OpenDesignDialogRequest>()
+            .add_message::<RemoveDesignRequest>()
             .init_resource::<DynamicGeneratedCoils>()
             .init_resource::<DesignDialogState>()
             .init_resource::<DropHover>()
             .insert_non_send_resource(LoadedDesignChannel::new())
-            .add_systems(Update, request_dialog_on_shortcut);
+            .add_systems(
+                Update,
+                (
+                    request_dialog_on_shortcut,
+                    apply_remove_requests,
+                    sync_design_entity_visibility,
+                ),
+            );
 
         #[cfg(not(target_arch = "wasm32"))]
-        app.add_systems(
+        app.init_resource::<SessionState>().add_systems(
             Update,
             (
                 open_dialog,
                 track_drop_hover,
                 accept_dropped_files,
                 drain_loaded_design,
+                restore_session,
+                persist_session,
             ),
         );
 
@@ -110,6 +120,15 @@ pub struct DropHover(pub bool);
 #[derive(Message, Debug, Clone, Copy)]
 pub struct OpenDesignDialogRequest;
 
+/// Buffered request to permanently forget a loaded design — the per-record "Remove"
+/// button. The UI writes it; [`apply_remove_requests`] consumes it. Kept as a message
+/// (rather than mutating state from the button) so the removal — which owns the
+/// generated-mesh registry and the dataset recompute — lives in exactly one system
+/// and the UI stays decoupled from the design-lifecycle layer, mirroring
+/// [`OpenDesignDialogRequest`].
+#[derive(Message, Debug, Clone, Copy)]
+pub struct RemoveDesignRequest(pub LoadedDesignId);
+
 #[derive(Resource, Debug, Clone, Default)]
 struct DynamicGeneratedCoils {
     entities: Vec<DynamicGeneratedMesh>,
@@ -118,11 +137,24 @@ struct DynamicGeneratedCoils {
 #[derive(Debug, Clone, Copy)]
 struct DynamicGeneratedMesh {
     entity: Entity,
+    /// The loaded design this overlay belongs to, so removing one design despawns
+    /// only its overlays (and a full CSV reset still clears them all).
+    design_id: LoadedDesignId,
 }
 
 #[derive(Resource, Debug, Clone, Copy, Default)]
 struct DesignDialogState {
     open: bool,
+}
+
+/// One-shot guard for [`restore_session`]: it replays the saved design loads exactly
+/// once, on the first frame `MachineRoot` exists, then sets `restored` so the replay
+/// never repeats and [`persist_session`] knows it is safe to start overwriting the
+/// manifest (writing before the restore would clobber the saved session).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Resource, Debug, Clone, Copy, Default)]
+struct SessionState {
+    restored: bool,
 }
 
 #[derive(SystemParam)]
@@ -465,7 +497,7 @@ fn load_render_artifact(
 
     match parse_boozer_render_artifact(text) {
         Ok(artifact) => {
-            if let Err(message) = apply_render_artifact(source_name, artifact, load) {
+            if let Err(message) = apply_render_artifact(source_name, artifact, load, source_path) {
                 reject_load(&message, &mut load.load_status);
             }
         }
@@ -475,7 +507,9 @@ fn load_render_artifact(
             // remains the fallback for inputs the decoder does not handle.
             let decode_error = match decode_boozer_surface_json(text, source_name) {
                 Ok(artifact) => {
-                    if let Err(message) = apply_render_artifact(source_name, artifact, load) {
+                    if let Err(message) =
+                        apply_render_artifact(source_name, artifact, load, source_path)
+                    {
                         reject_load(&message, &mut load.load_status);
                     }
                     return;
@@ -516,11 +550,14 @@ fn apply_render_artifact(
     source_name: &str,
     artifact: BoozerRenderArtifact,
     load: &mut DesignLoadParams,
+    source_path: Option<&Path>,
 ) -> Result<(), String> {
     let info = loaded_info_from_artifact(source_name, &artifact);
     let params = artifact.to_params();
     let coils = artifact.to_coil_set();
-    let design_id = load.loaded_jsons.add(info.clone(), params, coils);
+    let design_id =
+        load.loaded_jsons
+            .add(info.clone(), params, coils, source_path.map(Path::to_path_buf));
 
     spawn_generated_meshes(
         &mut load.commands,
@@ -531,9 +568,13 @@ fn apply_render_artifact(
         design_id,
         &artifact,
     )?;
-    load.app_params.0 = load.loaded_jsons.active_params();
-    load.coils.0 = load.loaded_jsons.visible_coils();
     *load.loaded_design = info;
+    apply_visible_dataset(
+        &load.loaded_jsons,
+        &mut load.app_params,
+        &mut load.coils,
+        &mut load.coils_changed,
+    );
     mark_loaded(
         &format!(
             "loaded {} coils from viewer artifact '{}'",
@@ -541,7 +582,6 @@ fn apply_render_artifact(
         ),
         &mut load.load_status,
     );
-    load.coils_changed.write(CoilsChanged);
     info!(
         "loaded {} coils and {} generated mesh triangles from viewer artifact '{}'",
         load.coils.0.len(),
@@ -643,7 +683,10 @@ fn load_existing_viewer_sidecar(
             sidecar_name
         )
     })?;
-    apply_render_artifact(&sidecar_name, artifact, load)?;
+    // Persist the path the user actually loaded (the raw source). On the next launch
+    // the sidecar still sits beside it, so the replay re-resolves it without re-running
+    // the converter.
+    apply_render_artifact(&sidecar_name, artifact, load, Some(raw_path))?;
     info!(
         "raw Simsopt JSON '{}' loaded through viewer sidecar '{}'",
         raw_path.display(),
@@ -845,7 +888,9 @@ fn spawn_generated_meshes(
                 ChildOf(root),
             ))
             .id();
-        generated.entities.push(DynamicGeneratedMesh { entity });
+        generated
+            .entities
+            .push(DynamicGeneratedMesh { entity, design_id });
     }
     Ok(())
 }
@@ -854,6 +899,206 @@ fn clear_generated_meshes(commands: &mut Commands, generated: &mut DynamicGenera
     for mesh in generated.entities.drain(..) {
         commands.entity(mesh.entity).despawn();
     }
+}
+
+/// Rebuild the active dataset (`AppParams` + `Coils`) from the currently visible
+/// loaded designs and signal the change. The single source of truth for "the visible
+/// design set changed" — every lifecycle action that adds, removes, or hides a design
+/// (load, [`apply_remove_requests`], [`restore_session`], and the visibility toggle in
+/// `ui`) routes through it, so the recompute + [`CoilsChanged`] notification can never
+/// drift between call sites.
+pub(crate) fn apply_visible_dataset(
+    loaded_jsons: &LoadedJsonDesigns,
+    app_params: &mut AppParams,
+    coils: &mut Coils,
+    coils_changed: &mut MessageWriter<CoilsChanged>,
+) {
+    app_params.0 = loaded_jsons.active_params();
+    coils.0 = loaded_jsons.visible_coils();
+    coils_changed.write(CoilsChanged);
+}
+
+/// Apply per-record "Remove" requests: drop each design from [`LoadedJsonDesigns`],
+/// despawn its generated-solid overlays, and rebuild the visible dataset. A design's
+/// centerline tubes/frames are owned by the coils plugin and rebuild from the
+/// recomputed coil set, so they need no explicit despawn here. When the last design is
+/// removed the HUD returns to the bundled boot state so the analysis pipeline stops
+/// and the honest empty state shows; otherwise it tracks the most recently loaded
+/// design that still exists.
+fn apply_remove_requests(
+    mut requests: MessageReader<RemoveDesignRequest>,
+    mut load: DesignLoadParams,
+) {
+    let mut removed_any = false;
+    for RemoveDesignRequest(id) in requests.read().copied() {
+        if load.loaded_jsons.remove(id).is_none() {
+            continue;
+        }
+        let doomed: Vec<Entity> = load
+            .generated
+            .entities
+            .iter()
+            .filter(|mesh| mesh.design_id == id)
+            .map(|mesh| mesh.entity)
+            .collect();
+        load.generated.entities.retain(|mesh| mesh.design_id != id);
+        for entity in doomed {
+            load.commands.entity(entity).despawn();
+        }
+        removed_any = true;
+    }
+    if !removed_any {
+        return;
+    }
+
+    if load.loaded_jsons.is_empty() {
+        // Removing the last design returns to the exact boot state: the bundled sample
+        // reference scene + default HUD, so "empty design list" shows the same thing
+        // whether reached at launch or by removal (and the analysis pipeline idles).
+        let (params, coils) = crate::state::bundled_dataset();
+        *load.loaded_design = LoadedDesignInfo::bundled_default(coils.len());
+        load.app_params.0 = params;
+        load.coils.0 = coils;
+        load.coils_changed.write(CoilsChanged);
+    } else {
+        // The HUD tracks the most recently loaded design that still exists.
+        if let Some(last) = load.loaded_jsons.designs.last() {
+            *load.loaded_design = last.info.clone();
+        }
+        apply_visible_dataset(
+            &load.loaded_jsons,
+            &mut load.app_params,
+            &mut load.coils,
+            &mut load.coils_changed,
+        );
+    }
+}
+
+/// Mirror each loaded design's `visible` flag onto its generated-solid scene entities'
+/// `Visibility`. The single owner of design-entity visibility: the toggle and session
+/// restore only flip the flag in [`LoadedJsonDesigns`]; this projects it onto the
+/// overlays. Runs when the design set changes or a freshly spawned design entity
+/// appears — the overlay spawns land a frame after the load lands, so the resource
+/// change-tick alone would miss them (the same `Added<…>` trigger the coils plugin
+/// uses for its freshly rebuilt coils).
+fn sync_design_entity_visibility(
+    loaded_jsons: Res<LoadedJsonDesigns>,
+    fresh: Query<(), Added<LoadedDesignEntityTag>>,
+    mut tagged: Query<(&LoadedDesignEntityTag, &mut Visibility)>,
+) {
+    if !loaded_jsons.is_changed() && fresh.is_empty() {
+        return;
+    }
+    for (tag, mut visibility) in tagged.iter_mut() {
+        let visible = loaded_jsons
+            .designs
+            .iter()
+            .find(|design| design.id == tag.design_id)
+            .is_some_and(|design| design.visible);
+        let want = if visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != want {
+            *visibility = want;
+        }
+    }
+}
+
+/// Replay the saved session once, on the first frame [`MachineRoot`] exists (the
+/// generated-solid overlays parent under it). Each remembered design is re-loaded
+/// through the normal [`load_design_text`] ingest path, then marked hidden if it was
+/// hidden when saved. Sources that have moved or been deleted are skipped and pruned
+/// from the manifest; a design whose load is rejected is likewise dropped. The replay
+/// is synchronous on the boot frame: these inputs decode in-process (or resolve an
+/// already-present sidecar), so it adds milliseconds, not the converter's timeout.
+#[cfg(not(target_arch = "wasm32"))]
+fn restore_session(mut session: ResMut<SessionState>, mut load: DesignLoadParams) {
+    if session.restored {
+        return;
+    }
+    // Wait for the scene root the overlays attach to; retried next frame until present.
+    if load.root.single().is_err() {
+        return;
+    }
+    session.restored = true;
+
+    let Some(path) = crate::session::session_file_path() else {
+        return; // persistence disabled (HBT_VIEWER_SESSION_PATH="")
+    };
+    let manifest = crate::session::read_manifest(&path);
+    if manifest.designs.is_empty() {
+        return;
+    }
+
+    let mut restored = 0usize;
+    for entry in &manifest.designs {
+        let text = match std::fs::read_to_string(&entry.path) {
+            Ok(text) => text,
+            Err(err) => {
+                warn!(
+                    "skipping restored design '{}': {err}",
+                    entry.path.display()
+                );
+                continue;
+            }
+        };
+        let before = load.loaded_jsons.designs.len();
+        let source_name = source_name_for_path(&entry.path);
+        load_design_text(&source_name, Some(&entry.path), &text, &mut load);
+        // A rejected load adds no design; only the one that actually landed (pushed at
+        // the tail) carries the saved visibility.
+        if load.loaded_jsons.designs.len() == before + 1 {
+            restored += 1;
+            if !entry.visible {
+                let id = load.loaded_jsons.designs[before].id;
+                load.loaded_jsons.set_visible(id, false);
+            }
+        }
+    }
+
+    // Each load recomputed the dataset with its design visible; reapply once so designs
+    // restored as hidden drop out of the coil set (their overlays follow via
+    // `sync_design_entity_visibility`). Skip when nothing landed so the bundled boot
+    // scene's coils survive.
+    if restored > 0 {
+        apply_visible_dataset(
+            &load.loaded_jsons,
+            &mut load.app_params,
+            &mut load.coils,
+            &mut load.coils_changed,
+        );
+    }
+
+    // Prune dead/rejected entries by rewriting from what actually loaded.
+    crate::session::write_manifest(
+        &path,
+        &crate::session::SessionManifest::from_designs(&load.loaded_jsons.designs),
+    );
+    info!(
+        "restored {restored}/{} design(s) from session '{}'",
+        manifest.designs.len(),
+        path.display()
+    );
+}
+
+/// Save the loaded-design set whenever it changes, after [`restore_session`] has run
+/// (the guard prevents the empty boot state from clobbering the saved manifest before
+/// the replay). The manifest records each design's source path + visibility; designs
+/// without a path (none on native) are omitted by [`crate::session::SessionManifest`].
+#[cfg(not(target_arch = "wasm32"))]
+fn persist_session(session: Res<SessionState>, loaded_jsons: Res<LoadedJsonDesigns>) {
+    if !session.restored || !loaded_jsons.is_changed() {
+        return;
+    }
+    let Some(path) = crate::session::session_file_path() else {
+        return;
+    };
+    crate::session::write_manifest(
+        &path,
+        &crate::session::SessionManifest::from_designs(&loaded_jsons.designs),
+    );
 }
 
 fn loaded_info_from_artifact(
@@ -1349,6 +1594,154 @@ mod tests {
             .is_some_and(|message| message.contains("viewer artifact")));
 
         std::fs::remove_file(raw_path).expect("temporary raw fixture should be removable");
+    }
+
+    #[test]
+    fn remove_request_drops_one_design_and_its_overlays() {
+        let first = write_temp_design(BOOZER_ARTIFACT);
+        let second = write_temp_design(BOOZER_ARTIFACT);
+        let mut app = drop_test_app();
+        app.add_message::<RemoveDesignRequest>()
+            .add_systems(Update, apply_remove_requests);
+        let window = app.world_mut().spawn_empty().id();
+        for path in [&first, &second] {
+            app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+                window,
+                path_buf: path.clone(),
+            });
+            app.update();
+        }
+        assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 2);
+        assert_eq!(
+            app.world().resource::<DynamicGeneratedCoils>().entities.len(),
+            2
+        );
+
+        // Remove the first-loaded design; only the second design (and its overlay)
+        // survives, and the surviving design keeps its id.
+        let first_id = app.world().resource::<LoadedJsonDesigns>().designs[0].id;
+        app.world_mut().write_message(RemoveDesignRequest(first_id));
+        app.update();
+
+        let designs = &app.world().resource::<LoadedJsonDesigns>().designs;
+        assert_eq!(designs.len(), 1);
+        assert_ne!(designs[0].id, first_id);
+        let generated = app.world().resource::<DynamicGeneratedCoils>();
+        assert_eq!(generated.entities.len(), 1);
+        assert!(generated.entities.iter().all(|mesh| mesh.design_id != first_id));
+        // The coil set was rebuilt from the surviving design alone.
+        assert_eq!(app.world().resource::<Coils>().0.len(), 2);
+
+        // Removing the last design returns to the exact bundled boot state: empty list,
+        // no overlays, default HUD, and the bundled sample reference coils restored (so
+        // "empty list" shows the same scene as a fresh launch, not a blank window).
+        let last_id = app.world().resource::<LoadedJsonDesigns>().designs[0].id;
+        app.world_mut().write_message(RemoveDesignRequest(last_id));
+        app.update();
+        assert!(app.world().resource::<LoadedJsonDesigns>().is_empty());
+        assert!(app
+            .world()
+            .resource::<DynamicGeneratedCoils>()
+            .entities
+            .is_empty());
+        assert!(app.world().resource::<LoadedDesignInfo>().is_bundled_default());
+        let (_, bundled) = crate::state::bundled_dataset();
+        assert!(!bundled.is_empty(), "sanity: bundled sample is non-empty");
+        assert_eq!(
+            app.world().resource::<Coils>().0.len(),
+            bundled.len(),
+            "remove-all restores the bundled reference coils"
+        );
+
+        std::fs::remove_file(first).ok();
+        std::fs::remove_file(second).ok();
+    }
+
+    #[test]
+    fn sync_design_entity_visibility_projects_the_visible_flag_onto_overlays() {
+        // The toggle and session-restore only flip a design's `visible` flag; this
+        // system is the sole owner that projects it onto the design's overlay entities.
+        use crate::state::{LoadedDesignEntityTag, LoadedDesignInfo, LoadedJsonDesigns};
+
+        let mut app = App::new();
+        let mut designs = LoadedJsonDesigns::default();
+        let id = designs.add(
+            LoadedDesignInfo::none(),
+            Params::default(),
+            CoilSet::default(),
+            None,
+        );
+        app.insert_resource(designs)
+            .add_systems(Update, sync_design_entity_visibility);
+        // A freshly spawned overlay starts `Inherited`; the system must hide it while
+        // the design is hidden, and reveal it when the flag flips back.
+        let overlay = app
+            .world_mut()
+            .spawn((LoadedDesignEntityTag { design_id: id }, Visibility::Inherited))
+            .id();
+
+        app.world_mut()
+            .resource_mut::<LoadedJsonDesigns>()
+            .set_visible(id, false);
+        app.update();
+        assert_eq!(
+            *app.world().entity(overlay).get::<Visibility>().unwrap(),
+            Visibility::Hidden,
+            "a hidden design's overlay must be hidden"
+        );
+
+        app.world_mut()
+            .resource_mut::<LoadedJsonDesigns>()
+            .set_visible(id, true);
+        app.update();
+        assert_eq!(
+            *app.world().entity(overlay).get::<Visibility>().unwrap(),
+            Visibility::Inherited,
+            "re-showing the design must reveal its overlay"
+        );
+    }
+
+    #[test]
+    fn restore_session_replays_saved_designs_from_manifest() {
+        let env_lock = ENV_LOCK.lock().unwrap();
+        let artifact = write_temp_design(BOOZER_ARTIFACT);
+        let manifest_path = std::env::temp_dir().join(format!(
+            "hbt_viewer_session_restore_{}_{}.json",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let saved = crate::state::LoadedJsonDesign {
+            id: 0,
+            visible: true,
+            info: LoadedDesignInfo::none(),
+            params: Params::default(),
+            coils: CoilSet::default(),
+            source_path: Some(artifact.clone()),
+        };
+        crate::session::write_manifest(
+            &manifest_path,
+            &crate::session::SessionManifest::from_designs(&[saved]),
+        );
+        std::env::set_var(crate::session::SESSION_PATH_ENV, &manifest_path);
+
+        let mut app = drop_test_app();
+        app.init_resource::<SessionState>()
+            .add_systems(Update, restore_session);
+        // First frame: restore replays the manifest through the normal ingest path.
+        app.update();
+
+        std::env::remove_var(crate::session::SESSION_PATH_ENV);
+        drop(env_lock);
+
+        let designs = &app.world().resource::<LoadedJsonDesigns>().designs;
+        assert_eq!(designs.len(), 1, "the saved design should be restored");
+        assert_eq!(designs[0].source_path.as_deref(), Some(artifact.as_path()));
+        assert_eq!(designs[0].info.source_kind, "boozer_render_artifact");
+        assert_eq!(app.world().resource::<Coils>().0.len(), 2);
+        assert!(app.world().resource::<SessionState>().restored);
+
+        std::fs::remove_file(artifact).ok();
+        std::fs::remove_file(manifest_path).ok();
     }
 
     fn drop_test_app() -> App {
