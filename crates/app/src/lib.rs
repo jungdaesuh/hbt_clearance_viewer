@@ -16,6 +16,10 @@ pub mod palette;
 pub mod picking;
 pub mod scene;
 pub mod selection;
+// Session persistence reads/writes a manifest of design-file paths, which the web
+// sandbox cannot supply; the restore/persist systems are native-only, so is the module.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod session;
 pub mod state;
 pub mod ui;
 

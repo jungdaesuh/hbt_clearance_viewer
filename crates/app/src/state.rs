@@ -13,6 +13,7 @@ use hbt_clearance_core::{
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Installs the shared resources at startup: default `Params` (overlaid by the
@@ -21,7 +22,7 @@ pub struct StatePlugin;
 
 impl Plugin for StatePlugin {
     fn build(&self, app: &mut App) {
-        let (params, coils) = default_dataset();
+        let (params, coils) = bundled_dataset();
         let coil_count = coils.len();
         app.add_message::<CoilsChanged>()
             .init_resource::<ViewMode>()
@@ -54,7 +55,11 @@ const FRAME_CONTRACT: &str = include_str!("../assets/frame_contract.json");
 /// design is loaded, so every report resource stays empty (`None`). A malformed
 /// bundle is a build-time invariant (the file ships with the crate), so a parse
 /// failure here is a programmer error and `expect` is the honest signal.
-fn default_dataset() -> (Params, CoilSet) {
+///
+/// `pub(crate)` so `csv_load` can rebuild this exact boot state when the user removes
+/// the last loaded design — keeping "empty design list" and "bundled reference scene"
+/// the same state whether reached at launch or by removal.
+pub(crate) fn bundled_dataset() -> (Params, CoilSet) {
     let parsed = parse_coil_csv(SAMPLE_CSV).expect("bundled sample_coils.csv must parse");
     let mut params = Params::default();
     params.apply_meta(parsed.meta.iter().map(|(k, v)| (k.as_str(), v.as_str())));
@@ -290,6 +295,11 @@ pub struct LoadedJsonDesign {
     pub info: LoadedDesignInfo,
     pub params: Params,
     pub coils: CoilSet,
+    /// Absolute path of the file this design was loaded from, when known. Native
+    /// drag-drop and the file dialog both carry it; web loads (sandboxed bytes, no
+    /// path) leave it `None`. It is the key the session manifest persists so the
+    /// design can be re-loaded on the next launch (see [`crate::session`]).
+    pub source_path: Option<PathBuf>,
 }
 
 /// Ordered list of Boozer JSON/viewer-sidecar designs available in the scene.
@@ -305,6 +315,7 @@ impl LoadedJsonDesigns {
         info: LoadedDesignInfo,
         params: Params,
         coils: CoilSet,
+        source_path: Option<PathBuf>,
     ) -> LoadedDesignId {
         let id = self.next_id;
         self.next_id += 1;
@@ -314,8 +325,18 @@ impl LoadedJsonDesigns {
             info,
             params,
             coils,
+            source_path,
         });
         id
+    }
+
+    /// Drop the design with `id`, returning it so the caller can despawn its scene
+    /// entities. `None` when no design has that id (the id scheme never recycles, so
+    /// a stale id simply finds nothing). The remaining designs keep their ids, so
+    /// every other design's scene coil ids and expansion state stay valid.
+    pub fn remove(&mut self, id: LoadedDesignId) -> Option<LoadedJsonDesign> {
+        let index = self.designs.iter().position(|design| design.id == id)?;
+        Some(self.designs.remove(index))
     }
 
     pub fn set_visible(&mut self, id: LoadedDesignId, visible: bool) -> bool {
@@ -1017,11 +1038,13 @@ mod tests {
             LoadedDesignInfo::csv("a", 1),
             Params::default(),
             design("ca"),
+            None,
         );
         let b = designs.add(
             LoadedDesignInfo::csv("b", 1),
             Params::default(),
             design("cb"),
+            None,
         );
 
         // Both visible on load: both designs' coils present under their scene ids.
@@ -1058,6 +1081,32 @@ mod tests {
 
         // An unknown id never mutates state.
         assert_eq!(designs.toggle_visible(99), None);
+    }
+
+    #[test]
+    fn remove_drops_one_design_and_leaves_the_rest_intact() {
+        let design = |coil_id: &str| {
+            CoilSet::from_coils(vec![Coil {
+                id: coil_id.to_string(),
+                points: vec![[0.0, 0.0, 0.0]],
+            }])
+        };
+        let mut designs = LoadedJsonDesigns::default();
+        let a = designs.add(LoadedDesignInfo::csv("a", 1), Params::default(), design("ca"), None);
+        let b = designs.add(LoadedDesignInfo::csv("b", 1), Params::default(), design("cb"), None);
+
+        // Removing the first design returns it and drops exactly its coil from the
+        // visible set; the second design keeps its id and scene coil id.
+        let removed = designs.remove(a).expect("design a present");
+        assert_eq!(removed.id, a);
+        let ids: Vec<String> = designs.visible_coils().iter().map(|c| c.id.clone()).collect();
+        assert_eq!(ids, vec!["json2:cb".to_string()]);
+        assert_eq!(designs.designs.len(), 1);
+
+        // Removing the last leaves an empty set; an unknown id is a no-op.
+        assert!(designs.remove(b).is_some());
+        assert!(designs.is_empty());
+        assert!(designs.remove(a).is_none());
     }
 
     #[test]
@@ -1250,7 +1299,7 @@ mod tests {
 
     #[test]
     fn bundled_dataset_parses_sample_coils() {
-        let (_, coils) = default_dataset();
+        let (_, coils) = bundled_dataset();
         assert!(!coils.is_empty(), "sample CSV must yield coils");
         // Boot runs no analysis, but the bundled coils must still be a valid
         // clearance input once a real design path computes them.
@@ -1260,7 +1309,7 @@ mod tests {
 
     #[test]
     fn state_plugin_boots_with_bundled_reference_scene() {
-        let (_, expected_coils) = default_dataset();
+        let (_, expected_coils) = bundled_dataset();
         let mut app = App::new();
         app.add_plugins(StatePlugin);
 

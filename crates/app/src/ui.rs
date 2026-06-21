@@ -25,7 +25,9 @@ use bevy::prelude::*;
 use bevy::ui::{ComputedNode, OverflowAxis, RelativeCursorPosition, ScrollPosition};
 
 use crate::camera::{CameraCommand, CameraMode};
-use crate::csv_load::{DropHover, OpenDesignDialogRequest};
+use crate::csv_load::{
+    apply_visible_dataset, DropHover, OpenDesignDialogRequest, RemoveDesignRequest,
+};
 use crate::materials::ClipMaterial;
 use crate::orient::OrientationAids;
 use crate::palette::Severity;
@@ -34,8 +36,8 @@ use crate::selection::{FocusedViolation, Selected};
 use crate::state::{
     design_violation_summary, AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils,
     CoilsChanged, ColorMode, CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus,
-    DesignViolationSummary, Group, GroupTag, HardwareContacts, Interference, LoadedDesignEntityTag,
-    LoadedDesignId, LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns, MachineMeshes,
+    DesignViolationSummary, Group, GroupTag, HardwareContacts, Interference, LoadedDesignId,
+    LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns, MachineMeshes,
     ReportComputeStatus, ViewMode, ViolationFilter,
 };
 use hbt_clearance_core::{
@@ -381,6 +383,10 @@ enum Action {
     ResetCamera,
     LoadDesign,
     ToggleLoadedDesign(LoadedDesignId),
+    /// Permanently forget one loaded design (the per-record "Remove" button). Writes
+    /// a [`RemoveDesignRequest`] so the removal runs in `csv_load`'s one lifecycle
+    /// system; the record will not reappear on the next launch.
+    RemoveLoadedDesign(LoadedDesignId),
     ToggleViolation(ViolationToggle),
     FocusDesignViolation(LoadedDesignId),
     /// Flip the orientation aids (toroidal ring + focus axes) on/off.
@@ -2284,21 +2290,12 @@ fn glyph_display(checked: bool) -> Display {
 struct HoverFill;
 
 type MachineVisibilityQuery<'w, 's> = Query<'w, 's, (&'static GroupTag, &'static mut Visibility)>;
-type LoadedDesignVisibilityQuery<'w, 's> =
-    Query<'w, 's, (&'static LoadedDesignEntityTag, &'static mut Visibility)>;
-type VisibilityQueries<'w, 's> = ParamSet<
-    'w,
-    's,
-    (
-        MachineVisibilityQuery<'w, 's>,
-        LoadedDesignVisibilityQuery<'w, 's>,
-    ),
->;
 
 /// The resources + query a click handler may write. Bundled into one `SystemParam`
 /// so the observer closure stays within the argument budget and `apply_action`
-/// takes a single context. The two visibility queries share `Visibility`, so that
-/// pair stays in a `ParamSet`; the resource writes are otherwise distinct.
+/// takes a single context. Only machine-group visibility is mutated here; loaded
+/// design visibility is derived from the design's `visible` flag by `csv_load`'s
+/// `sync_design_entity_visibility`, so the toggle only flips that flag.
 #[derive(bevy::ecs::system::SystemParam)]
 struct ClickCtx<'w, 's> {
     view: ResMut<'w, ViewMode>,
@@ -2316,8 +2313,9 @@ struct ClickCtx<'w, 's> {
     expanded_designs: ResMut<'w, ExpandedDesigns>,
     hardware: Res<'w, HardwareContacts>,
     design_load: MessageWriter<'w, OpenDesignDialogRequest>,
+    remove_design: MessageWriter<'w, RemoveDesignRequest>,
     coils_changed: MessageWriter<'w, CoilsChanged>,
-    visibility: VisibilityQueries<'w, 's>,
+    visibility: MachineVisibilityQuery<'w, 's>,
 }
 
 /// Build a click observer that applies `action`. A factory keeps every clickable
@@ -2339,7 +2337,7 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
         Action::SetColor(c) => *ctx.color = c,
         Action::SetCutaway(mode) => ctx.cutaway.mode = mode,
         Action::ToggleGroup(group) => {
-            for (tag, mut vis) in ctx.visibility.p0().iter_mut() {
+            for (tag, mut vis) in ctx.visibility.iter_mut() {
                 if tag.0 == group {
                     *vis = match *vis {
                         Visibility::Hidden => Visibility::Inherited,
@@ -2383,21 +2381,21 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
             }
         }
         Action::ToggleLoadedDesign(id) => {
-            let Some(visible) = ctx.loaded_jsons.toggle_visible(id) else {
+            // Flip only the design's `visible` flag; its overlays' `Visibility` follows
+            // via `sync_design_entity_visibility`, and the coil set is rebuilt from the
+            // visible designs. An unknown id is a no-op.
+            if ctx.loaded_jsons.toggle_visible(id).is_none() {
                 return;
-            };
-            for (tag, mut visibility) in ctx.visibility.p1().iter_mut() {
-                if tag.design_id == id {
-                    *visibility = if visible {
-                        Visibility::Inherited
-                    } else {
-                        Visibility::Hidden
-                    };
-                }
             }
-            ctx.app_params.0 = ctx.loaded_jsons.active_params();
-            ctx.coils.0 = ctx.loaded_jsons.visible_coils();
-            ctx.coils_changed.write(CoilsChanged);
+            apply_visible_dataset(
+                &ctx.loaded_jsons,
+                &mut ctx.app_params,
+                &mut ctx.coils,
+                &mut ctx.coils_changed,
+            );
+        }
+        Action::RemoveLoadedDesign(id) => {
+            ctx.remove_design.write(RemoveDesignRequest(id));
         }
     }
 }
@@ -3327,6 +3325,36 @@ fn add_loaded_design_row(
                             },
                         ));
                     });
+                // Spacer pushes the Remove control to the row's right edge, set apart
+                // from the visibility checkbox so "remove from the list" reads as
+                // distinct from "hide its geometry".
+                header.spawn(Node {
+                    flex_grow: 1.0,
+                    flex_basis: px(8.0),
+                    ..default()
+                });
+                header
+                    .spawn((
+                        Button,
+                        Node {
+                            padding: UiRect::axes(px(5.0), px(2.0)),
+                            flex_shrink: 0.0,
+                            border: UiRect::all(px(1.0)),
+                            border_radius: BorderRadius::all(px(5.0)),
+                            ..default()
+                        },
+                        BackgroundColor(CONTROL_BG),
+                        BorderColor::all(LINE),
+                        children![(
+                            Text::new("Remove"),
+                            TextFont {
+                                font_size: 10.5,
+                                ..default()
+                            },
+                            TextColor(DIM),
+                        )],
+                    ))
+                    .observe(on_action_click(Action::RemoveLoadedDesign(design.id)));
             });
             // Summary badge line — stays visible even when the tree is collapsed, so a
             // collapsed file still shows its worst-case verdict. Indented past the
@@ -4188,6 +4216,7 @@ mod tests {
             info: LoadedDesignInfo::csv(name, 1),
             params: Params::default(),
             coils: CoilSet::default(),
+            source_path: None,
         }
     }
 
