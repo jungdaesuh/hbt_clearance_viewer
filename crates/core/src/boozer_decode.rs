@@ -91,6 +91,23 @@ impl fmt::Display for BoozerDecodeError {
     }
 }
 
+impl BoozerDecodeError {
+    /// Whether this failure is "the decoder met a curve family it does not
+    /// reimplement" — the one decode outcome the viewer can recover from by
+    /// delegating to the Python `viewer_export` converter (which expands every
+    /// curve class through simsopt itself). A `CurveFilament` finite-build run is
+    /// the motivating case.
+    ///
+    /// Every other variant is a malformed/unexpected *input* (bad JSON, a
+    /// dangling reference, a non-finite coordinate, not a banana run): the
+    /// converter would fail the same way, so those stay hard rejects. Keeping the
+    /// classification here, next to the variants, is the SSOT the load path reads
+    /// rather than re-deciding which errors are self-healable.
+    pub fn is_unsupported_curve_class(&self) -> bool {
+        matches!(self, Self::UnsupportedCurveClass(_))
+    }
+}
+
 impl std::error::Error for BoozerDecodeError {}
 
 /// Decode raw Simsopt `BoozerSurface`/`BiotSavart` JSON into a render artifact.
@@ -648,6 +665,32 @@ mod tests {
 
     fn close(a: [f64; 3], b: [f64; 3]) -> bool {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-12)
+    }
+
+    #[test]
+    fn only_unsupported_curve_class_is_self_healable() {
+        // The one recoverable decode outcome: an unknown curve family (e.g. the
+        // finite-build `CurveFilament`) that the Python converter can expand.
+        assert!(BoozerDecodeError::UnsupportedCurveClass("CurveFilament".to_string())
+            .is_unsupported_curve_class());
+
+        // Every other variant is a malformed/unexpected input: re-running the
+        // converter would fail identically, so these stay hard rejects.
+        assert!(!BoozerDecodeError::Json(
+            serde_json::from_str::<Value>("{").unwrap_err()
+        )
+        .is_unsupported_curve_class());
+        assert!(!BoozerDecodeError::NotSimsonGraph.is_unsupported_curve_class());
+        assert!(!BoozerDecodeError::DanglingReference("x".to_string())
+            .is_unsupported_curve_class());
+        assert!(!BoozerDecodeError::MissingField {
+            class: "Coil".to_string(),
+            field: "curve".to_string()
+        }
+        .is_unsupported_curve_class());
+        assert!(!BoozerDecodeError::NoBananaCoils.is_unsupported_curve_class());
+        assert!(!BoozerDecodeError::NonFinite("coil current".to_string())
+            .is_unsupported_curve_class());
     }
 
     #[test]

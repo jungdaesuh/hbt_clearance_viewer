@@ -45,6 +45,10 @@ use hbt_clearance_core::{
     decode_boozer_surface_json, parse_boozer_render_artifact, parse_coil_csv, BoozerRenderArtifact,
     CsvParseError, RenderArtifactError,
 };
+// The error *type* is named only by the native self-heal signature; the shared
+// decode path infers it. Importing it unconditionally is an unused import on wasm.
+#[cfg(not(target_arch = "wasm32"))]
+use hbt_clearance_core::BoozerDecodeError;
 use std::path::{Path, PathBuf};
 
 use crate::coils::to_bevy_mesh;
@@ -469,21 +473,24 @@ fn load_render_artifact(
             // Decode the raw graph in-process first; this needs no filesystem, so
             // it also gives the web build raw-JSON loading. The converter sidecar
             // remains the fallback for inputs the decoder does not handle.
-            match decode_boozer_surface_json(text, source_name) {
+            let decode_error = match decode_boozer_surface_json(text, source_name) {
                 Ok(artifact) => {
                     if let Err(message) = apply_render_artifact(source_name, artifact, load) {
                         reject_load(&message, &mut load.load_status);
                     }
                     return;
                 }
-                Err(decode_error) => warn!(
-                    "in-process decode of raw Simsopt JSON '{source_name}' failed ({decode_error}); trying converter sidecar"
-                ),
-            }
+                Err(decode_error) => {
+                    warn!(
+                        "in-process decode of raw Simsopt JSON '{source_name}' failed ({decode_error}); trying converter sidecar"
+                    );
+                    decode_error
+                }
+            };
 
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = source_path {
-                match load_raw_simsopt_sidecar(path, load) {
+                match load_or_heal_raw_simsopt_sidecar(path, &decode_error, load) {
                     Ok(()) => return,
                     Err(message) => {
                         reject_load(&message, &mut load.load_status);
@@ -491,6 +498,8 @@ fn load_render_artifact(
                     }
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            let _ = &decode_error;
             reject_load(
                 &raw_simsopt_rejection_message(source_name),
                 &mut load.load_status,
@@ -542,19 +551,91 @@ fn apply_render_artifact(
     Ok(())
 }
 
+/// Load a raw Simsopt source through its `<stem>.viewer.json` converter sidecar,
+/// self-healing the sidecar when it is absent and the in-process decoder bailed
+/// only because it met an unsupported curve class (e.g. a finite-build
+/// `CurveFilament` run).
+///
+/// Control flow:
+/// 1. Sidecar already on disk → load it (the historical path; covers a
+///    hand-run converter and any decode failure that left a usable sidecar).
+/// 2. No sidecar AND `decode_error` is an unsupported-curve-class failure →
+///    invoke the Python `viewer_export` converter to generate the sidecar, then
+///    load it. This is the self-heal.
+/// 3. Anything else (sidecar missing and the decode error is not recoverable, or
+///    the converter is unavailable/fails) → return the existing rejection
+///    message so the caller keeps the current coils.
+///
+/// The self-heal is strictly best-effort: every converter failure mode falls
+/// back to the same fail-closed reject the viewer used before, so the floor is
+/// unchanged.
 #[cfg(not(target_arch = "wasm32"))]
-fn load_raw_simsopt_sidecar(raw_path: &Path, load: &mut DesignLoadParams) -> Result<(), String> {
+fn load_or_heal_raw_simsopt_sidecar(
+    raw_path: &Path,
+    decode_error: &BoozerDecodeError,
+    load: &mut DesignLoadParams,
+) -> Result<(), String> {
     let sidecar_path = viewer_sidecar_path(raw_path);
-    if !sidecar_path.exists() {
+    if sidecar_path.exists() {
+        return load_existing_viewer_sidecar(raw_path, &sidecar_path, load);
+    }
+
+    // Self-heal only the one outcome the converter can fix: an unsupported curve
+    // class. A malformed input or a non-banana graph would fail the converter the
+    // same way, so those stay hard rejects (fail-closed floor preserved).
+    if !decode_error.is_unsupported_curve_class() {
         return Err(raw_simsopt_sidecar_missing_message(raw_path, &sidecar_path));
     }
-    let sidecar_text = std::fs::read_to_string(&sidecar_path).map_err(|err| {
+
+    // NOTE: this converter call is synchronous on the schedule thread. It is
+    // bounded by `CONVERTER_TIMEOUT` so a hung interpreter can never freeze the
+    // UI indefinitely; a typical export returns in seconds. A "generating…"
+    // status line would only matter under a future off-thread refactor (the
+    // file-acquisition channel pattern) — synchronously it would be overwritten
+    // by the success/reject status in the same frame before any repaint, so the
+    // `info!` log is the honest in-flight signal for now.
+    info!(
+        "self-healing viewer sidecar for '{}' via banana_opt.viewer_export ({decode_error})",
+        raw_path.display()
+    );
+    run_viewer_export_converter(raw_path, &sidecar_path).map_err(|err| {
+        format!(
+            "JSON load rejected for '{}': viewer sidecar self-heal failed ({err}); keeping current coils",
+            source_name_for_path(raw_path)
+        )
+    })?;
+    if !sidecar_path.exists() {
+        return Err(format!(
+            "JSON load rejected for '{}': converter reported success but wrote no sidecar '{}'; keeping current coils",
+            source_name_for_path(raw_path),
+            source_name_for_path(&sidecar_path)
+        ));
+    }
+    info!(
+        "self-healed viewer sidecar '{}' for raw Simsopt JSON '{}'",
+        sidecar_path.display(),
+        raw_path.display()
+    );
+    load_existing_viewer_sidecar(raw_path, &sidecar_path, load)
+}
+
+/// Read, parse, and apply an existing `<stem>.viewer.json` sidecar. The caller
+/// guarantees the file exists; this is the shared tail of both the
+/// already-present and the just-self-healed sidecar paths (SSOT for sidecar
+/// ingest).
+#[cfg(not(target_arch = "wasm32"))]
+fn load_existing_viewer_sidecar(
+    raw_path: &Path,
+    sidecar_path: &Path,
+    load: &mut DesignLoadParams,
+) -> Result<(), String> {
+    let sidecar_text = std::fs::read_to_string(sidecar_path).map_err(|err| {
         format!(
             "could not read viewer sidecar '{}': {err}; keeping current coils",
             sidecar_path.display()
         )
     })?;
-    let sidecar_name = source_name_for_path(&sidecar_path);
+    let sidecar_name = source_name_for_path(sidecar_path);
     let artifact = parse_boozer_render_artifact(&sidecar_text).map_err(|err| {
         format!(
             "JSON load rejected for '{}': viewer sidecar '{}' is invalid: {err}; keeping current coils",
@@ -586,6 +667,139 @@ fn raw_simsopt_sidecar_missing_message(raw_path: &Path, sidecar_path: &Path) -> 
         source_name_for_path(raw_path),
         source_name_for_path(sidecar_path)
     )
+}
+
+// ── Self-heal converter: `banana_opt.viewer_export` invocation (native only) ──
+//
+// These mirror `autoresearch/scripts/audit_hardware_contacts.py`
+// (`CONVERTER_REPO` / `CONVERTER_PYTHON` / `CONVERTER_CWD` /
+// `CONVERTER_PYTHONPATH`) so the viewer self-heal produces the *same* sidecar the
+// auditor and the rest of the pipeline already trust. The repo root and python
+// are env-overridable infrastructure config — never an un-overridable hardcoded
+// absolute path — but default to the canonical conda env so the common case
+// needs no setup.
+
+/// Env var overriding the conda python that runs the converter. Default:
+/// [`DEFAULT_CONVERTER_PYTHON`].
+#[cfg(not(target_arch = "wasm32"))]
+const CONVERTER_PYTHON_ENV: &str = "HBT_VIEWER_CONVERTER_PYTHON";
+/// Env var overriding the `simsopt-surrogate` repo root that supplies
+/// `banana_opt` (sets both `cwd` and `PYTHONPATH`). Default:
+/// [`DEFAULT_CONVERTER_REPO`].
+#[cfg(not(target_arch = "wasm32"))]
+const CONVERTER_REPO_ENV: &str = "HBT_VIEWER_CONVERTER_REPO";
+/// Default conda python interpreter (the env's `python3.11`).
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_CONVERTER_PYTHON: &str =
+    "/Users/suhjungdae/code/columbia/simsopt-surrogate/.conda-env/bin/python3.11";
+/// Default `simsopt-surrogate` repo root.
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_CONVERTER_REPO: &str = "/Users/suhjungdae/code/columbia/simsopt-surrogate";
+/// How long to wait for the converter before giving up and falling back to the
+/// reject. A finite-build export is seconds; this bound only guards against a
+/// pathologically hung interpreter so the UI never blocks indefinitely.
+#[cfg(not(target_arch = "wasm32"))]
+const CONVERTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// The resolved `viewer_export` invocation: program, args, working directory, and
+/// `PYTHONPATH`. Split out as a pure function so the command construction is
+/// unit-tested without spawning a process and stays a faithful mirror of the
+/// Python auditor's invocation.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViewerConverterCommand {
+    program: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    pythonpath: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn viewer_converter_command(raw_path: &Path, sidecar_path: &Path) -> ViewerConverterCommand {
+    let program = std::env::var_os(CONVERTER_PYTHON_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONVERTER_PYTHON));
+    let repo = std::env::var_os(CONVERTER_REPO_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONVERTER_REPO));
+    ViewerConverterCommand {
+        program,
+        args: vec![
+            "-m".to_string(),
+            "banana_opt.viewer_export".to_string(),
+            "--input".to_string(),
+            raw_path.to_string_lossy().into_owned(),
+            "--output".to_string(),
+            sidecar_path.to_string_lossy().into_owned(),
+            "--overwrite".to_string(),
+        ],
+        // Mirror `CONVERTER_CWD` (examples/single_stage_optimization, where
+        // `banana_opt` lives) and `CONVERTER_PYTHONPATH` (".:<repo>/src").
+        cwd: repo.join("examples").join("single_stage_optimization"),
+        pythonpath: format!(".:{}", repo.join("src").display()),
+    }
+}
+
+/// Run the `viewer_export` converter to generate `sidecar_path` from `raw_path`.
+/// Best-effort: any failure (missing python, non-zero exit, timeout, spawn
+/// error) returns `Err(message)` and the caller falls back to the reject. Never
+/// panics; the timeout bounds a hung interpreter so the UI cannot freeze
+/// indefinitely.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_viewer_export_converter(raw_path: &Path, sidecar_path: &Path) -> Result<(), String> {
+    let command = viewer_converter_command(raw_path, sidecar_path);
+    if !command.program.exists() {
+        return Err(format!(
+            "converter python not found at '{}' (set {CONVERTER_PYTHON_ENV} to override)",
+            command.program.display()
+        ));
+    }
+
+    let mut child = std::process::Command::new(&command.program)
+        .args(&command.args)
+        .current_dir(&command.cwd)
+        .env("PYTHONPATH", &command.pythonpath)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("could not launch converter '{}': {err}", command.program.display()))?;
+
+    let deadline = std::time::Instant::now() + CONVERTER_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let stderr = child
+                    .stderr
+                    .take()
+                    .and_then(|mut pipe| {
+                        use std::io::Read;
+                        let mut buf = String::new();
+                        pipe.read_to_string(&mut buf).ok().map(|_| buf)
+                    })
+                    .unwrap_or_default();
+                return Err(format!(
+                    "viewer_export exited with {status}: {}",
+                    stderr.trim()
+                ));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "viewer_export timed out after {}s",
+                        CONVERTER_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(err) => return Err(format!("waiting on converter failed: {err}")),
+        }
+    }
 }
 
 fn raw_simsopt_rejection_message(source_name: &str) -> String {
@@ -695,6 +909,7 @@ fn reject_load(message: &str, load_status: &mut DesignLoadStatus) {
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     use super::*;
     use hbt_clearance_core::{CoilSet, Params};
@@ -704,6 +919,10 @@ mod tests {
     const RAW_BANANA_JSON: &str =
         include_str!("../../core/tests/fixtures/boozer_raw_edge_m13.json");
     static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    /// Serializes the process-global `CONVERTER_*` env mutation across the two
+    /// tests that exercise it, so parallel test execution cannot interleave one
+    /// test's override with another's read.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn drop_hover_target_tracks_in_flight_drag() {
@@ -909,6 +1128,181 @@ mod tests {
             .is_some_and(|message| message.contains("converter sidecar")));
 
         std::fs::remove_file(raw_path).expect("temporary raw fixture should be removable");
+    }
+
+    /// A minimal SIMSON graph whose single coil rides an unknown curve class —
+    /// exactly what trips the in-process decoder on a finite-build run
+    /// (`CurveFilament`). Decode returns `UnsupportedCurveClass`, the one
+    /// self-healable outcome, before it ever looks at the current.
+    const RAW_UNSUPPORTED_CURVE_JSON: &str = r#"{
+        "@class": "SIMSON",
+        "simsopt_objs": {
+            "BiotSavart1": {
+                "@class": "BiotSavart",
+                "coils": [{"$type": "ref", "value": "Coil1"}]
+            },
+            "Coil1": {
+                "@class": "Coil",
+                "curve": {"$type": "ref", "value": "Curve1"},
+                "current": {"$type": "ref", "value": "Current1"}
+            },
+            "Curve1": {"@class": "CurveFilament"},
+            "Current1": {"@class": "Current", "current": 1000.0}
+        }
+    }"#;
+
+    #[test]
+    fn viewer_converter_command_mirrors_audit_invocation() {
+        // The constructed command must byte-match the Python auditor's
+        // `_regenerate_legacy_viewer_sidecar` invocation: `python -m
+        // banana_opt.viewer_export --input <raw> --output <sidecar> --overwrite`,
+        // cwd = <repo>/examples/single_stage_optimization, PYTHONPATH = ".:<repo>/src".
+        let raw = Path::new("/runs/x/surf_best_outer_boozer_surface.json");
+        let sidecar = Path::new("/runs/x/surf_best_outer_boozer_surface.viewer.json");
+
+        let env_lock = ENV_LOCK.lock().unwrap();
+        // Default path (no overrides) — the canonical conda env + repo.
+        std::env::remove_var(CONVERTER_PYTHON_ENV);
+        std::env::remove_var(CONVERTER_REPO_ENV);
+        let cmd = viewer_converter_command(raw, sidecar);
+        assert_eq!(cmd.program, PathBuf::from(DEFAULT_CONVERTER_PYTHON));
+        assert_eq!(
+            cmd.args,
+            vec![
+                "-m",
+                "banana_opt.viewer_export",
+                "--input",
+                "/runs/x/surf_best_outer_boozer_surface.json",
+                "--output",
+                "/runs/x/surf_best_outer_boozer_surface.viewer.json",
+                "--overwrite",
+            ]
+        );
+        assert_eq!(
+            cmd.cwd,
+            PathBuf::from(DEFAULT_CONVERTER_REPO)
+                .join("examples")
+                .join("single_stage_optimization")
+        );
+        assert_eq!(
+            cmd.pythonpath,
+            format!(
+                ".:{}",
+                PathBuf::from(DEFAULT_CONVERTER_REPO).join("src").display()
+            )
+        );
+
+        // Env overrides retarget the interpreter and the repo (cwd + PYTHONPATH).
+        std::env::set_var(CONVERTER_PYTHON_ENV, "/opt/py/bin/python3");
+        std::env::set_var(CONVERTER_REPO_ENV, "/elsewhere/simsopt");
+        let cmd = viewer_converter_command(raw, sidecar);
+        assert_eq!(cmd.program, PathBuf::from("/opt/py/bin/python3"));
+        assert_eq!(
+            cmd.cwd,
+            PathBuf::from("/elsewhere/simsopt/examples/single_stage_optimization")
+        );
+        assert_eq!(cmd.pythonpath, ".:/elsewhere/simsopt/src");
+        std::env::remove_var(CONVERTER_PYTHON_ENV);
+        std::env::remove_var(CONVERTER_REPO_ENV);
+        drop(env_lock);
+    }
+
+    #[test]
+    fn unsupported_curve_without_sidecar_falls_back_when_converter_python_missing() {
+        // The full self-heal decision + fallback path with NO real subprocess:
+        // an unsupported-curve-class decode is classified as self-healable, the
+        // self-heal tries the converter, the python is (deliberately) absent, so
+        // it falls back to the fail-closed reject and keeps the current coils.
+        let raw_path = write_temp_design(RAW_UNSUPPORTED_CURVE_JSON);
+
+        let env_lock = ENV_LOCK.lock().unwrap();
+        std::env::set_var(
+            CONVERTER_PYTHON_ENV,
+            "/nonexistent/hbt-viewer-self-heal-no-python",
+        );
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: raw_path.clone(),
+        });
+        app.update();
+        std::env::remove_var(CONVERTER_PYTHON_ENV);
+        drop(env_lock);
+
+        // Fail-closed floor preserved: boot state intact, nothing loaded.
+        let loaded_design = app.world().resource::<LoadedDesignInfo>();
+        assert_eq!(
+            loaded_design.source_name,
+            crate::state::BUNDLED_DEFAULT_SOURCE_NAME
+        );
+        assert_eq!(app.world().resource::<Coils>().0.len(), 0);
+
+        let load_status = app.world().resource::<DesignLoadStatus>();
+        assert_eq!(load_status.severity, DesignLoadSeverity::Error);
+        let message = load_status.message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("self-heal failed") && message.contains("keeping current coils"),
+            "expected a self-heal fallback reject, got: {message}"
+        );
+        // No sidecar should have been written next to the source.
+        assert!(!viewer_sidecar_path(&raw_path).exists());
+
+        std::fs::remove_file(raw_path).expect("temporary raw fixture should be removable");
+    }
+
+    /// End-to-end self-heal against the real conda converter. Ignored by default
+    /// (needs the conda env + a multi-second subprocess); run explicitly with
+    /// `cargo test -- --ignored self_heals_real`. Copies a finite-build source
+    /// AND its sibling `results.json` (which `viewer_export` reads automatically
+    /// to partition the filament packs) into a temp dir, drops the raw file, and
+    /// asserts the converter generated a sidecar that loads.
+    #[test]
+    #[ignore = "spawns the real banana_opt.viewer_export converter; run with --ignored"]
+    fn dropped_finite_build_json_self_heals_real_converter() {
+        let run_dir = Path::new(
+            "/Users/suhjungdae/code/columbia/autoresearch/campaigns/balance_pareto_singlestage_2026-06-17/runs/kappared_a130_mscarclen_fresh_2026-06-19/mpol=10-ntor=10-aa60aabf",
+        );
+        let source = run_dir.join("surf_best_hardware_near_miss_outer_boozer_surface.json");
+        if !source.is_file() {
+            eprintln!("skipping: finite-build source artifact absent: {}", source.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "hbt_viewer_self_heal_{}_{}",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp self-heal dir");
+        let raw_path = dir.join("surf_best_hardware_near_miss_outer_boozer_surface.json");
+        std::fs::copy(&source, &raw_path).expect("copy finite-build source");
+        // The bare viewer_export converter reads a sibling results.json to
+        // partition finite-build packs; mirror the in-situ run-dir layout.
+        let results_src = run_dir.join("results.json");
+        if results_src.is_file() {
+            std::fs::copy(&results_src, dir.join("results.json")).expect("copy sibling results.json");
+        }
+        assert!(!viewer_sidecar_path(&raw_path).exists(), "must start with no sidecar");
+
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: raw_path.clone(),
+        });
+        app.update();
+
+        let load_status = app.world().resource::<DesignLoadStatus>();
+        assert_eq!(
+            load_status.severity,
+            DesignLoadSeverity::Info,
+            "self-heal should have loaded; status: {:?}",
+            load_status.message
+        );
+        assert!(viewer_sidecar_path(&raw_path).exists(), "converter must have written a sidecar");
+        assert!(app.world().resource::<Coils>().0.len() > 0, "coils should be loaded");
+
+        std::fs::remove_dir_all(&dir).expect("remove temp self-heal dir");
     }
 
     #[test]
