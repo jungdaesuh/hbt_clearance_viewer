@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["trimesh>=4", "numpy", "rtree"]
+# dependencies = ["trimesh>=4", "numpy", "rtree", "networkx", "scipy", "libigl"]
 # ///
 """Export CAD-derived hardware SDF grids for banana-coil optimization.
 
@@ -22,6 +22,7 @@ import math
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -31,8 +32,15 @@ REPO = Path(__file__).resolve().parent.parent
 GLB = REPO.parent.parent.parent / "CAD" / "banana_coils" / "hbt_assembly.glb"
 STATIC_HARDWARE_KEYS_PATH = Path(__file__).resolve().parent / "static_hardware_keys.json"
 SEED = 0
-SIGN_METHOD = "watertight_contains_trimesh_nearest"
+SIGN_METHOD = "watertight_pseudonormal_libigl"
+TRIMESH_FALLBACK_SIGN_METHOD = "watertight_contains_trimesh_nearest"
+COMPONENT_UNION_SIGN_METHOD = "component_union_watertight_pseudonormal_libigl"
+REPAIR_METHOD = "split_fill_redundant_singletons_v1"
+COMPONENT_UNION_METHOD = "split_component_union_watertight_v1"
+PER_GROUP_DENSE_BBOX_STORAGE_KIND = "per_group_dense_bbox_grid"
 SPARSE_NARROW_BAND_SHELL_STORAGE_KIND = "sparse_narrow_band_shell"
+SPARSE_NARROW_BAND_SHELL_LAYOUT = "per_group_sparse_narrow_band_shell_v1"
+REPAIR_REDUNDANT_FRAGMENT_TOLERANCE_M = 1.0e-8
 ERROR_BUDGET_COMPONENT_KEYS = (
     "e_sweep_sample_m",
     "e_grid_m",
@@ -40,6 +48,17 @@ ERROR_BUDGET_COMPONENT_KEYS = (
     "e_mesh_m",
     "e_oracle_mapping_m",
 )
+SDF_SIGN_CONVENTION = {
+    "distance_field": "signed_distance_m",
+    "negative": "inside_static_hardware",
+    "positive": "outside_static_hardware",
+    "zero_level": "hardware_surface",
+}
+SDF_MARGIN_CONVENTION = {
+    "effective_margin_m": "safety_margin_m + error_budget_m.e_total_m",
+    "unsafe_when": "sdf_min_m <= effective_margin_m",
+    "narrow_band_m": "must_cover_effective_margin_m",
+}
 
 SDF_GROUPS: dict[str, tuple[str, ...]] = {
     "shells": ("shells",),
@@ -74,6 +93,132 @@ DOCUMENTED_GATE_ONLY = {
         "covered_by": "10-class swept-solid hardware_contact_report oracle",
     },
 }
+
+
+@dataclass(frozen=True)
+class ComponentUnionNearest:
+    components: tuple[object, ...]
+
+    def on_surface(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        query = np.ascontiguousarray(points, dtype=np.float64)
+        best_points = np.empty(query.shape, dtype=np.float64)
+        best_distances = np.full(query.shape[0], np.inf, dtype=np.float64)
+        best_components = np.full(query.shape[0], -1, dtype=np.int64)
+        for component_index, component in enumerate(self.components):
+            lower_bound = _aabb_distance(query, np.asarray(component.bounds, dtype=np.float64))
+            candidate = lower_bound <= best_distances
+            if not np.any(candidate):
+                continue
+            nearest_points, distances, _ = component.nearest.on_surface(query[candidate])
+            nearest_points = np.asarray(nearest_points, dtype=np.float64)
+            distances = np.asarray(distances, dtype=np.float64)
+            if nearest_points.shape != query[candidate].shape or distances.shape != best_distances[candidate].shape:
+                raise ValueError("component-union nearest query returned an unexpected shape")
+            if not np.isfinite(nearest_points).all() or not np.isfinite(distances).all():
+                raise ValueError("component-union nearest query returned non-finite values")
+            candidate_indices = np.flatnonzero(candidate)
+            closer = distances < best_distances[candidate_indices]
+            closer_indices = candidate_indices[closer]
+            best_points[closer_indices] = nearest_points[closer]
+            best_distances[closer_indices] = distances[closer]
+            best_components[closer_indices] = component_index
+        if np.any(best_components < 0):
+            raise ValueError("component-union nearest query has no components")
+        return best_points, best_distances, best_components
+
+
+@dataclass(frozen=True)
+class ComponentUnionMesh:
+    """Signed union over independently watertight component meshes."""
+
+    components: tuple[object, ...]
+
+    @property
+    def is_watertight(self) -> bool:
+        return True
+
+    @property
+    def is_winding_consistent(self) -> bool:
+        return True
+
+    @property
+    def sign_method(self) -> str:
+        return COMPONENT_UNION_SIGN_METHOD
+
+    @property
+    def nearest(self) -> ComponentUnionNearest:
+        return ComponentUnionNearest(self.components)
+
+    @property
+    def bounds(self) -> np.ndarray:
+        bounds = np.asarray(
+            [np.asarray(component.bounds, dtype=np.float64) for component in self.components],
+            dtype=np.float64,
+        )
+        return np.vstack((bounds[:, 0, :].min(axis=0), bounds[:, 1, :].max(axis=0)))
+
+    @property
+    def faces(self) -> np.ndarray:
+        triangle_count = sum(len(component.faces) for component in self.components)
+        return np.empty((triangle_count, 3), dtype=np.int64)
+
+    @property
+    def vertices(self) -> np.ndarray:
+        vertex_count = sum(len(component.vertices) for component in self.components)
+        return np.empty((vertex_count, 3), dtype=np.float64)
+
+    @property
+    def edges_unique_length(self) -> np.ndarray:
+        edge_lengths = [
+            np.asarray(getattr(component, "edges_unique_length", ()), dtype=np.float64)
+            for component in self.components
+        ]
+        if not edge_lengths:
+            return np.empty((0,), dtype=np.float64)
+        return np.concatenate(edge_lengths)
+
+    @property
+    def component_count(self) -> int:
+        return len(self.components)
+
+    @property
+    def component_mesh_qualities(self) -> tuple[dict[str, object], ...]:
+        return tuple(mesh_quality(component) for component in self.components)
+
+    def contains(self, points: np.ndarray) -> np.ndarray:
+        query = np.ascontiguousarray(points, dtype=np.float64)
+        inside = np.zeros(query.shape[0], dtype=bool)
+        for component in self.components:
+            bounds = np.asarray(component.bounds, dtype=np.float64)
+            candidate = (
+                (~inside)
+                & np.all(query >= bounds[0], axis=1)
+                & np.all(query <= bounds[1], axis=1)
+            )
+            if not np.any(candidate):
+                continue
+            component_inside = np.asarray(component.contains(query[candidate]), dtype=bool)
+            if component_inside.shape != inside[candidate].shape:
+                raise ValueError("component-union contains query returned an unexpected shape")
+            candidate_indices = np.flatnonzero(candidate)
+            inside[candidate_indices] = component_inside
+        return inside
+
+
+@dataclass(frozen=True)
+class SparseSignedDistanceShell:
+    indices: np.ndarray
+    values: np.ndarray
+    origin: np.ndarray
+    shape: tuple[int, int, int]
+    dense_cell_count: int
+    candidate_cell_count: int
+
+
+def _aabb_distance(points: np.ndarray, bounds: np.ndarray) -> np.ndarray:
+    below = np.maximum(bounds[0] - points, 0.0)
+    above = np.maximum(points - bounds[1], 0.0)
+    return np.linalg.norm(below + above, axis=1)
 
 
 def sha256_file(path: Path) -> str:
@@ -138,25 +283,72 @@ def world_meshes(scene) -> dict[str, object]:
     return out
 
 
+def resolve_group_nodes(meshes: Mapping[str, object], nodes: Sequence[str]) -> tuple[str, ...]:
+    resolved = []
+    missing = []
+    for node in nodes:
+        split_nodes = sorted(
+            name for name in meshes if name.startswith(f"{node}__solid_")
+        )
+        if node in meshes and split_nodes:
+            raise ValueError(
+                f"GLB contains both aggregate node {node!r} and split solid "
+                f"nodes {split_nodes}; refusing to double-count hardware"
+            )
+        if node in meshes:
+            resolved.append(node)
+        elif split_nodes:
+            resolved.extend(split_nodes)
+        else:
+            missing.append(node)
+    if missing:
+        raise ValueError(f"GLB nodes not found: {missing}; available: {sorted(meshes)}")
+    return tuple(resolved)
+
+
 def group_mesh(meshes: Mapping[str, object], nodes: Sequence[str]):
     import trimesh
 
-    missing = [node for node in nodes if node not in meshes]
-    if missing:
-        raise ValueError(f"GLB nodes not found: {missing}; available: {sorted(meshes)}")
-    return trimesh.util.concatenate([meshes[node] for node in nodes])
+    resolved_nodes = resolve_group_nodes(meshes, nodes)
+    node_meshes = tuple(meshes[node] for node in resolved_nodes)
+    if len(node_meshes) > 1 and all(
+        bool(getattr(mesh, "is_watertight", False))
+        and bool(getattr(mesh, "is_winding_consistent", False))
+        for mesh in node_meshes
+    ):
+        return ComponentUnionMesh(components=node_meshes)
+    return trimesh.util.concatenate(node_meshes)
 
 
 def represented_group_meshes(
     meshes: Mapping[str, object],
 ) -> dict[str, tuple[tuple[str, ...], object]]:
     return {
-        label: (tuple(nodes), group_mesh(meshes, nodes))
+        label: (resolve_group_nodes(meshes, nodes), group_mesh(meshes, nodes))
         for label, nodes in SDF_GROUPS.items()
     }
 
 
 def mesh_quality(mesh) -> dict[str, object]:
+    if isinstance(mesh, ComponentUnionMesh):
+        bounds = mesh.bounds
+        triangle_counts = [len(component.faces) for component in mesh.components]
+        vertex_counts = [len(component.vertices) for component in mesh.components]
+        return {
+            "watertight": True,
+            "winding_consistent": True,
+            "triangle_count": int(sum(triangle_counts)),
+            "vertex_count": int(sum(vertex_counts)),
+            "bounds_m": bounds.tolist(),
+            "extents_m": (bounds[1] - bounds[0]).tolist(),
+            "smallest_edge_length_m": None,
+            "component_union": True,
+            "component_count": mesh.component_count,
+            "component_triangle_count_min": int(min(triangle_counts)),
+            "component_triangle_count_max": int(max(triangle_counts)),
+            "component_vertex_count_min": int(min(vertex_counts)),
+            "component_vertex_count_max": int(max(vertex_counts)),
+        }
     bounds = np.asarray(mesh.bounds, dtype=float)
     edge_lengths = np.asarray(
         getattr(mesh, "edges_unique_length", ()),
@@ -170,7 +362,7 @@ def mesh_quality(mesh) -> dict[str, object]:
         if finite_positive_edges.size == 0
         else float(np.min(finite_positive_edges))
     )
-    return {
+    quality = {
         "watertight": bool(getattr(mesh, "is_watertight", False)),
         "winding_consistent": bool(getattr(mesh, "is_winding_consistent", False)),
         "triangle_count": int(len(mesh.faces)),
@@ -179,6 +371,11 @@ def mesh_quality(mesh) -> dict[str, object]:
         "extents_m": (bounds[1] - bounds[0]).tolist(),
         "smallest_edge_length_m": smallest_edge_length_m,
     }
+    return quality
+
+
+def sign_method_for_mesh(mesh) -> str:
+    return str(getattr(mesh, "sign_method", SIGN_METHOD))
 
 
 def non_watertight_represented_groups(
@@ -195,7 +392,9 @@ def hardware_sdf_diagnostics(
     *,
     represented_meshes: Mapping[str, tuple[Sequence[str], object]],
     static_hardware_keys: Sequence[str],
+    mesh_repairs: Mapping[str, Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
+    repairs = {} if mesh_repairs is None else mesh_repairs
     represented = set(represented_meshes)
     static = list(static_hardware_keys)
     records: list[dict[str, object]] = []
@@ -206,22 +405,23 @@ def hardware_sdf_diagnostics(
             quality = mesh_quality(mesh)
             exportable = bool(quality["watertight"])
             field_kind = SIGNED_FIELD_KIND if exportable else SIGN_AMBIGUOUS_FIELD_KIND
-            records.append(
-                {
-                    "label": label,
-                    "role": REPRESENTED_SDF_ROLE,
-                    "nodes": list(nodes),
-                    "exportable": exportable,
-                    "field_kind": field_kind,
-                    "sign_method": SIGN_METHOD,
-                    "mesh_quality": quality,
-                    "reason": (
-                        "signed SDF export requires a watertight mesh"
-                        if not exportable
-                        else "represented in the optimizer SDF proxy"
-                    ),
-                }
-            )
+            record = {
+                "label": label,
+                "role": REPRESENTED_SDF_ROLE,
+                "nodes": list(nodes),
+                "exportable": exportable,
+                "field_kind": field_kind,
+                "sign_method": sign_method_for_mesh(mesh),
+                "mesh_quality": quality,
+                "reason": (
+                    "signed SDF export requires a watertight mesh"
+                    if not exportable
+                    else "represented in the optimizer SDF proxy"
+                ),
+            }
+            if label in repairs:
+                record["mesh_repair"] = dict(repairs[label])
+            records.append(record)
         elif label in COVERED_BY_OTHER_IN_LOOP:
             records.append(
                 {
@@ -256,26 +456,30 @@ def hardware_sdf_diagnostics(
     for label in extra_represented:
         nodes, mesh = represented_meshes[label]
         quality = mesh_quality(mesh)
-        records.append(
-            {
-                "label": label,
-                "role": EXTRA_REPRESENTED_SDF_ROLE,
-                "nodes": list(nodes),
-                "exportable": bool(quality["watertight"]),
-                "field_kind": (
-                    SIGNED_FIELD_KIND
-                    if bool(quality["watertight"])
-                    else SIGN_AMBIGUOUS_FIELD_KIND
-                ),
-                "sign_method": SIGN_METHOD,
-                "mesh_quality": quality,
-                "reason": "represented in SDF_GROUPS but absent from STATIC_HARDWARE",
-            }
-        )
+        record = {
+            "label": label,
+            "role": EXTRA_REPRESENTED_SDF_ROLE,
+            "nodes": list(nodes),
+            "exportable": bool(quality["watertight"]),
+            "field_kind": (
+                SIGNED_FIELD_KIND
+                if bool(quality["watertight"])
+                else SIGN_AMBIGUOUS_FIELD_KIND
+            ),
+            "sign_method": sign_method_for_mesh(mesh),
+            "mesh_quality": quality,
+            "reason": "represented in SDF_GROUPS but absent from STATIC_HARDWARE",
+        }
+        if label in repairs:
+            record["mesh_repair"] = dict(repairs[label])
+        records.append(record)
     return {
         "schema_version": 1,
         "kind": "hardware_sdf_mesh_diagnostics",
         "sign_method": SIGN_METHOD,
+        "sign_methods": sorted(
+            {sign_method_for_mesh(mesh) for _, mesh in represented_meshes.values()}
+        ),
         "static_hardware_keys": static,
         "represented_sdf_groups": sorted(represented),
         "covered_by_other_in_loop": COVERED_BY_OTHER_IN_LOOP,
@@ -306,6 +510,347 @@ def validate_represented_meshes_exportable(
             f"represented groups {non_watertight}; repair the CAD groups or "
             "mark them gate-only before producing optimizer-loadable SDF manifests"
         )
+
+
+def _edge_counts(mesh) -> tuple[int, int]:
+    edges = np.asarray(mesh.edges_sorted)
+    if edges.size == 0:
+        return 0, 0
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    return int(np.count_nonzero(counts == 1)), int(np.count_nonzero(counts > 2))
+
+
+def _face_centroids(mesh) -> np.ndarray:
+    triangles = np.asarray(mesh.triangles, dtype=np.float64)
+    if triangles.size == 0:
+        return np.empty((0, 3), dtype=np.float64)
+    return triangles.mean(axis=1)
+
+
+def _surface_validation_points(mesh) -> np.ndarray:
+    if isinstance(mesh, ComponentUnionMesh):
+        centroids = [
+            _face_centroids(component)
+            for component in mesh.components
+            if len(component.faces) > 0
+        ]
+        if not centroids:
+            return np.empty((0, 3), dtype=np.float64)
+        return np.concatenate(centroids, axis=0)
+    return _face_centroids(mesh)
+
+
+def _max_nearest_surface_distance(mesh, points: np.ndarray) -> float:
+    if points.size == 0:
+        return 0.0
+    distances = np.asarray(mesh.nearest.on_surface(points)[1], dtype=np.float64)
+    if not np.isfinite(distances).all():
+        raise ValueError("mesh repair surface-distance validation returned non-finite values")
+    return float(np.max(distances))
+
+
+def _validate_mesh_error_budget(mesh_error_budget_m: float) -> None:
+    if not math.isfinite(mesh_error_budget_m) or mesh_error_budget_m < 0.0:
+        raise ValueError("--mesh-error-mm must be finite and non-negative")
+
+
+def _repair_component_for_sdf(
+    *,
+    label: str,
+    component_index: int,
+    component,
+    mesh_error_budget_m: float,
+):
+    if bool(getattr(component, "is_watertight", False)) and bool(
+        getattr(component, "is_winding_consistent", False)
+    ):
+        return component, None
+
+    import trimesh
+
+    original_quality = mesh_quality(component)
+    repaired = component.copy()
+    trimesh.repair.fix_winding(repaired)
+    trimesh.repair.fix_normals(repaired)
+    trimesh.repair.fill_holes(repaired, use_fan=True)
+    if not bool(getattr(repaired, "is_watertight", False)):
+        raise ValueError(
+            f"mesh repair for group {label!r} component {component_index} "
+            "did not produce a watertight mesh"
+        )
+    if not bool(getattr(repaired, "is_winding_consistent", False)):
+        raise ValueError(
+            f"mesh repair for group {label!r} component {component_index} "
+            "did not produce consistent winding"
+        )
+
+    component_to_repaired_m = _max_nearest_surface_distance(
+        repaired,
+        _surface_validation_points(component),
+    )
+    repaired_to_component_m = _max_nearest_surface_distance(
+        component,
+        _surface_validation_points(repaired),
+    )
+    max_centroid_drift_m = max(component_to_repaired_m, repaired_to_component_m)
+    if max_centroid_drift_m > mesh_error_budget_m + 1.0e-12:
+        raise ValueError(
+            f"mesh repair for group {label!r} component {component_index} has "
+            f"centroid drift {max_centroid_drift_m:.6g} m above --mesh-error-mm "
+            f"budget {mesh_error_budget_m:.6g} m"
+        )
+
+    boundary_edges, nonmanifold_edges = _edge_counts(repaired)
+    if boundary_edges or nonmanifold_edges:
+        raise ValueError(
+            f"mesh repair for group {label!r} component {component_index} left "
+            f"boundary/nonmanifold edges: {boundary_edges}/{nonmanifold_edges}"
+        )
+
+    return repaired, {
+        "component_index": component_index,
+        "original_mesh_quality": original_quality,
+        "repaired_mesh_quality": mesh_quality(repaired),
+        "max_component_to_repaired_centroid_distance_m": component_to_repaired_m,
+        "max_repaired_to_component_centroid_distance_m": repaired_to_component_m,
+        "max_centroid_surface_drift_m": max_centroid_drift_m,
+    }
+
+
+def repair_nonwatertight_mesh_for_sdf(
+    *,
+    label: str,
+    mesh,
+    mesh_error_budget_m: float,
+):
+    """Return a watertight mesh plus provenance for explicit repair mode."""
+    if bool(getattr(mesh, "is_watertight", False)):
+        return mesh, None
+    _validate_mesh_error_budget(mesh_error_budget_m)
+
+    import trimesh
+
+    original_quality = mesh_quality(mesh)
+    parts = mesh.copy().split(only_watertight=False)
+    kept_parts = []
+    discarded_fragment_points: list[list[float]] = []
+    discarded_fragment_area_m2 = 0.0
+    discarded_fragment_count = 0
+    for part in parts:
+        if len(part.faces) <= 1:
+            if len(part.faces) == 1:
+                triangle = np.asarray(part.vertices[part.faces[0]], dtype=np.float64)
+                discarded_fragment_points.extend(triangle.tolist())
+                discarded_fragment_points.append(triangle.mean(axis=0).tolist())
+                discarded_fragment_area_m2 += float(part.area)
+                discarded_fragment_count += 1
+            continue
+        trimesh.repair.fix_winding(part)
+        trimesh.repair.fix_normals(part)
+        trimesh.repair.fill_holes(part, use_fan=True)
+        kept_parts.append(part)
+    if not kept_parts:
+        raise ValueError(f"mesh repair for group {label!r} found no nontrivial components")
+
+    repaired = trimesh.util.concatenate(kept_parts)
+    if discarded_fragment_points:
+        fragment_points = np.asarray(discarded_fragment_points, dtype=np.float64)
+        max_fragment_distance_m = _max_nearest_surface_distance(
+            repaired,
+            fragment_points,
+        )
+        if max_fragment_distance_m > REPAIR_REDUNDANT_FRAGMENT_TOLERANCE_M:
+            raise ValueError(
+                f"mesh repair for group {label!r} would discard non-redundant "
+                f"single-triangle fragments; max distance {max_fragment_distance_m:.6g} m"
+            )
+    else:
+        max_fragment_distance_m = 0.0
+
+    if not bool(getattr(repaired, "is_watertight", False)):
+        raise ValueError(f"mesh repair for group {label!r} did not produce a watertight mesh")
+    if not bool(getattr(repaired, "is_winding_consistent", False)):
+        raise ValueError(
+            f"mesh repair for group {label!r} did not produce consistent winding"
+        )
+
+    original_to_repaired_m = _max_nearest_surface_distance(
+        repaired,
+        _face_centroids(mesh),
+    )
+    repaired_to_original_m = _max_nearest_surface_distance(
+        mesh,
+        _face_centroids(repaired),
+    )
+    max_centroid_drift_m = max(original_to_repaired_m, repaired_to_original_m)
+    if max_centroid_drift_m > mesh_error_budget_m + 1.0e-12:
+        raise ValueError(
+            f"mesh repair for group {label!r} has centroid drift "
+            f"{max_centroid_drift_m:.6g} m above --mesh-error-mm budget "
+            f"{mesh_error_budget_m:.6g} m"
+        )
+
+    boundary_edges, nonmanifold_edges = _edge_counts(repaired)
+    if boundary_edges or nonmanifold_edges:
+        raise ValueError(
+            f"mesh repair for group {label!r} left boundary/nonmanifold edges: "
+            f"{boundary_edges}/{nonmanifold_edges}"
+        )
+
+    metadata = {
+        "method": REPAIR_METHOD,
+        "original_mesh_quality": original_quality,
+        "repaired_mesh_quality": mesh_quality(repaired),
+        "component_count": len(parts),
+        "discarded_single_triangle_components": discarded_fragment_count,
+        "discarded_single_triangle_area_m2": discarded_fragment_area_m2,
+        "max_discarded_fragment_distance_m": max_fragment_distance_m,
+        "max_original_to_repaired_centroid_distance_m": original_to_repaired_m,
+        "max_repaired_to_original_centroid_distance_m": repaired_to_original_m,
+        "max_centroid_surface_drift_m": max_centroid_drift_m,
+        "mesh_error_budget_m": mesh_error_budget_m,
+        "redundant_fragment_tolerance_m": REPAIR_REDUNDANT_FRAGMENT_TOLERANCE_M,
+    }
+    return repaired, metadata
+
+
+def prepare_nonwatertight_mesh_for_sdf(
+    *,
+    label: str,
+    mesh,
+    mesh_error_budget_m: float,
+):
+    """Return an optimizer-safe mesh representation for explicit repair mode.
+
+    Multi-component groups are signed as a union of independently watertight
+    components, avoiding artificial caps between adjacent hardware solids.
+    """
+    if bool(getattr(mesh, "is_watertight", False)):
+        return mesh, None
+    _validate_mesh_error_budget(mesh_error_budget_m)
+
+    parts = mesh.copy().split(only_watertight=False)
+    kept_parts = []
+    repaired_components: list[dict[str, object]] = []
+    original_to_export_distances_m: list[float] = []
+    export_to_original_distances_m: list[float] = []
+    component_drifts_m: list[float] = []
+    discarded_fragment_points: list[list[float]] = []
+    discarded_fragment_area_m2 = 0.0
+    discarded_fragment_count = 0
+    for component_index, part in enumerate(parts):
+        if len(part.faces) <= 1:
+            if len(part.faces) == 1:
+                triangle = np.asarray(part.vertices[part.faces[0]], dtype=np.float64)
+                discarded_fragment_points.extend(triangle.tolist())
+                discarded_fragment_points.append(triangle.mean(axis=0).tolist())
+                discarded_fragment_area_m2 += float(part.area)
+                discarded_fragment_count += 1
+            continue
+        export_part, component_repair = _repair_component_for_sdf(
+            label=label,
+            component_index=component_index,
+            component=part,
+            mesh_error_budget_m=mesh_error_budget_m,
+        )
+        kept_parts.append(export_part)
+        if component_repair is not None:
+            repaired_components.append(component_repair)
+            original_to_export_distances_m.append(
+                float(component_repair["max_component_to_repaired_centroid_distance_m"])
+            )
+            export_to_original_distances_m.append(
+                float(component_repair["max_repaired_to_component_centroid_distance_m"])
+            )
+            component_drifts_m.append(
+                float(component_repair["max_centroid_surface_drift_m"])
+            )
+        else:
+            original_to_export_distances_m.append(0.0)
+            export_to_original_distances_m.append(0.0)
+            component_drifts_m.append(0.0)
+
+    if not kept_parts:
+        raise ValueError(f"mesh repair for group {label!r} found no nontrivial components")
+    export_mesh = (
+        kept_parts[0]
+        if len(kept_parts) == 1
+        else ComponentUnionMesh(components=tuple(kept_parts))
+    )
+
+    if discarded_fragment_points:
+        fragment_points = np.asarray(discarded_fragment_points, dtype=np.float64)
+        max_fragment_distance_m = _max_nearest_surface_distance(
+            export_mesh,
+            fragment_points,
+        )
+        if max_fragment_distance_m > REPAIR_REDUNDANT_FRAGMENT_TOLERANCE_M:
+            raise ValueError(
+                f"mesh repair for group {label!r} would discard non-redundant "
+                f"single-triangle fragments; max distance {max_fragment_distance_m:.6g} m"
+            )
+    else:
+        max_fragment_distance_m = 0.0
+
+    original_to_export_m = max(original_to_export_distances_m)
+    export_to_original_m = max(export_to_original_distances_m)
+    max_centroid_drift_m = max(component_drifts_m)
+    if max_centroid_drift_m > mesh_error_budget_m + 1.0e-12:
+        raise ValueError(
+            f"mesh repair for group {label!r} has centroid drift "
+            f"{max_centroid_drift_m:.6g} m above --mesh-error-mm budget "
+            f"{mesh_error_budget_m:.6g} m"
+        )
+
+    metadata = {
+        "method": (
+            COMPONENT_UNION_METHOD
+            if isinstance(export_mesh, ComponentUnionMesh)
+            else REPAIR_METHOD
+        ),
+        "sign_method": sign_method_for_mesh(export_mesh),
+        "original_mesh_quality": mesh_quality(mesh),
+        "export_mesh_quality": mesh_quality(export_mesh),
+        "source_component_count": len(parts),
+        "export_component_count": len(kept_parts),
+        "discarded_single_triangle_components": discarded_fragment_count,
+        "discarded_single_triangle_area_m2": discarded_fragment_area_m2,
+        "max_discarded_fragment_distance_m": max_fragment_distance_m,
+        "max_original_to_export_centroid_distance_m": original_to_export_m,
+        "max_export_to_original_centroid_distance_m": export_to_original_m,
+        "max_centroid_surface_drift_m": max_centroid_drift_m,
+        "mesh_error_budget_m": mesh_error_budget_m,
+        "redundant_fragment_tolerance_m": REPAIR_REDUNDANT_FRAGMENT_TOLERANCE_M,
+    }
+    if repaired_components:
+        metadata["repaired_components"] = repaired_components
+    return export_mesh, metadata
+
+
+def prepare_represented_meshes_for_export(
+    represented_meshes: Mapping[str, tuple[Sequence[str], object]],
+    *,
+    repair_nonwatertight: bool,
+    mesh_error_budget_m: float,
+) -> tuple[
+    dict[str, tuple[Sequence[str], object]],
+    dict[str, Mapping[str, object]],
+]:
+    prepared: dict[str, tuple[Sequence[str], object]] = {}
+    repairs: dict[str, Mapping[str, object]] = {}
+    for label, (nodes, mesh) in represented_meshes.items():
+        if repair_nonwatertight:
+            export_mesh, repair = prepare_nonwatertight_mesh_for_sdf(
+                label=label,
+                mesh=mesh,
+                mesh_error_budget_m=mesh_error_budget_m,
+            )
+        else:
+            export_mesh, repair = mesh, None
+        prepared[label] = (nodes, export_mesh)
+        if repair is not None:
+            repairs[label] = repair
+    return prepared, repairs
 
 
 def sdf_error_budget(
@@ -445,7 +990,57 @@ def group_spacing_mm(
     return float(per_group_spacing_mm.get(label, default_spacing_mm))
 
 
-def _signed_surface_values(mesh, points: np.ndarray, batch_size: int) -> np.ndarray:
+def _mesh_vertices_faces(mesh) -> tuple[np.ndarray, np.ndarray] | None:
+    if isinstance(mesh, ComponentUnionMesh):
+        return None
+    vertices = getattr(mesh, "vertices", None)
+    faces = getattr(mesh, "faces", None)
+    if vertices is None or faces is None:
+        return None
+    vertex_array = np.ascontiguousarray(vertices, dtype=np.float64)
+    face_array = np.ascontiguousarray(faces, dtype=np.int64)
+    if vertex_array.ndim != 2 or vertex_array.shape[1] != 3:
+        return None
+    if face_array.ndim != 2 or face_array.shape[1] != 3:
+        return None
+    if vertex_array.shape[0] == 0 or face_array.shape[0] == 0:
+        return None
+    return vertex_array, face_array
+
+
+def _libigl_signed_values(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    points: np.ndarray,
+    batch_size: int,
+) -> np.ndarray:
+    import igl
+
+    values = np.empty(points.shape[0], dtype=np.float64)
+    sign_type = igl.SignedDistanceType.SIGNED_DISTANCE_TYPE_PSEUDONORMAL
+    for start in range(0, points.shape[0], batch_size):
+        stop = min(start + batch_size, points.shape[0])
+        batch = np.ascontiguousarray(points[start:stop], dtype=np.float64)
+        signed_distances, _, _, _ = igl.signed_distance(
+            batch,
+            vertices,
+            faces,
+            sign_type,
+        )
+        signed_distances = np.asarray(signed_distances, dtype=np.float64)
+        if signed_distances.shape != values[start:stop].shape:
+            raise ValueError("libigl signed-distance query returned an unexpected shape")
+        if not np.isfinite(signed_distances).all():
+            raise ValueError("libigl signed-distance query returned non-finite values")
+        values[start:stop] = signed_distances
+    return values
+
+
+def _trimesh_signed_surface_values(
+    mesh,
+    points: np.ndarray,
+    batch_size: int,
+) -> np.ndarray:
     values = np.empty(points.shape[0], dtype=np.float64)
     for start in range(0, points.shape[0], batch_size):
         stop = min(start + batch_size, points.shape[0])
@@ -460,6 +1055,24 @@ def _signed_surface_values(mesh, points: np.ndarray, batch_size: int) -> np.ndar
             raise ValueError("mesh.contains returned an unexpected shape")
         values[start:stop] = np.where(inside, -distances, distances)
     return values
+
+
+def _signed_surface_values(mesh, points: np.ndarray, batch_size: int) -> np.ndarray:
+    if isinstance(mesh, ComponentUnionMesh):
+        values = np.full(points.shape[0], np.inf, dtype=np.float64)
+        for component in mesh.components:
+            component_values = _signed_surface_values(component, points, batch_size)
+            values = np.minimum(values, component_values)
+        if not np.isfinite(values).all():
+            raise ValueError("component-union signed-distance query returned no values")
+        return values
+
+    mesh_arrays = _mesh_vertices_faces(mesh)
+    if mesh_arrays is not None:
+        vertices, faces = mesh_arrays
+        return _libigl_signed_values(vertices, faces, points, batch_size)
+
+    return _trimesh_signed_surface_values(mesh, points, batch_size)
 
 
 def signed_distance_grid(
@@ -510,6 +1123,151 @@ def signed_distance_grid(
     return grid, origin
 
 
+def _mesh_components(mesh) -> tuple[object, ...]:
+    if isinstance(mesh, ComponentUnionMesh):
+        return mesh.components
+    return (mesh,)
+
+
+def _sparse_triangle_yz_ranges_by_x(
+    mesh,
+    *,
+    origin: np.ndarray,
+    shape: tuple[int, int, int],
+    spacing_m: float,
+    narrow_band_m: float,
+    group_label: str,
+) -> list[list[tuple[int, int, int, int]]]:
+    ranges_by_x: list[list[tuple[int, int, int, int]]] = [
+        [] for _ in range(shape[0])
+    ]
+    shape_array = np.asarray(shape, dtype=np.int64)
+    for component in _mesh_components(mesh):
+        mesh_arrays = _mesh_vertices_faces(component)
+        if mesh_arrays is None:
+            raise ValueError(
+                "sparse narrow-band SDF export requires triangle vertices/faces "
+                f"for group {group_label!r}"
+            )
+        vertices, faces = mesh_arrays
+        for start in range(0, faces.shape[0], 100_000):
+            stop = min(start + 100_000, faces.shape[0])
+            triangles = vertices[faces[start:stop]]
+            lower = np.min(triangles, axis=1) - narrow_band_m
+            upper = np.max(triangles, axis=1) + narrow_band_m
+            lower_index = np.floor((lower - origin) / spacing_m).astype(np.int64)
+            upper_index = np.ceil((upper - origin) / spacing_m).astype(np.int64)
+            lower_index = np.maximum(lower_index, 0)
+            upper_index = np.minimum(upper_index, shape_array - 1)
+            valid = np.all(lower_index <= upper_index, axis=1)
+            for lo, hi in zip(lower_index[valid], upper_index[valid]):
+                x_start, y_start, z_start = (int(value) for value in lo)
+                x_stop, y_stop, z_stop = (int(value) for value in hi)
+                yz_range = (y_start, y_stop + 1, z_start, z_stop + 1)
+                for x_index in range(x_start, x_stop + 1):
+                    ranges_by_x[x_index].append(yz_range)
+    return ranges_by_x
+
+
+def sparse_signed_distance_shell(
+    mesh,
+    *,
+    spacing_m: float,
+    narrow_band_m: float,
+    max_cells: int,
+    query_batch_size: int,
+    group_label: str,
+) -> SparseSignedDistanceShell:
+    if query_batch_size <= 0:
+        raise ValueError("--query-batch-size must be positive")
+    if max_cells <= 0:
+        raise ValueError("--max-cells-per-group must be positive")
+    if not math.isfinite(spacing_m) or spacing_m <= 0.0:
+        raise ValueError("spacing_m must be finite and positive")
+    if not math.isfinite(narrow_band_m) or narrow_band_m <= 0.0:
+        raise ValueError("narrow_band_m must be finite and positive")
+    if not bool(getattr(mesh, "is_watertight", False)):
+        raise ValueError(
+            "cannot export optimizer-safe sparse hardware SDF for non-watertight "
+            f"group {group_label!r}; repair the CAD group or keep it gate-only"
+        )
+    bounds = np.asarray(mesh.bounds, dtype=float)
+    origin = bounds[0] - narrow_band_m
+    upper = bounds[1] + narrow_band_m
+    shape_array = np.ceil((upper - origin) / spacing_m).astype(np.int64) + 1
+    shape = (int(shape_array[0]), int(shape_array[1]), int(shape_array[2]))
+    dense_cell_count = int(np.prod(shape_array))
+    ranges_by_x = _sparse_triangle_yz_ranges_by_x(
+        mesh,
+        origin=origin,
+        shape=shape,
+        spacing_m=spacing_m,
+        narrow_band_m=narrow_band_m,
+        group_label=group_label,
+    )
+
+    indices_chunks: list[np.ndarray] = []
+    values_chunks: list[np.ndarray] = []
+    candidate_cell_count = 0
+    stored_cell_count = 0
+    ys = origin[1] + spacing_m * np.arange(shape[1])
+    zs = origin[2] + spacing_m * np.arange(shape[2])
+    for x_index, yz_ranges in enumerate(ranges_by_x):
+        if not yz_ranges:
+            continue
+        yz_mask = np.zeros((shape[1], shape[2]), dtype=bool)
+        for y_start, y_stop, z_start, z_stop in yz_ranges:
+            yz_mask[y_start:y_stop, z_start:z_stop] = True
+        y_indices, z_indices = np.nonzero(yz_mask)
+        candidate_cell_count += int(y_indices.size)
+        if y_indices.size == 0:
+            continue
+        x = origin[0] + spacing_m * x_index
+        query_points = np.column_stack(
+            (
+                np.full(y_indices.shape[0], x, dtype=np.float64),
+                ys[y_indices],
+                zs[z_indices],
+            )
+        )
+        values = _signed_surface_values(mesh, query_points, query_batch_size)
+        if not np.isfinite(values).all():
+            raise ValueError(f"SDF values for group {group_label!r} must be finite")
+        in_band = np.abs(values) <= narrow_band_m + 1.0e-12
+        if not np.any(in_band):
+            continue
+        x_indices = np.full(np.count_nonzero(in_band), x_index, dtype=np.int32)
+        stored_indices = np.column_stack(
+            (
+                x_indices,
+                y_indices[in_band].astype(np.int32, copy=False),
+                z_indices[in_band].astype(np.int32, copy=False),
+            )
+        )
+        indices_chunks.append(stored_indices)
+        values_chunks.append(values[in_band].astype(np.float32, copy=False))
+        stored_cell_count += int(stored_indices.shape[0])
+        if stored_cell_count > max_cells:
+            raise ValueError(
+                f"sparse SDF shell would store {stored_cell_count} cells for "
+                f"group {group_label!r}, above --max-cells-per-group {max_cells}; "
+                "increase spacing or reduce narrow-band"
+            )
+
+    if not indices_chunks:
+        raise ValueError(f"sparse SDF shell for group {group_label!r} stored no cells")
+    indices = np.ascontiguousarray(np.concatenate(indices_chunks, axis=0), dtype=np.int32)
+    values = np.ascontiguousarray(np.concatenate(values_chunks, axis=0), dtype=np.float32)
+    return SparseSignedDistanceShell(
+        indices=indices,
+        values=values,
+        origin=origin,
+        shape=shape,
+        dense_cell_count=dense_cell_count,
+        candidate_cell_count=candidate_cell_count,
+    )
+
+
 def build_manifest(
     *,
     data_file: Path,
@@ -524,6 +1282,7 @@ def build_manifest(
     error_budget_m: Mapping[str, float],
     exporter_commit: str,
     storage_kind: str | None = None,
+    storage_layout: str | None = None,
     per_group_spacing_policy_m: Mapping[str, float] | None = None,
 ) -> dict[str, object]:
     represented_groups = [str(group["label"]) for group in groups]
@@ -547,6 +1306,8 @@ def build_manifest(
         "safety_margin_m": safety_margin_m,
         "error_budget_m": dict(error_budget_m),
         "effective_margin_m": effective_margin_m,
+        "sign_convention": SDF_SIGN_CONVENTION,
+        "margin_convention": SDF_MARGIN_CONVENTION,
         "sampling_seed": SEED,
         "static_hardware_keys": list(static_hardware_keys),
         "groups": list(groups),
@@ -564,6 +1325,8 @@ def build_manifest(
     }
     if storage_kind is not None:
         manifest["storage_kind"] = storage_kind
+    if storage_layout is not None:
+        manifest["storage_layout"] = storage_layout
     if per_group_spacing_policy_m is not None:
         group_labels = {str(group["label"]) for group in groups}
         unknown_labels = sorted(set(per_group_spacing_policy_m) - group_labels)
@@ -593,6 +1356,7 @@ def export_hardware_sdf_at_spacing(
     spacing_mm: float,
     out_manifest: Path,
     out_data: Path,
+    mesh_repairs: Mapping[str, Mapping[str, object]] | None = None,
     per_group_spacing_mm: Mapping[str, float] | None = None,
 ) -> None:
     spacing_m = spacing_mm / 1000.0
@@ -614,7 +1378,9 @@ def export_hardware_sdf_at_spacing(
 
     fields: dict[str, np.ndarray] = {}
     group_specs = []
+    repairs = {} if mesh_repairs is None else mesh_repairs
     spacing_overrides = {} if per_group_spacing_mm is None else per_group_spacing_mm
+    use_sparse_shell = bool(getattr(args, "sparse_narrow_band_shell", False))
     per_group_spacing_policy_m: dict[str, float] | None = (
         {}
         if spacing_overrides
@@ -641,39 +1407,88 @@ def export_hardware_sdf_at_spacing(
             group_error_budget_m,
         )
         validate_narrow_band_margin(narrow_band_m, group_effective_margin_m)
-        grid, origin = signed_distance_grid(
-            mesh,
-            spacing_m=group_spacing_m,
-            narrow_band_m=narrow_band_m,
-            max_cells=args.max_cells_per_group,
-            query_batch_size=args.query_batch_size,
-            group_label=label,
-        )
         key = field_key(label)
-        fields[key] = grid
-        group_spec = {
-            "label": label,
-            "field_key": key,
-            "nodes": list(nodes),
-            "origin_m": [float(v) for v in origin],
-            "spacing_m": group_spacing_m,
-            "shape": list(grid.shape),
-            "sign_method": SIGN_METHOD,
-            "effective_margin_m": group_effective_margin_m,
-            "error_budget_m": group_error_budget_m,
-            "mesh_quality": mesh_quality(mesh),
-        }
+        if use_sparse_shell:
+            shell = sparse_signed_distance_shell(
+                mesh,
+                spacing_m=group_spacing_m,
+                narrow_band_m=narrow_band_m,
+                max_cells=args.max_cells_per_group,
+                query_batch_size=args.query_batch_size,
+                group_label=label,
+            )
+            sparse_indices_key = f"{key}_sparse_indices"
+            sparse_values_key = f"{key}_sparse_values"
+            fields[sparse_indices_key] = shell.indices
+            fields[sparse_values_key] = shell.values
+            group_spec = {
+                "label": label,
+                "field_key": key,
+                "nodes": list(nodes),
+                "origin_m": [float(v) for v in shell.origin],
+                "spacing_m": group_spacing_m,
+                "shape": list(shell.shape),
+                "storage_layout": SPARSE_NARROW_BAND_SHELL_LAYOUT,
+                "sparse_indices_key": sparse_indices_key,
+                "sparse_values_key": sparse_values_key,
+                "stored_cell_count": int(shell.indices.shape[0]),
+                "sparse_default_value_m": group_effective_margin_m,
+                "dense_cell_count": shell.dense_cell_count,
+                "candidate_cell_count": shell.candidate_cell_count,
+                "sign_method": sign_method_for_mesh(mesh),
+                "effective_margin_m": group_effective_margin_m,
+                "error_budget_m": group_error_budget_m,
+                "mesh_quality": mesh_quality(mesh),
+            }
+            print(
+                f"{label:23s} sparse_cells={shell.indices.shape[0]} "
+                f"dense_shape={shell.shape} spacing={1000.0 * group_spacing_m:.3g} mm "
+                f"origin={[round(float(v), 5) for v in shell.origin]}",
+                flush=True,
+            )
+        else:
+            grid, origin = signed_distance_grid(
+                mesh,
+                spacing_m=group_spacing_m,
+                narrow_band_m=narrow_band_m,
+                max_cells=args.max_cells_per_group,
+                query_batch_size=args.query_batch_size,
+                group_label=label,
+            )
+            fields[key] = grid
+            group_spec = {
+                "label": label,
+                "field_key": key,
+                "nodes": list(nodes),
+                "origin_m": [float(v) for v in origin],
+                "spacing_m": group_spacing_m,
+                "shape": list(grid.shape),
+                "sign_method": sign_method_for_mesh(mesh),
+                "effective_margin_m": group_effective_margin_m,
+                "error_budget_m": group_error_budget_m,
+                "mesh_quality": mesh_quality(mesh),
+            }
+            print(
+                f"{label:23s} grid={grid.shape} spacing={1000.0 * group_spacing_m:.3g} mm "
+                f"origin={[round(float(v), 5) for v in origin]}",
+                flush=True,
+            )
         if per_group_spacing_policy_m is not None:
             per_group_spacing_policy_m[label] = group_spacing_m
+        if label in repairs:
+            group_spec["mesh_repair"] = dict(repairs[label])
         group_specs.append(group_spec)
-        print(
-            f"{label:23s} grid={grid.shape} spacing={1000.0 * group_spacing_m:.3g} mm "
-            f"origin={[round(float(v), 5) for v in origin]}"
-        )
 
     out_data.parent.mkdir(parents=True, exist_ok=True)
     out_manifest.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out_data, **fields)
+    storage_kind: str | None = None
+    storage_layout: str | None = None
+    if use_sparse_shell:
+        storage_kind = SPARSE_NARROW_BAND_SHELL_STORAGE_KIND
+        storage_layout = SPARSE_NARROW_BAND_SHELL_LAYOUT
+    elif spacing_overrides:
+        storage_kind = PER_GROUP_DENSE_BBOX_STORAGE_KIND
     manifest = build_manifest(
         data_file=Path(os.path.relpath(out_data, out_manifest.parent)),
         data_sha256=sha256_file(out_data),
@@ -686,14 +1501,13 @@ def export_hardware_sdf_at_spacing(
         safety_margin_m=safety_margin_m,
         error_budget_m=error_budget_m,
         exporter_commit=source_commit(REPO),
-        storage_kind=(
-            SPARSE_NARROW_BAND_SHELL_STORAGE_KIND if spacing_overrides else None
-        ),
+        storage_kind=storage_kind,
+        storage_layout=storage_layout,
         per_group_spacing_policy_m=per_group_spacing_policy_m,
     )
     out_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True))
-    print(f"wrote {out_manifest}")
-    print(f"wrote {out_data}")
+    print(f"wrote {out_manifest}", flush=True)
+    print(f"wrote {out_data}", flush=True)
 
 
 def export_hardware_sdf(args: argparse.Namespace) -> None:
@@ -708,10 +1522,16 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
     scene = trimesh.load(args.glb, force="scene")
     meshes = world_meshes(scene)
     represented_meshes = represented_group_meshes(meshes)
+    represented_meshes, mesh_repairs = prepare_represented_meshes_for_export(
+        represented_meshes,
+        repair_nonwatertight=bool(getattr(args, "repair_nonwatertight", False)),
+        mesh_error_budget_m=args.mesh_error_mm / 1000.0,
+    )
     static_hardware_keys = load_static_hardware_keys(args.static_hardware_keys)
     diagnostics = hardware_sdf_diagnostics(
         represented_meshes=represented_meshes,
         static_hardware_keys=static_hardware_keys,
+        mesh_repairs=mesh_repairs,
     )
     write_hardware_sdf_diagnostics(args.diagnostics_json, diagnostics)
     validate_static_hardware_coverage(
@@ -729,9 +1549,10 @@ def export_hardware_sdf(args: argparse.Namespace) -> None:
             spacing_mm=spacing_mm,
             out_manifest=out_manifest,
             out_data=out_data,
+            mesh_repairs=mesh_repairs,
             per_group_spacing_mm=per_group_spacing_mm,
         )
-    print(f"wrote {args.diagnostics_json}")
+    print(f"wrote {args.diagnostics_json}", flush=True)
 
 
 def main() -> None:
@@ -750,7 +1571,7 @@ def main() -> None:
         help=(
             "Override grid spacing for one represented SDF group. Repeat for "
             "multiple groups. This mode writes spacing_mode=per_group, "
-            "per_group_spacing_policy, and storage_kind=sparse_narrow_band_shell "
+            "per_group_spacing_policy, and storage_kind=per_group_dense_bbox_grid "
             "in the manifest; it cannot be combined with --sweep-spacing-mm."
         ),
     )
@@ -769,6 +1590,26 @@ def main() -> None:
     parser.add_argument("--sign-error-mm", type=float, required=True)
     parser.add_argument("--mesh-error-mm", type=float, required=True)
     parser.add_argument("--oracle-mapping-error-mm", type=float, required=True)
+    parser.add_argument(
+        "--repair-nonwatertight",
+        action="store_true",
+        help=(
+            "Explicitly prepare non-watertight represented groups before SDF export. "
+            "Independently watertight components are signed as a union; any hole-fill "
+            "or fragment-drop drift must fit within --mesh-error-mm, with provenance "
+            "written to diagnostics and the manifest."
+        ),
+    )
+    parser.add_argument(
+        "--sparse-narrow-band-shell",
+        action="store_true",
+        help=(
+            "Write sparse narrow-band shell payloads instead of dense local "
+            "bounding-box grids. Each group stores sparse index/value arrays and "
+            "manifest storage_layout=per_group_sparse_narrow_band_shell_v1, with "
+            "sparse_default_value_m declaring omitted-cell semantics."
+        ),
+    )
     parser.add_argument("--max-cells-per-group", type=int, default=8_000_000)
     parser.add_argument("--query-batch-size", type=int, default=200_000)
     parser.add_argument(
