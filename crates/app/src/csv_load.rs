@@ -760,7 +760,11 @@ fn run_viewer_export_converter(raw_path: &Path, sidecar_path: &Path) -> Result<(
         .current_dir(&command.cwd)
         .env("PYTHONPATH", &command.pythonpath)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+        // stdout is never read (success returns Ok; only stderr is consumed, on failure), so
+        // null it: a piped-but-undrained stdout could fill its OS buffer mid-run and deadlock
+        // the poll-wait loop below until the timeout. stderr stays piped — bounded converter
+        // error text, drained after exit.
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|err| format!("could not launch converter '{}': {err}", command.program.display()))?;
