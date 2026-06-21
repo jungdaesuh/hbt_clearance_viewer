@@ -510,6 +510,9 @@ enum ViolationToggle {
     NearMisses,
     /// Filter the loaded-design list to designs in violation (`show_violations_only`).
     ViolationsOnly,
+    /// Tie-break the worst-first list by newest-loaded instead of oldest-loaded
+    /// (`newest_loaded_first`).
+    NewestLoadedFirst,
 }
 
 impl ViolationToggle {
@@ -519,6 +522,7 @@ impl ViolationToggle {
             ViolationToggle::IsolateHits => "Isolate hits",
             ViolationToggle::NearMisses => "Show near-misses",
             ViolationToggle::ViolationsOnly => "Show violations only",
+            ViolationToggle::NewestLoadedFirst => "Newest loaded first",
         }
     }
 
@@ -528,6 +532,7 @@ impl ViolationToggle {
             ViolationToggle::IsolateHits => filter.isolate_hits,
             ViolationToggle::NearMisses => filter.show_near_misses,
             ViolationToggle::ViolationsOnly => filter.show_violations_only,
+            ViolationToggle::NewestLoadedFirst => filter.newest_loaded_first,
         }
     }
 
@@ -538,6 +543,9 @@ impl ViolationToggle {
             ViolationToggle::NearMisses => filter.show_near_misses = !filter.show_near_misses,
             ViolationToggle::ViolationsOnly => {
                 filter.show_violations_only = !filter.show_violations_only
+            }
+            ViolationToggle::NewestLoadedFirst => {
+                filter.newest_loaded_first = !filter.newest_loaded_first
             }
         }
     }
@@ -1109,6 +1117,7 @@ fn spawn_tools(commands: &mut Commands, parent: Entity) {
     add_violation_toggle(commands, scroll, ViolationToggle::IsolateHits);
     add_violation_toggle(commands, scroll, ViolationToggle::NearMisses);
     add_violation_toggle(commands, scroll, ViolationToggle::ViolationsOnly);
+    add_violation_toggle(commands, scroll, ViolationToggle::NewestLoadedFirst);
     add_loaded_design_list(commands, scroll);
     add_selection_inspector(commands, scroll);
 
@@ -2932,7 +2941,9 @@ fn sync_loaded_design_list(
     // Worst-first: a hit design sits above a near design sits above a clear one, so
     // the part needing attention is at the top of the list instead of buried by
     // load order.
-    for design in sort_designs_by_severity(&loaded_jsons.designs, &hardware) {
+    for design in
+        sort_designs_by_severity(&loaded_jsons.designs, &hardware, filter.newest_loaded_first)
+    {
         let summary = design
             .visible
             .then(|| design_violation_summary(&hardware, design.id))
@@ -2972,25 +2983,44 @@ fn sync_loaded_design_list(
     }
 }
 
-/// The loaded designs reordered worst-violation-first for the panel list, keeping
-/// load order among equal-severity designs (a stable sort). Pure over the designs +
+/// The loaded designs reordered worst-violation-first for the panel list, with load
+/// order as the tie-break among equal-severity designs: ascending design id
+/// (oldest-loaded first) unless `newest_loaded_first`, which descends it
+/// (newest-loaded first). Design ids increase monotonically with load order
+/// ([`LoadedJsonDesigns::add`]), so they ARE the load order. Pure over the designs +
 /// the latest report so the ordering is unit-tested without a `World`. Returns
 /// references in the new order — the underlying [`LoadedJsonDesigns`] is untouched.
 fn sort_designs_by_severity<'a>(
     designs: &'a [LoadedJsonDesign],
     hardware: &HardwareContacts,
+    newest_loaded_first: bool,
 ) -> Vec<&'a LoadedJsonDesign> {
-    let mut ordered: Vec<&LoadedJsonDesign> = designs.iter().collect();
-    // Stable sort by descending severity rank: hits first, then near, clear,
-    // checking, hidden last. `sort_by_key` is stable, so equal ranks keep load order.
-    ordered.sort_by_key(|design| {
-        let summary = design
-            .visible
-            .then(|| design_violation_summary(hardware, design.id))
-            .flatten();
-        std::cmp::Reverse(design_sort_rank(design_badge(design.visible, summary)))
+    // Decorate each design with its severity rank once — the summary lookup is the
+    // costly part — then order by rank descending (hits first, then near, clear,
+    // checking, hidden last) with load order breaking ties explicitly.
+    let mut ranked: Vec<(u8, &LoadedJsonDesign)> = designs
+        .iter()
+        .map(|design| {
+            let summary = design
+                .visible
+                .then(|| design_violation_summary(hardware, design.id))
+                .flatten();
+            (
+                design_sort_rank(design_badge(design.visible, summary)),
+                design,
+            )
+        })
+        .collect();
+    ranked.sort_by(|(rank_a, a), (rank_b, b)| {
+        rank_b.cmp(rank_a).then_with(|| {
+            if newest_loaded_first {
+                b.id.cmp(&a.id)
+            } else {
+                a.id.cmp(&b.id)
+            }
+        })
     });
-    ordered
+    ranked.into_iter().map(|(_, design)| design).collect()
 }
 
 /// Worst-first rank of a design's list badge: `Hit` (4) is worst, `Hidden` (0) is
@@ -4202,12 +4232,37 @@ mod tests {
             violation(3, HardwareSeverity::Hit),
         ]));
 
-        let order: Vec<&str> = sort_designs_by_severity(&designs, &hardware)
+        let order: Vec<&str> = sort_designs_by_severity(&designs, &hardware, false)
             .iter()
             .map(|d| d.info.source_name.as_str())
             .collect();
-        // Hits first (stable: hit-a before hit-b), then near, then clear.
+        // Hits first (oldest-loaded: hit-a before hit-b), then near, then clear.
         assert_eq!(order, vec!["hit-a", "hit-b", "near", "clear"]);
+    }
+
+    #[test]
+    fn design_list_newest_loaded_first_reverses_only_the_load_order_tie_break() {
+        // Same load order as the oldest-first case, but the two same-severity hits
+        // must now surface newest-loaded first (hit-b before hit-a). Severity still
+        // leads, so the near and clear designs keep their ranked positions.
+        let designs = vec![
+            design(0, "clear"),
+            design(1, "hit-a"),
+            design(2, "near"),
+            design(3, "hit-b"),
+        ];
+        let hardware = HardwareContacts(Some(vec![
+            violation(0, HardwareSeverity::Clear),
+            violation(1, HardwareSeverity::Hit),
+            violation(2, HardwareSeverity::Near),
+            violation(3, HardwareSeverity::Hit),
+        ]));
+
+        let order: Vec<&str> = sort_designs_by_severity(&designs, &hardware, true)
+            .iter()
+            .map(|d| d.info.source_name.as_str())
+            .collect();
+        assert_eq!(order, vec!["hit-b", "hit-a", "near", "clear"]);
     }
 
     #[test]
@@ -5111,24 +5166,22 @@ mod tests {
 
     #[test]
     fn violation_toggle_maps_each_control_to_its_own_field() {
-        for toggle in [
+        let all = [
             ViolationToggle::IsolateHits,
             ViolationToggle::NearMisses,
             ViolationToggle::ViolationsOnly,
-        ] {
+            ViolationToggle::NewestLoadedFirst,
+        ];
+        for toggle in all {
             let mut filter = ViolationFilter::default();
             assert!(!toggle.is_on(&filter));
             toggle.flip(&mut filter);
             assert!(toggle.is_on(&filter), "{:?} should read back on", toggle);
-            // Flipping one control must not move the other two.
-            let others_set = [
-                ViolationToggle::IsolateHits,
-                ViolationToggle::NearMisses,
-                ViolationToggle::ViolationsOnly,
-            ]
-            .into_iter()
-            .filter(|t| *t != toggle)
-            .any(|t| t.is_on(&filter));
+            // Flipping one control must not move any of the others.
+            let others_set = all
+                .into_iter()
+                .filter(|t| *t != toggle)
+                .any(|t| t.is_on(&filter));
             assert!(!others_set, "{:?} leaked into another field", toggle);
         }
     }
