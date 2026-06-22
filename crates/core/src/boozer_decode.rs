@@ -3,19 +3,31 @@
 //!
 //! The viewer otherwise consumes only the preconverted `.viewer.json` artifact
 //! emitted by the external Python converter. This module is the dependency-free
-//! equivalent for the banana-coil family: it walks the SIMSON GSON object graph
-//! and evaluates each banana centerline analytically — a `CurveCWSFourierCPP`
-//! (a 1-D Fourier map to surface angles `(φ,θ)` composed with a
-//! `SurfaceRZFourier`) plus its `RotatedCurve` symmetry copies — then assembles
-//! the same artifact the `.viewer.json` path produces, so the whole
+//! equivalent for the banana-coil family: it walks the SIMSON GSON object graph,
+//! identifies the banana coils, evaluates each centerline analytically, and
+//! assembles the same artifact the `.viewer.json` path produces, so the whole
 //! validate / apply / render pipeline downstream is reused unchanged.
 //!
-//! Only banana coils are rendered; toroidal-field `CurveXYZFourier` coils
-//! contribute their current to `tf_current_kA` and are not drawn (matching the
-//! converter's default `--coil-scope banana`). The emitted artifact is
-//! `centerline_only`: the app's `coils` plugin already rebuilds the display tube
-//! and U-channel frame from each centerline via `geom::u_channel_from_params`,
-//! so a precomputed mesh overlay would only duplicate it.
+//! Banana coils carry one of two parametrizations, identified exactly as the
+//! converter's coil-group manifest does — by representation, then by position:
+//!   * a `CurveCWSFourierCPP` (a 1-D Fourier map to surface angles `(φ,θ)`
+//!     composed with a `SurfaceRZFourier`), possibly behind `RotatedCurve`
+//!     symmetry copies — the winding-surface form used by most runs; or
+//!   * a `CurveXYZFourier` (independent x/y/z Fourier series) — the free-form
+//!     form a strict-vacuum control run produces. A graph with *no* CWS coils is
+//!     decoded only when its coil count is exactly the vacuum layout (20 TF + 10
+//!     banana, no proxy/VF); then the banana coils are the block after the TF
+//!     coils, mirroring the converter's contiguous TF→banana manifest. Any other
+//!     all-`CurveXYZFourier` graph (e.g. a free-form run that also carries
+//!     proxy/VF coils) is refused rather than guessed at, since the raw JSON
+//!     carries no coil-group manifest.
+//!
+//! Toroidal-field `CurveXYZFourier` coils contribute their current to
+//! `tf_current_kA` and are not drawn (matching the converter's default
+//! `--coil-scope banana`). The emitted artifact is `centerline_only`: the app's
+//! `coils` plugin already rebuilds the display tube and U-channel frame from each
+//! centerline via `geom::u_channel_from_params`, so a precomputed mesh overlay
+//! would only duplicate it.
 //!
 //! Geometry conventions mirror simsopt exactly and are pinned against golden
 //! converter output by `tests/boozer_decode_parity.rs`. The graph format lives
@@ -37,6 +49,19 @@ use std::fmt;
 const BANANA_CURVE_CLASS: &str = "CurveCWSFourierCPP";
 /// Symmetry-unwrapped base-curve class of a toroidal-field coil.
 const TF_CURVE_CLASS: &str = "CurveXYZFourier";
+/// Banana-coil count of the HBT-EP coil-group contract: every banana run carries
+/// this many banana coils, placed after the toroidal-field block. SSOT:
+/// `banana_opt/finite_current_profiles.py` (`default_num_banana_coils`, identical
+/// across the vacuum/wataru/jhalpern30 profiles). Used only by the all-`CurveXYZFourier`
+/// fallback; CWS runs are identified by class and need no count.
+const BANANA_COIL_COUNT: usize = 10;
+/// Toroidal-field coil count of the *vacuum* layout (20 TF + 10 banana, no
+/// proxy/VF coils). SSOT: `VACUUM_PROFILE.default_num_tf_coils` in
+/// `banana_opt/finite_current_profiles.py`. The all-`CurveXYZFourier` fallback
+/// uses this both to confirm the graph is exactly the vacuum layout — the layout
+/// whose banana coils are stored as `CurveXYZFourier` with no proxy/VF coils after
+/// them — and to skip the TF block to reach the banana block.
+const VACUUM_TF_COIL_COUNT: usize = 20;
 
 /// A failure decoding raw Simsopt JSON. This is an external-input boundary, so
 /// every variant is loud and names the offending node, class, or field.
@@ -80,7 +105,7 @@ impl fmt::Display for BoozerDecodeError {
             Self::NoBananaCoils => {
                 write!(
                     f,
-                    "no {BANANA_CURVE_CLASS} coils in BiotSavart; not a banana run"
+                    "no {BANANA_CURVE_CLASS} coils and the {TF_CURVE_CLASS} coil count is not the vacuum banana layout; not a recognized banana run"
                 )
             }
             Self::UnsupportedCurveClass(class) => {
@@ -142,14 +167,8 @@ pub fn decode_boozer_surface_json(
         let curve = graph.field(coil, "Coil", "curve")?;
         match graph.base_curve_class(curve)? {
             BANANA_CURVE_CLASS => {
-                let points = graph.curve_gamma(curve, &mut memo)?;
-                let current = graph.coil_current(coil)?;
-                let id = format!("banana_{:03}", coils.len() + 1);
-                coils.push(RenderedCoil {
-                    id,
-                    current_a: Some(current),
-                    points,
-                });
+                let ordinal = coils.len() + 1;
+                coils.push(graph.render_banana_coil(coil_ref, ordinal, &mut memo)?);
             }
             TF_CURVE_CLASS => {
                 if tf_current_a.is_none() {
@@ -161,7 +180,24 @@ pub fn decode_boozer_surface_json(
     }
 
     if coils.is_empty() {
-        return Err(BoozerDecodeError::NoBananaCoils);
+        // No CurveCWSFourierCPP coils, yet every coil parsed (an unknown class
+        // would have returned UnsupportedCurveClass above): an all-CurveXYZFourier
+        // graph. Banana coils are stored free-form only in the vacuum layout
+        // (20 TF + 10 banana, no proxy/VF), where the banana block is exactly the
+        // coils after the TF block. A finite-current run that also free-forms its
+        // bananas appends proxy/VF coils *after* them (manifest order is
+        // TF→banana→proxy→VF), and the raw BiotSavart JSON carries no coil-group
+        // manifest to locate the banana block (it lives in the sibling
+        // results.json the converter reads). So any count other than the vacuum
+        // layout is refused — never mis-sliced into proxy/VF coils.
+        // `tf_current_a` already holds the leading (TF) coil's current.
+        if coil_refs.len() != VACUUM_TF_COIL_COUNT + BANANA_COIL_COUNT {
+            return Err(BoozerDecodeError::NoBananaCoils);
+        }
+        for coil_ref in &coil_refs[VACUUM_TF_COIL_COUNT..] {
+            let ordinal = coils.len() + 1;
+            coils.push(graph.render_banana_coil(coil_ref, ordinal, &mut memo)?);
+        }
     }
 
     let finite_i = graph.has_finite_current_boozer_surface();
@@ -379,9 +415,29 @@ impl<'a> Graph<'a> {
         Ok(class)
     }
 
+    /// Assemble one rendered banana coil from its coil reference: evaluate the
+    /// centerline (CWS, CurveXYZFourier, or either behind `RotatedCurve`) and read
+    /// its current. `ordinal` is the 1-based id position, matching the converter's
+    /// `banana_{index + 1:03d}`.
+    fn render_banana_coil(
+        &self,
+        coil_ref: &'a Value,
+        ordinal: usize,
+        memo: &mut HashMap<*const Value, Vec<Point>>,
+    ) -> Result<RenderedCoil, BoozerDecodeError> {
+        let coil = self.deref(coil_ref)?;
+        let curve = self.field(coil, "Coil", "curve")?;
+        Ok(RenderedCoil {
+            id: format!("banana_{ordinal:03}"),
+            current_a: Some(self.coil_current(coil)?),
+            points: self.curve_gamma(curve, memo)?,
+        })
+    }
+
     /// Metre-frame centerline of a (possibly symmetry-rotated) banana curve.
-    /// `RotatedCurve` wrappers apply their rigid transform to the inner gamma;
-    /// the shared base `CurveCWSFourierCPP` is evaluated once and memoized.
+    /// `RotatedCurve` wrappers apply their rigid transform to the inner gamma; the
+    /// base curve is a `CurveCWSFourierCPP` or a `CurveXYZFourier`, evaluated once
+    /// and memoized by node identity (shared bases are computed a single time).
     fn curve_gamma(
         &self,
         value: &'a Value,
@@ -410,6 +466,15 @@ impl<'a> Graph<'a> {
                 memo.insert(key, points.clone());
                 Ok(points)
             }
+            Some(TF_CURVE_CLASS) => {
+                let key = node as *const Value;
+                if let Some(points) = memo.get(&key) {
+                    return Ok(points.clone());
+                }
+                let points = self.xyz_fourier_gamma(node)?;
+                memo.insert(key, points.clone());
+                Ok(points)
+            }
             other => Err(BoozerDecodeError::UnsupportedCurveClass(
                 other.unwrap_or("<unknown>").to_string(),
             )),
@@ -435,6 +500,45 @@ impl<'a> Graph<'a> {
         let surf_dofs = self.dofs_by_name(surf, "SurfaceRZFourier")?;
         let points = surface_rz_xyz(&surf_dofs, nfp, &phi, &theta)?;
 
+        for point in &points {
+            if !point.iter().all(|c| c.is_finite()) {
+                return Err(BoozerDecodeError::NonFinite("centerline point".to_string()));
+            }
+        }
+        Ok(points)
+    }
+
+    /// Evaluate a `CurveXYZFourier` centerline. Each Cartesian coordinate is an
+    /// independent real Fourier series in the quadpoint parameter `t∈[0,1)`:
+    /// `x(t) = xc(0) + Σ_{k=1..order} xc(k)·cos(2πkt) + xs(k)·sin(2πkt)` (likewise
+    /// `y` with `yc`/`ys`, `z` with `zc`/`zs`). Mirrors simsopt's
+    /// `CurveXYZFourier.gamma`; coefficients are read by simsopt dof name so the
+    /// decode is robust to dof ordering, and an absent harmonic is zero.
+    fn xyz_fourier_gamma(&self, node: &'a Value) -> Result<Vec<Point>, BoozerDecodeError> {
+        let order = as_u64(node, TF_CURVE_CLASS, "order")? as usize;
+        let quadpoints = self.f64_array(
+            self.field(node, TF_CURVE_CLASS, "quadpoints")?,
+            TF_CURVE_CLASS,
+            "quadpoints",
+        )?;
+        let dofs = self.dofs_by_name(node, TF_CURVE_CLASS)?;
+        let coeff = |name: String| dofs.get(&name).copied().unwrap_or(0.0);
+        let points: Vec<Point> = quadpoints
+            .iter()
+            .map(|&t| {
+                let ll = TAU * t;
+                let axis = |prefix: char| {
+                    let mut value = coeff(format!("{prefix}c(0)"));
+                    for k in 1..=order {
+                        let angle = k as f64 * ll;
+                        value += coeff(format!("{prefix}c({k})")) * angle.cos()
+                            + coeff(format!("{prefix}s({k})")) * angle.sin();
+                    }
+                    value
+                };
+                [axis('x'), axis('y'), axis('z')]
+            })
+            .collect();
         for point in &points {
             if !point.iter().all(|c| c.is_finite()) {
                 return Err(BoozerDecodeError::NonFinite("centerline point".to_string()));
@@ -691,6 +795,33 @@ mod tests {
         assert!(!BoozerDecodeError::NoBananaCoils.is_unsupported_curve_class());
         assert!(!BoozerDecodeError::NonFinite("coil current".to_string())
             .is_unsupported_curve_class());
+    }
+
+    #[test]
+    fn all_xyz_fourier_graph_off_the_vacuum_layout_is_refused_not_mis_sliced() {
+        // A free-form (CurveXYZFourier) banana run that also carries finite-current
+        // proxy/VF coils serializes as an all-CurveXYZFourier graph whose count is
+        // not the vacuum layout (20 TF + 10 banana → e.g. +1 proxy +20 VF = 51).
+        // The banana block is then no longer the trailing coils, so the decoder
+        // must refuse rather than slice the trailing coils (which would render VF
+        // coils as bananas). It is a hard reject, not converter-self-healable.
+        let coil = json!({
+            "@class": "Coil",
+            "curve": {"@class": TF_CURVE_CLASS},
+            "current": {"@class": "Current", "current": -80000.0},
+        });
+        let coils = vec![coil; VACUUM_TF_COIL_COUNT + BANANA_COIL_COUNT + 1];
+        let root = json!({ "simsopt_objs": { "bs": {"@class": "BiotSavart", "coils": coils} } });
+
+        let err = decode_boozer_surface_json(&root.to_string(), "off_layout.json").unwrap_err();
+        assert!(
+            matches!(err, BoozerDecodeError::NoBananaCoils),
+            "an off-vacuum-layout all-CurveXYZFourier graph must be refused, got {err:?}"
+        );
+        assert!(
+            !err.is_unsupported_curve_class(),
+            "the refusal is a hard reject, not a converter self-heal"
+        );
     }
 
     #[test]

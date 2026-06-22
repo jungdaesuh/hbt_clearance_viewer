@@ -85,3 +85,17 @@ fn edge_m13_decode_matches_golden() {
         "surf_opt_boozer_surface.json",
     );
 }
+
+#[test]
+fn slid_clean_xyz_banana_decode_matches_golden() {
+    // A strict-vacuum control run with no CurveCWSFourierCPP coils: its banana
+    // coils are stored as free-form CurveXYZFourier. The decoder must identify
+    // them by manifest position (the trailing banana block) and reproduce the
+    // converter's centerlines via the XYZ-Fourier gamma — the case that used to
+    // fall through to the converter sidecar.
+    assert_parity(
+        include_str!("fixtures/boozer_raw_slid_clean_xyz.json"),
+        include_str!("fixtures/boozer_golden_slid_clean_xyz.viewer.json"),
+        "surf_opt_boozer_surface.json",
+    );
+}
