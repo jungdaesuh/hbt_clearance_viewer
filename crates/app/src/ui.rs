@@ -516,8 +516,11 @@ enum ViolationToggle {
     NearMisses,
     /// Filter the loaded-design list to designs in violation (`show_violations_only`).
     ViolationsOnly,
-    /// Tie-break the worst-first list by newest-loaded instead of oldest-loaded
-    /// (`newest_loaded_first`).
+    /// Order the loaded-design list worst-violation-first instead of by load order
+    /// (`worst_violation_first`).
+    WorstViolationFirst,
+    /// Order the loaded-design list newest-loaded first instead of oldest-loaded
+    /// first (`newest_loaded_first`).
     NewestLoadedFirst,
 }
 
@@ -528,7 +531,22 @@ impl ViolationToggle {
             ViolationToggle::IsolateHits => "Isolate hits",
             ViolationToggle::NearMisses => "Show near-misses",
             ViolationToggle::ViolationsOnly => "Show violations only",
+            ViolationToggle::WorstViolationFirst => "Worst violation first",
             ViolationToggle::NewestLoadedFirst => "Newest loaded first",
+        }
+    }
+
+    /// Filter-aware label. Identical to [`label`](Self::label) except that
+    /// `NewestLoadedFirst` narrows to "(ties)" while `worst_violation_first` is on:
+    /// in that mode it only reorders designs *within* a severity band, so the qualifier
+    /// makes the narrowed role visible instead of looking inert on a uniform-severity
+    /// list.
+    fn contextual_label(self, filter: &ViolationFilter) -> &'static str {
+        match self {
+            ViolationToggle::NewestLoadedFirst if filter.worst_violation_first => {
+                "Newest loaded first (ties)"
+            }
+            _ => self.label(),
         }
     }
 
@@ -538,6 +556,7 @@ impl ViolationToggle {
             ViolationToggle::IsolateHits => filter.isolate_hits,
             ViolationToggle::NearMisses => filter.show_near_misses,
             ViolationToggle::ViolationsOnly => filter.show_violations_only,
+            ViolationToggle::WorstViolationFirst => filter.worst_violation_first,
             ViolationToggle::NewestLoadedFirst => filter.newest_loaded_first,
         }
     }
@@ -550,6 +569,9 @@ impl ViolationToggle {
             ViolationToggle::ViolationsOnly => {
                 filter.show_violations_only = !filter.show_violations_only
             }
+            ViolationToggle::WorstViolationFirst => {
+                filter.worst_violation_first = !filter.worst_violation_first
+            }
             ViolationToggle::NewestLoadedFirst => {
                 filter.newest_loaded_first = !filter.newest_loaded_first
             }
@@ -560,6 +582,13 @@ impl ViolationToggle {
 /// Tags a checkbox glyph `Text` so its visibility tracks its toggle's state.
 #[derive(Component, Debug, Clone, Copy)]
 struct ViolationToggleGlyph(ViolationToggle);
+
+/// Tags a violation-toggle's label `Text` so its wording can track filter state —
+/// the `NewestLoadedFirst` label narrows to "(ties)" while worst-first is on (see
+/// [`ViolationToggle::contextual_label`]). Most toggles' labels never change, but the
+/// reflection is generic so any future contextual label rides the same path.
+#[derive(Component, Debug, Clone, Copy)]
+struct ViolationToggleLabel(ViolationToggle);
 
 /// Tags a violation-toggle button row so its fill can show an "active" style while
 /// the toggle is on — the visual cue that isolate-hits is overriding group
@@ -1123,6 +1152,7 @@ fn spawn_tools(commands: &mut Commands, parent: Entity) {
     add_violation_toggle(commands, scroll, ViolationToggle::IsolateHits);
     add_violation_toggle(commands, scroll, ViolationToggle::NearMisses);
     add_violation_toggle(commands, scroll, ViolationToggle::ViolationsOnly);
+    add_violation_toggle(commands, scroll, ViolationToggle::WorstViolationFirst);
     add_violation_toggle(commands, scroll, ViolationToggle::NewestLoadedFirst);
     add_loaded_design_list(commands, scroll);
     add_selection_inspector(commands, scroll);
@@ -1675,6 +1705,7 @@ fn add_violation_toggle(commands: &mut Commands, parent: Entity, toggle: Violati
                     ..default()
                 },
                 TextColor(TXT),
+                ViolationToggleLabel(toggle),
             ));
         });
 }
@@ -2804,6 +2835,7 @@ fn sync_violation_toggles(
     filter: Res<ViolationFilter>,
     mut glyphs: Query<(&ViolationToggleGlyph, &mut Node)>,
     mut buttons: Query<(&ViolationToggleButton, &mut BackgroundColor)>,
+    mut labels: Query<(&ViolationToggleLabel, &mut Text)>,
 ) {
     if !filter.is_changed() {
         return;
@@ -2817,6 +2849,12 @@ fn sync_violation_toggles(
         } else {
             Color::NONE
         };
+    }
+    for (label, mut text) in labels.iter_mut() {
+        let wanted = label.0.contextual_label(&filter);
+        if text.0 != wanted {
+            text.0 = wanted.to_string();
+        }
     }
 }
 
@@ -2936,12 +2974,16 @@ fn sync_loaded_design_list(
     }
 
     let mut visible_rows = 0usize;
-    // Worst-first: a hit design sits above a near design sits above a clear one, so
-    // the part needing attention is at the top of the list instead of buried by
-    // load order.
-    for design in
-        sort_designs_by_severity(&loaded_jsons.designs, &hardware, filter.newest_loaded_first)
-    {
+    // Default: rows stay in load order (oldest-first, or newest-first when toggled),
+    // independent of severity or visibility — so a row never moves when its checkbox
+    // is toggled, when it is selected, or when the async report lands. Opt into
+    // `worst_violation_first` to surface the part needing attention at the top.
+    for design in order_designs_for_list(
+        &loaded_jsons.designs,
+        &hardware,
+        filter.worst_violation_first,
+        filter.newest_loaded_first,
+    ) {
         let summary = design
             .visible
             .then(|| design_violation_summary(&hardware, design.id))
@@ -2981,21 +3023,40 @@ fn sync_loaded_design_list(
     }
 }
 
-/// The loaded designs reordered worst-violation-first for the panel list, with load
-/// order as the tie-break among equal-severity designs: ascending design id
-/// (oldest-loaded first) unless `newest_loaded_first`, which descends it
-/// (newest-loaded first). Design ids increase monotonically with load order
-/// ([`LoadedJsonDesigns::add`]), so they ARE the load order. Pure over the designs +
-/// the latest report so the ordering is unit-tested without a `World`. Returns
-/// references in the new order — the underlying [`LoadedJsonDesigns`] is untouched.
-fn sort_designs_by_severity<'a>(
+/// The loaded designs ordered for the panel list. Two independent controls:
+///
+/// - `worst_violation_first` off (default): pure load order. The order depends only on
+///   load order — never on a design's violation severity or visibility — so a row never
+///   moves when its checkbox is toggled, when it is selected, or when the async contact
+///   report lands.
+/// - `worst_violation_first` on: severity-first (hits above near-misses above clears,
+///   `Checking` then `Hidden` last) so the part needing attention surfaces at the top,
+///   with load order breaking ties among equal-severity designs.
+///
+/// `newest_loaded_first` is the load-order direction either way: `false` is
+/// oldest-loaded first, `true` newest-loaded first. Design ids increase monotonically
+/// with load order ([`LoadedJsonDesigns::add`]), so they ARE the load order. Pure over
+/// the designs + the latest report so the ordering is unit-tested without a `World`.
+/// Returns references in the new order — the underlying [`LoadedJsonDesigns`] is
+/// untouched.
+fn order_designs_for_list<'a>(
     designs: &'a [LoadedJsonDesign],
     hardware: &HardwareContacts,
+    worst_violation_first: bool,
     newest_loaded_first: bool,
 ) -> Vec<&'a LoadedJsonDesign> {
+    // Both arms ultimately break ties on `id`, which [`LoadedJsonDesigns::add`] assigns
+    // from a monotonic, never-reused counter. Ids are therefore unique, so the order is
+    // uniquely determined independent of `sort_by` stability. The determinism rests on
+    // that invariant living in `add` — if ids ever became reusable, this order would
+    // silently turn stability-dependent.
+    if !worst_violation_first {
+        let mut ordered: Vec<&LoadedJsonDesign> = designs.iter().collect();
+        ordered.sort_by(|a, b| load_order(&a.id, &b.id, newest_loaded_first));
+        return ordered;
+    }
     // Decorate each design with its severity rank once — the summary lookup is the
-    // costly part — then order by rank descending (hits first, then near, clear,
-    // checking, hidden last) with load order breaking ties explicitly.
+    // costly part — then order by rank descending with load order breaking ties.
     let mut ranked: Vec<(u8, &LoadedJsonDesign)> = designs
         .iter()
         .map(|design| {
@@ -3010,20 +3071,33 @@ fn sort_designs_by_severity<'a>(
         })
         .collect();
     ranked.sort_by(|(rank_a, a), (rank_b, b)| {
-        rank_b.cmp(rank_a).then_with(|| {
-            if newest_loaded_first {
-                b.id.cmp(&a.id)
-            } else {
-                a.id.cmp(&b.id)
-            }
-        })
+        rank_b
+            .cmp(rank_a)
+            .then_with(|| load_order(&a.id, &b.id, newest_loaded_first))
     });
     ranked.into_iter().map(|(_, design)| design).collect()
 }
 
+/// Compare two design ids by load order: ascending (oldest-loaded first) unless
+/// `newest_loaded_first`, which descends it (newest-loaded first). Shared by both
+/// list orderings so the load-order direction can never drift between them.
+fn load_order(
+    a: &LoadedDesignId,
+    b: &LoadedDesignId,
+    newest_loaded_first: bool,
+) -> std::cmp::Ordering {
+    let ascending = a.cmp(b);
+    if newest_loaded_first {
+        ascending.reverse()
+    } else {
+        ascending
+    }
+}
+
 /// Worst-first rank of a design's list badge: `Hit` (4) is worst, `Hidden` (0) is
-/// last. Drives [`sort_designs_by_severity`]; the coil counts inside `Hit`/`Near`
-/// don't affect the rank (same-severity designs keep load order).
+/// last. Drives the worst-violation-first arm of [`order_designs_for_list`]; the coil
+/// counts inside `Hit`/`Near` don't affect the rank (same-severity designs keep load
+/// order).
 fn design_sort_rank(badge: DesignBadge) -> u8 {
     match badge {
         DesignBadge::Hit { .. } => 4,
@@ -4220,7 +4294,8 @@ mod tests {
         }
     }
 
-    /// A hardware report flagging `json{design_id+1}:coil` at the given severity.
+    /// A hardware report flagging `json{design_id+1}:coil` at the given severity, for
+    /// the worst-violation-first ordering tests.
     fn violation(design_id: LoadedDesignId, severity: HardwareSeverity) -> HardwareViolation {
         let overlapping = severity == HardwareSeverity::Hit;
         HardwareViolation {
@@ -4244,42 +4319,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn design_list_sorts_worst_violation_first_keeping_load_order_in_ties() {
-        // Load order: clear, hit, near, hit. After a report, the list must surface
-        // the two hits first (in their load order), then the near, then the clear.
-        let designs = vec![
+    /// The four-design fixture shared by the ordering tests, in load order:
+    /// clear, hit, near, hit.
+    fn ordering_fixture() -> Vec<LoadedJsonDesign> {
+        vec![
             design(0, "clear"),
             design(1, "hit-a"),
             design(2, "near"),
             design(3, "hit-b"),
-        ];
-        let hardware = HardwareContacts(Some(vec![
-            violation(0, HardwareSeverity::Clear),
-            violation(1, HardwareSeverity::Hit),
-            violation(2, HardwareSeverity::Near),
-            violation(3, HardwareSeverity::Hit),
-        ]));
+        ]
+    }
 
-        let order: Vec<&str> = sort_designs_by_severity(&designs, &hardware, false)
-            .iter()
-            .map(|d| d.info.source_name.as_str())
-            .collect();
-        // Hits first (oldest-loaded: hit-a before hit-b), then near, then clear.
-        assert_eq!(order, vec!["hit-a", "hit-b", "near", "clear"]);
+    fn ordered_names<'a>(designs: &'a [&'a LoadedJsonDesign]) -> Vec<&'a str> {
+        designs.iter().map(|d| d.info.source_name.as_str()).collect()
     }
 
     #[test]
-    fn design_list_newest_loaded_first_reverses_only_the_load_order_tie_break() {
-        // Same load order as the oldest-first case, but the two same-severity hits
-        // must now surface newest-loaded first (hit-b before hit-a). Severity still
-        // leads, so the near and clear designs keep their ranked positions.
-        let designs = vec![
-            design(0, "clear"),
-            design(1, "hit-a"),
-            design(2, "near"),
-            design(3, "hit-b"),
-        ];
+    fn design_list_orders_by_load_order_ignoring_violation_severity() {
+        // worst_violation_first OFF: the list must stay in load order regardless of
+        // severity — a hit never jumps above an earlier-loaded clear — so a row cannot
+        // move when its checkbox is toggled or a report lands. Severity reports are
+        // present to prove they do not perturb the order.
+        let designs = ordering_fixture();
         let hardware = HardwareContacts(Some(vec![
             violation(0, HardwareSeverity::Clear),
             violation(1, HardwareSeverity::Hit),
@@ -4287,11 +4348,82 @@ mod tests {
             violation(3, HardwareSeverity::Hit),
         ]));
 
-        let order: Vec<&str> = sort_designs_by_severity(&designs, &hardware, true)
-            .iter()
-            .map(|d| d.info.source_name.as_str())
-            .collect();
-        assert_eq!(order, vec!["hit-b", "hit-a", "near", "clear"]);
+        let order = order_designs_for_list(&designs, &hardware, false, false);
+        assert_eq!(ordered_names(&order), vec!["clear", "hit-a", "near", "hit-b"]);
+    }
+
+    #[test]
+    fn design_list_newest_loaded_first_reverses_the_load_order() {
+        // worst_violation_first OFF, newest-loaded first: the whole list reverses by
+        // load order (newest id first), still independent of severity.
+        let designs = ordering_fixture();
+
+        let order = order_designs_for_list(&designs, &HardwareContacts(None), false, true);
+        assert_eq!(ordered_names(&order), vec!["hit-b", "near", "hit-a", "clear"]);
+    }
+
+    #[test]
+    fn design_list_worst_violation_first_surfaces_hits_keeping_load_order_in_ties() {
+        // worst_violation_first ON: the two hits surface first (in load order: hit-a
+        // before hit-b), then the near, then the clear.
+        let designs = ordering_fixture();
+        let hardware = HardwareContacts(Some(vec![
+            violation(0, HardwareSeverity::Clear),
+            violation(1, HardwareSeverity::Hit),
+            violation(2, HardwareSeverity::Near),
+            violation(3, HardwareSeverity::Hit),
+        ]));
+
+        let order = order_designs_for_list(&designs, &hardware, true, false);
+        assert_eq!(ordered_names(&order), vec!["hit-a", "hit-b", "near", "clear"]);
+    }
+
+    #[test]
+    fn design_list_worst_violation_first_breaks_ties_by_newest_loaded() {
+        // worst_violation_first ON with newest-loaded first: severity still leads, but
+        // the two same-severity hits now surface newest-loaded first (hit-b before
+        // hit-a); the near and clear keep their ranked positions.
+        let designs = ordering_fixture();
+        let hardware = HardwareContacts(Some(vec![
+            violation(0, HardwareSeverity::Clear),
+            violation(1, HardwareSeverity::Hit),
+            violation(2, HardwareSeverity::Near),
+            violation(3, HardwareSeverity::Hit),
+        ]));
+
+        let order = order_designs_for_list(&designs, &hardware, true, true);
+        assert_eq!(ordered_names(&order), vec!["hit-b", "hit-a", "near", "clear"]);
+    }
+
+    #[test]
+    fn design_list_worst_violation_first_sinks_hidden_designs_below_visible_ones() {
+        // Visibility gates the severity lookup, so a hidden design is rank `Hidden`
+        // and sinks to the bottom under worst-first — even when its own (ignored)
+        // report is a hit. Proves a hidden hit never jumps above a visible clear.
+        let mut hidden_hit = design(0, "hidden");
+        hidden_hit.visible = false;
+        let designs = vec![hidden_hit, design(1, "clear"), design(2, "hit")];
+        let hardware = HardwareContacts(Some(vec![
+            violation(0, HardwareSeverity::Hit),
+            violation(1, HardwareSeverity::Clear),
+            violation(2, HardwareSeverity::Hit),
+        ]));
+
+        let order = order_designs_for_list(&designs, &hardware, true, false);
+        assert_eq!(ordered_names(&order), vec!["hit", "clear", "hidden"]);
+    }
+
+    #[test]
+    fn design_list_worst_violation_first_before_report_keeps_load_order_above_hidden() {
+        // Before any report lands (`HardwareContacts::None`) every visible design is
+        // `Checking` (equal rank), so worst-first falls back to load order among them,
+        // with a hidden design (rank `Hidden`) still last.
+        let mut hidden = design(1, "hidden");
+        hidden.visible = false;
+        let designs = vec![design(0, "a"), hidden, design(2, "b")];
+
+        let order = order_designs_for_list(&designs, &HardwareContacts(None), true, false);
+        assert_eq!(ordered_names(&order), vec!["a", "b", "hidden"]);
     }
 
     #[test]
@@ -5199,6 +5331,7 @@ mod tests {
             ViolationToggle::IsolateHits,
             ViolationToggle::NearMisses,
             ViolationToggle::ViolationsOnly,
+            ViolationToggle::WorstViolationFirst,
             ViolationToggle::NewestLoadedFirst,
         ];
         for toggle in all {
@@ -5212,6 +5345,31 @@ mod tests {
                 .filter(|t| *t != toggle)
                 .any(|t| t.is_on(&filter));
             assert!(!others_set, "{:?} leaked into another field", toggle);
+        }
+    }
+
+    #[test]
+    fn newest_loaded_first_label_narrows_to_ties_only_under_worst_first() {
+        let mut filter = ViolationFilter::default();
+        // Off (default): the plain label, since it orders the whole list.
+        assert_eq!(
+            ViolationToggle::NewestLoadedFirst.contextual_label(&filter),
+            "Newest loaded first"
+        );
+        // Worst-first on: it only breaks ties, so the label says so.
+        filter.worst_violation_first = true;
+        assert_eq!(
+            ViolationToggle::NewestLoadedFirst.contextual_label(&filter),
+            "Newest loaded first (ties)"
+        );
+        // Every other toggle's label is unaffected by worst_violation_first.
+        for toggle in [
+            ViolationToggle::IsolateHits,
+            ViolationToggle::NearMisses,
+            ViolationToggle::ViolationsOnly,
+            ViolationToggle::WorstViolationFirst,
+        ] {
+            assert_eq!(toggle.contextual_label(&filter), toggle.label());
         }
     }
 

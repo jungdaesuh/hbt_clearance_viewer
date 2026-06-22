@@ -171,14 +171,23 @@ pub struct HardwareContacts(pub Option<Vec<HardwareViolation>>);
 /// - `isolate_hits`: hide every coil and hardware group that is not part of an
 ///   actual overlap, spotlighting the offending coils and the parts they touch. A
 ///   transient override — leaving isolate restores groups to their default visibility.
-/// - `newest_loaded_first`: tie-break the worst-first list by load order. `false`
-///   (default) puts the oldest-loaded design first within a severity rank; `true`
-///   puts the most recently loaded first. Severity remains the primary sort either way.
+/// - `worst_violation_first`: order the loaded-design list worst-violation-first
+///   (hits above near-misses above clears, then designs still being checked, hidden
+///   last) instead of by load order.
+///   Off by default, so the list stays in load order and a row never moves when its
+///   checkbox is toggled or the async report lands; on, the part needing attention
+///   surfaces at the top. `newest_loaded_first` is the tie-break within a severity
+///   rank when this is on.
+/// - `newest_loaded_first`: load-order direction for the list. `false` (default) puts
+///   the oldest-loaded design first; `true` puts the most recently loaded first. With
+///   `worst_violation_first` off it orders the whole list; with it on it only breaks
+///   ties among equal-severity designs.
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ViolationFilter {
     pub show_violations_only: bool,
     pub show_near_misses: bool,
     pub isolate_hits: bool,
+    pub worst_violation_first: bool,
     pub newest_loaded_first: bool,
 }
 
