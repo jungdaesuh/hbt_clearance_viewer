@@ -24,7 +24,8 @@ work this builds on.
   pinned against `simsopt`'s own `gamma()` at parity.
 - Render one translucent, double‑sided flux‑surface shell for a single surface.
 - Render an **ordered nested set** of N shells from N surface files, sorted by
-  `BoozerSurface.targetlabel` (volume), as concentric entities under one design.
+  `BoozerSurface.targetlabel` (volume) when present and otherwise preserving the
+  user's explicit load order, as concentric entities under one design.
 - Make nesting actually perceivable: correct transparent compositing (OIT),
   cutaway (already auto‑applies), and per‑shell visibility/opacity controls.
 - Gate rendering on per‑surface validity so a non‑nested/broken surface is flagged,
@@ -48,13 +49,16 @@ work this builds on.
 Confirmed by direct inspection (2026-06-23):
 
 - **Flux surface representation** = `SurfaceXYZTensorFourier` (`mpol=10, ntor=10,
-  nfp=5, stellsym=true`), DOFs named `x(m,n)/y(m,n)/z(m,n)` (~661 with stellsym).
+  nfp=5, stellsym=true`), DOFs named `x(i,j)/y(i,j)/z(i,j)` where `i,j` are
+  tensor-basis array indices, **not** signed Fourier modes (`m,n`).
   The `simsopt` formula (verified against local source
   `simsopt-surrogate/src/simsopt/.../surfacexyztensorfourier.py`):
   `x̂=Σ x_{ij} w_i(θ)v_j(φ)`, `ŷ` likewise, then
   `x = x̂ cosφ − ŷ sinφ`, `y = x̂ sinφ + ŷ cosφ`, `z = Σ z_{ij} w_i(θ)v_j(φ)`,
-  with `w_i ∈ {1,cos mθ,sin mθ}`, `v_j ∈ {1,cos(nfp φ),sin(nfp φ),…}`, angles ×2π,
-  units metres. stellsym uses a checkerboard `(i,j)` block selection.
+  with `w_i = {1, cos(1θ)..cos(mpolθ), sin(1θ)..sin(mpolθ)}` and
+  `v_j = {1, cos(1 nfp φ)..cos(ntor nfp φ), sin(1 nfp φ)..sin(ntor nfp φ)}`,
+  angles ×2π, units metres. For `stellsym=true`, `x` keeps cos-cos + sin-sin
+  blocks; `y` and `z` keep cos-sin + sin-cos blocks.
 - The existing `boozer_decode::surface_rz_xyz` (`boozer_decode.rs:674`) evaluates a
   **`SurfaceRZFourier`** — the low‑mode (`mpol=1`) **coil winding surface**, used
   only to place CWS coil centerlines. It is **not** a flux‑surface evaluator. A new
@@ -63,12 +67,20 @@ Confirmed by direct inspection (2026-06-23):
   (`graph.biot_savart()` at `:152`) and follows only the coil branch
   (`:165-201`); it sets `winding_surface: None` (`:227`) and `generated_meshes:
   Vec::new()` (`:231`). **Surface‑only files have no `BiotSavart`** and would error.
+- App load path (`csv_load.rs`) currently tries a viewer artifact first, then falls
+  back to the in-process raw `decode_boozer_surface_json` path before native sidecar
+  handling/rejection. The flux-surface path should extend that raw JSON branch; do
+  not resurrect the older sidecar-only contract in
+  `docs/boozer_surface_json_drag_drop_render_implementation_plan.md`.
 - Artifact schema (`render_artifact.rs`): `BoozerRenderArtifact` (`:24-41`) holds
   `winding_surface: Option<WindingSurface>` (only `{r0_m,a_m}` scalars, `:108-113`)
   and `generated_meshes: Vec<RenderedMesh>` (`{id,positions,indices}`, `:135-149`),
   validated by `validate_meshes` (`:411-463`). `SCHEMA_VERSION = 1` is asserted
   (`:282`); new fields must be `#[serde(default)]`. `RenderedMesh.positions` are
-  `f32` (`:138`).
+  `f32` (`:138`). `validate_meshes` currently returns
+  `RenderArtifactError::InvalidMesh`, so flux-surface validation needs a shared
+  geometry check or an error-constructor parameter to report
+  `InvalidFluxSurface` truthfully.
 - Meshing primitives (`geom.rs`): `Mesh{positions:Vec<[f32;3]>, indices:Vec<u32>}`
   (`:29-32`), no normals field (normals computed downstream). The torus quad‑stitch
   pattern lives in `sweep_closed_profile` (`:130-164`, `j2=(j+1)%m`, `i2=(i+1)%n`)
@@ -88,7 +100,9 @@ Confirmed by direct inspection (2026-06-23):
 - Design model: `LoadedJsonDesign`/`LoadedJsonDesigns{designs:Vec<…>}`
   (`state.rs:300-319`) already supports N meshes × M designs.
 - Build target: desktop (wgpu native) **and an eventual wasm/WebGL2 build**
-  (`Trunk.toml`, WebGL2 backend on, WebGPU off) — relevant to the OIT risk.
+  (`Cargo.toml` / `crates/app/Cargo.toml` keep Bevy default features, including
+  WebGL2, with WebGPU intentionally off; `crates/app/Trunk.toml` is only Trunk
+  web packaging) — relevant to the OIT risk.
 
 ## Rationale
 
@@ -107,11 +121,12 @@ stale‑pairing hazard.
 
 - A nested set is presented as **N separate surface files** the user loads
   together; there is no in‑file manifest naming siblings (confirmed). Ordering
-  authority is each file's `BoozerSurface.targetlabel` (= `Volume`).
-- Surfaces in the example data nest cleanly because all targetlabels (0.010, 0.030,
-  0.050) are far below the project's Boozer‑surface breakdown (vol≈0.14–0.16, see
-  `memory/project_volume_sweep_findings.md`). The general feature must not *assume*
-  this.
+  authority is each file's `BoozerSurface.targetlabel` (= `Volume`) when the file is
+  a BoozerSurface wrapper. Bare `SurfaceXYZTensorFourier` SIMSON files have no
+  `targetlabel`, so their authority is explicit user load order plus a visible
+  "volume unknown" label.
+- Low-volume/example surfaces appear to nest cleanly, but no render path may assume
+  that. Validity and optional nesting checks remain required for general input.
 - f32 vertex precision is adequate (~0.1 µm at 1 m radius).
 - `simsopt` is importable in the test environment for generating the golden
   `gamma()` parity fixture (confirmed: `simsopt-surrogate/src/simsopt`).
@@ -123,37 +138,46 @@ stale‑pairing hazard.
          quad‑stitch at `:145-157` to a wrapped `(nθ × nφ)` torus grid →
          `Mesh`), reused by the surface evaluator. Boundary‑free, both wraps closed.
    - [ ] New `crates/core/src/surface_fourier.rs`: parse `SurfaceXYZTensorFourier`
-         DOFs (`x(m,n)/y(m,n)/z(m,n)`, `nfp`, `stellsym`) and implement `gamma`:
+         DOFs (`x(i,j)/y(i,j)/z(i,j)`, `nfp`, `stellsym`) and implement `gamma`:
          build `x̂,ŷ,ẑ` from the separable `w_i(θ)·v_j(φ)` basis, apply the `cosφ/
-         sinφ` rotation, honor the stellsym block selection. Sweep φ over full
-         `[0,1)` (all field periods — the `nfp` factor makes the series whole‑torus
-         periodic, so no explicit rotate‑and‑copy needed).
+         sinφ` rotation, honor the exact stellsym block rule (`x`: cos-cos +
+         sin-sin; `y,z`: cos-sin + sin-cos). Sweep φ over full `[0,1)` (all field
+         periods — the `nfp` factor makes the series whole‑torus periodic, so no
+         explicit rotate‑and‑copy needed).
    - [ ] Reuse the SIMSON graph walker from `boozer_decode.rs` (the private `Graph`
          helpers `deref`/`field`/`as_f64`). Refactor `Graph` into a shared
          submodule (`boozer_decode` + `surface_fourier` both use it) to keep DRY;
          do **not** duplicate the walk.
-   - [ ] `parse_mode_indices` (`boozer_decode.rs:731`) already parses `name(m,n)` —
-         reuse for the `x(m,n)` DOF names.
+   - [ ] `parse_mode_indices` (`boozer_decode.rs:731`) already parses
+         `name(a,b)` syntax. Refactor/rename it as a neutral
+         `parse_parenthesized_indices` helper returning tensor-basis `usize`
+         indices for `x(i,j)`/`y(i,j)`/`z(i,j)`; do not interpret those numbers as
+         signed Fourier modes.
 
 2. **Core — coil‑independent surface decode + artifact slot** (`crates/core`)
    - [ ] `decode_flux_surface_json(text, display_name) -> FluxSurface` that follows
-         `BoozerSurface.surface` **or** accepts a bare `SurfaceXYZTensorFourier`
-         file (e.g. `surf_chomp`, `surf_best_accepted_inner0.json`). Must **not**
-         call `graph.biot_savart()` — surface‑only files have no coils. Read
-         `BoozerSurface.targetlabel` + `label` class for ordering/role when present.
+         `BoozerSurface.surface` **or** accepts a bare top-level SIMSON
+         `SurfaceXYZTensorFourier` file (for example
+         `/Users/suhjungdae/code/columbia/analysis/multisurface_smoke/ratio_sweep_desc_iota17_ct40_r03/mpol=8-ntor=6-3f23ebdf/surf_init_inner.json`).
+         Must **not** call `graph.biot_savart()` — surface‑only files have no coils.
+         Read `BoozerSurface.targetlabel` + `label` class for ordering/role when
+         present; leave `volume_label: None` for bare surfaces.
    - [ ] Schema: add `#[serde(default)] pub flux_surfaces: Vec<FluxSurfaceMesh>` to
          `BoozerRenderArtifact` (`render_artifact.rs:24-41`), where `FluxSurfaceMesh
          { id: String, volume_label: Option<f64>, positions: Vec<[f32;3]>, indices:
          Vec<u32> }`. Keep `SCHEMA_VERSION = 1` (the `serde(default)` keeps old
          `.viewer.json` parsing). Extend `validate_artifact` (`:276-303`) to validate
-         the new field via the existing `validate_meshes` logic (`:411-463`), and add
-         a `RenderArtifactError::InvalidFluxSurface`.
+         the new field by factoring the existing mesh checks (`:411-463`) so
+         `generated_meshes` still reports `InvalidMesh` and `flux_surfaces` reports
+         `InvalidFluxSurface`.
          - Decision: typed field (carries `volume_label` + ordering semantics) over
            the MVP shortcut of reusing `generated_meshes` with an id convention.
            Note the MVP shortcut in Open Questions if schedule pressure appears.
    - [ ] Multi‑surface assembler: take N decoded `FluxSurface`, sort ascending by
-         `targetlabel`, tessellate each, emit them as the ordered `flux_surfaces`
-         vec (Vec order == nesting order, inner→outer).
+         `targetlabel` only when all surfaces have one; otherwise preserve explicit
+         load order and warn that labels are missing. Tessellate each and emit them
+         as the ordered `flux_surfaces` vec (Vec order == nesting order,
+         inner→outer).
 
 3. **App — render the shells** (`crates/app`)
    - [ ] `spawn_flux_surfaces` mirroring `spawn_generated_meshes`
@@ -176,6 +200,12 @@ stale‑pairing hazard.
          the fix for nested‑transparency mis‑sort (Bevy sorts transparency
          per‑entity; the `oit` module exists to solve exactly the nested‑shell
          case).
+   - [ ] OIT shader path: `assets/shaders/clip.wgsl` already imports
+         `bevy_core_pipeline::oit::oit_draw` under `OIT_ENABLED` and writes
+         transparent fragments into the OIT resolve path. Keep the flux shell on
+         `ClipMaterial`, and add an app/render test or manual shader-specialization
+         smoke to prove the `ClipMaterial` OIT path still compiles after any shader
+         edits.
    - [ ] **Required co‑change: disable MSAA on that camera** (`Msaa::Off`). Verified
          hard requirement: `bevy_core_pipeline-0.18.1/src/oit/mod.rs:165-169`
          `check_msaa` **panics** ("MSAA is not supported when using
@@ -210,10 +240,12 @@ stale‑pairing hazard.
 
 ## Validation Plan
 
-- [ ] `cargo test -p hbt-clearance-core` — **parity test**: tessellate `surf_chomp`
-      (and one checkpoint surface) and compare vertices to a golden `simsopt
-      SurfaceXYZTensorFourier.gamma()` dump from the same DOFs, at `<1e-9 m`
-      (mirrors `tests/boozer_decode_parity.rs`).
+- [ ] `cargo test -p hbt-clearance-core` — **parity test**: evaluate a checked-in
+      bare `SurfaceXYZTensorFourier` fixture and one BoozerSurface-wrapped fixture
+      and compare the Rust f64 `gamma()` values to a golden `simsopt
+      SurfaceXYZTensorFourier.gamma()` dump from the same DOFs at `<1e-9 m`
+      (mirrors `tests/boozer_decode_parity.rs`). Separately assert the `f32`
+      mesh-conversion round trip at a realistic tolerance such as `<1e-6 m`.
 - [ ] `cargo test -p hbt-clearance-core` — **schema back‑compat**: an existing
       `.viewer.json` (no `flux_surfaces`) still parses; an artifact with
       `flux_surfaces` round‑trips and validates; malformed surface mesh is rejected.
@@ -223,13 +255,19 @@ stale‑pairing hazard.
       entities for an N‑surface artifact; remove‑by‑`design_id` despawns all N.
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` (no `--all-features`:
       the Bevy feature set is curated — WebGPU is intentionally off, WebGL2 on).
-- [ ] Manual (use the `run` skill / `cargo run -p hbt-clearance-app`): load the three
-      checkpoint surfaces (`surf_best_accepted_{inner0,inner1,outer}.json`), confirm
-      3 concentric translucent shells, correct compositing with OIT on (orbit the
-      camera — no flicker), cutaway slices through the stack, per‑shell toggle/opacity
-      work. Capture a screenshot.
-- [ ] Single‑surface smoke: load `surf_chomp_boozer_surface.json` (bare surface, no
-      coils) — must render one shell and **not** error on the missing `BiotSavart`.
+- [ ] Manual (use the `run` skill / `cargo run -p hbt-clearance-app`): load a real
+      nested pair/set such as
+      `/Users/suhjungdae/code/columbia/analysis/topology_archive_runs/iota15_mpol10_seed_20260329/mpol=8-ntor=6-a575175d/surf_init_inner.json`
+      plus `surf_init_outer.json` (bare surfaces, no targetlabel) or a
+      BoozerSurface-wrapped inner/outer checkpoint pair such as
+      `/Users/suhjungdae/code/columbia/autoresearch/runs/keepout_loop_2026-06-07/ord6_s12/mpol=10-ntor=10-a469d838/checkpoint_iter0001/surf_inner_boozer_surface.json`
+      plus `surf_outer_boozer_surface.json`. Confirm concentric translucent shells,
+      correct compositing with OIT on (orbit the camera — no flicker), cutaway
+      slices through the stack, and per‑shell toggle/opacity work. Capture a
+      screenshot.
+- [ ] Single‑surface smoke: load a bare `surf_init_inner.json`/`surf_outer.json`
+      style SIMSON surface — must render one shell and **not** error on the missing
+      `BiotSavart`.
 - [ ] wasm sanity (if the web build is exercised): confirm the OIT feature‑gate
       compiles out cleanly and that shells still render on WebGL2 with OIT absent
       (the OIT plugin will not load there — see Risks).
@@ -250,21 +288,26 @@ stale‑pairing hazard.
   `oit/resolve/mod.rs:30-84` requires `DownlevelFlags::FRAGMENT_WRITABLE_STORAGE`
   and `max_storage_buffers_per_shader_stage ≥ 2`; WebGL2 lacks fragment‑writable
   storage, so the OIT plugin is silently **not loaded** (warn, not panic).
-  `Trunk.toml` ships the WebGL2 backend (WebGPU off).
+  `Cargo.toml` / `crates/app/Cargo.toml` keep WebGL2 in Bevy defaults and leave
+  WebGPU off.
   Mitigation: feature‑gate OIT (desktop on, web off); web fallback = sorted
   `AlphaMode::Blend` with depth‑write off, or render a single shell at a time.
 - Risk: stellsym block‑selection or angle‑sign error yields a wrong/torn surface.
   Mitigation: the `gamma()` parity test against `simsopt` is the guard; fail closed.
-- Risk: surface‑only files (`surf_chomp`, `surf_best_accepted_inner0.json`) have no
+- Risk: surface‑only files (`surf_init_inner.json`, `surf_outer.json`, etc.) have no
   `BiotSavart` and break the existing decode.
   Mitigation: the new decode path never calls `graph.biot_savart()`; covered by the
   single‑surface smoke test.
+- Risk: bare `SurfaceXYZTensorFourier` files have no `targetlabel`, so blindly
+  sorting by volume is impossible.
+  Mitigation: sort by `targetlabel` only for fully labeled BoozerSurface wrappers;
+  preserve explicit load order and surface a "volume unknown" label otherwise.
 - Risk: duplicating the SIMSON graph walker (DRY violation) between `boozer_decode`
   and `surface_fourier`.
   Mitigation: refactor `Graph` + helpers into a shared submodule first (task 1).
 - Risk: surfaces near breakdown self‑intersect / do not nest, drawn as a tangle.
-  Mitigation: per‑surface validity gate + optional nesting check (task 5); example
-  data (vol 0.01–0.05) is in the safe regime.
+  Mitigation: per‑surface validity gate + optional nesting check (task 5); treat
+  low-volume examples as smoke coverage only, not a general correctness proof.
 - Risk: schema change breaks artifact validation for old files.
   Mitigation: `#[serde(default)]`, `SCHEMA_VERSION` unchanged, back‑compat test.
 
@@ -272,10 +315,10 @@ stale‑pairing hazard.
 
 - [ ] A single flux surface renders as a translucent double‑sided shell from raw
       `*_boozer_surface.json` **and** from a bare surface file, with no Python.
-- [ ] The three checkpoint surfaces render as an ordered nested set of concentric
-      shells with correct compositing (OIT) and working cutaway + per‑shell
-      visibility/opacity.
-- [ ] Tessellator matches `simsopt gamma()` at `<1e-9 m` (golden test green).
+- [ ] A real nested pair/set renders as an ordered set of concentric shells with
+      correct compositing (OIT) and working cutaway + per‑shell visibility/opacity.
+- [ ] Tessellator f64 `gamma()` matches `simsopt gamma()` at `<1e-9 m` and the final
+      f32 mesh path passes its own looser precision check (golden tests green).
 - [ ] All existing tests (centerline parity, artifact validation) remain green;
       clippy clean.
 - [ ] Plan‑relevant docs updated (this file checked off; a note added to the viewer
