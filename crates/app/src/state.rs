@@ -168,9 +168,10 @@ pub struct HardwareContacts(pub Option<Vec<HardwareViolation>>);
 /// - `show_near_misses`: tint hardware and draw markers for near-misses (within the
 ///   `HARDWARE_NEAR_MISS_MM` band) as well as hits. Off by default, so only true
 ///   overlaps (`Hit`) are highlighted.
-/// - `isolate_hits`: hide every coil and hardware group that is not part of an
-///   actual overlap, spotlighting the offending coils and the parts they touch. A
-///   transient override — leaving isolate restores groups to their default visibility.
+/// - `isolate_hits`: when at least one actual overlap exists, hide every coil and
+///   hardware group that is not part of an overlap, spotlighting the offending coils
+///   and the parts they touch. A zero-hit report leaves normal visibility intact.
+///   A transient override — leaving isolate restores groups to their prior visibility.
 /// - `worst_violation_first`: order the loaded-design list worst-violation-first
 ///   (hits above near-misses above clears, then designs still being checked, hidden
 ///   last) instead of by load order.
@@ -587,8 +588,9 @@ pub fn design_violation_summary(
 }
 
 /// Scene coil ids (`json{N}:…`) the latest report flags as overlapping hardware
-/// (`HardwareSeverity::Hit`). Empty while no report has run. Drives hit-isolation:
-/// only these coils stay visible when [`ViolationFilter::isolate_hits`] is set.
+/// (`HardwareSeverity::Hit`). Empty while no report has run, or when the latest
+/// report is clear. Drives hit-isolation: only these coils stay visible when
+/// [`ViolationFilter::isolate_hits`] is set and this set is non-empty.
 pub fn hit_coil_ids(hardware: &HardwareContacts) -> BTreeSet<String> {
     let Some(contacts) = hardware.0.as_ref() else {
         return BTreeSet::new();
