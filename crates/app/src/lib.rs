@@ -23,9 +23,12 @@ pub mod session;
 pub mod state;
 pub mod ui;
 
+use bevy::asset::AssetPlugin;
 use bevy::light::GlobalAmbientLight;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
 
 use materials::ClipMaterial;
 
@@ -60,7 +63,7 @@ pub fn build_app() -> App {
 
     let mut app = App::new();
     let smoke = std::env::var("HBT_SMOKE").is_ok();
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+    app.add_plugins(DefaultPlugins.set(asset_plugin()).set(WindowPlugin {
         primary_window: Some(Window {
             title: "HBT-EP — Banana Coil Clearance Viewer".to_string(),
             resolution: (1280u32, 800u32).into(),
@@ -106,6 +109,39 @@ pub fn build_app() -> App {
         }
     }
     app
+}
+
+fn asset_plugin() -> AssetPlugin {
+    AssetPlugin {
+        file_path: asset_file_path(),
+        ..default()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn asset_file_path() -> String {
+    "assets".to_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn asset_file_path() -> String {
+    let executable = std::env::current_exe()
+        .expect("failed to determine current executable path for Bevy asset root");
+    macos_bundle_assets_path(&executable)
+        .unwrap_or_else(|| PathBuf::from("assets"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn macos_bundle_assets_path(executable: &Path) -> Option<PathBuf> {
+    let executable_dir = executable.parent()?;
+    let contents = executable_dir.parent()?;
+    let app_bundle = contents.parent()?;
+    (executable_dir.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && app_bundle.extension()? == "app")
+        .then(|| contents.join("Resources").join("assets"))
 }
 
 /// The HTML lighting rig, in Bevy-appropriate (physically-based) magnitudes that
@@ -224,4 +260,44 @@ fn smoke_screenshot(
         .spawn(Screenshot::primary_window())
         .observe(save_to_disk(path.0.clone()));
     *done = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_bundle_assets_path_uses_contents_resources_assets() {
+        let executable =
+            Path::new("/Applications/HBT Clearance Viewer.app/Contents/MacOS/hbt-clearance-viewer");
+
+        assert_eq!(
+            macos_bundle_assets_path(executable),
+            Some(PathBuf::from(
+                "/Applications/HBT Clearance Viewer.app/Contents/Resources/assets"
+            ))
+        );
+    }
+
+    #[test]
+    fn macos_bundle_assets_path_rejects_non_bundle_executable_layout() {
+        let executable = Path::new("/tmp/hbt-clearance-viewer");
+
+        assert_eq!(macos_bundle_assets_path(executable), None);
+    }
+
+    #[test]
+    fn macos_bundle_assets_path_rejects_non_macos_contents_child() {
+        let executable =
+            Path::new("/Applications/HBT Clearance Viewer.app/Contents/Helpers/helper");
+
+        assert_eq!(macos_bundle_assets_path(executable), None);
+    }
+
+    #[test]
+    fn macos_bundle_assets_path_rejects_contents_tree_without_app_bundle() {
+        let executable = Path::new("/tmp/not-an-app/Contents/MacOS/hbt-clearance-viewer");
+
+        assert_eq!(macos_bundle_assets_path(executable), None);
+    }
 }

@@ -1,13 +1,14 @@
 //! Persistent session manifest: which design files were loaded, so the viewer
 //! restores them on the next launch.
 //!
-//! The manifest stores **pointers to the source files** (absolute path + per-design
-//! visibility), never a geometry snapshot. The design files on disk stay the single
-//! source of truth: on launch the viewer replays each load through the normal ingest
-//! pipeline ([`crate::csv_load`]), so a restored design is byte-identical to one the
-//! user just dropped — including raw-Simsopt decode and the sidecar self-heal. A
-//! source file that has moved or been deleted is simply skipped (and pruned from the
-//! manifest), never a hard failure.
+//! The manifest stores **pointers to the source files** (absolute path(s) +
+//! per-design visibility), never a geometry snapshot. The design files on disk stay
+//! the single source of truth: on launch the viewer replays each load through the
+//! normal ingest pipeline ([`crate::csv_load`]), so a restored design is
+//! byte-identical to one the user just dropped — including raw-Simsopt decode,
+//! multi-file nested flux-surface sets, and the sidecar self-heal. A source file
+//! that has moved or been deleted is simply skipped (and pruned from the manifest),
+//! never a hard failure.
 //!
 //! This is a per-user *cache*, not integrity data, so a missing or corrupt manifest
 //! degrades to "nothing to restore" rather than an error — the viewer still boots to
@@ -41,10 +42,22 @@ const MANIFEST_VERSION: u32 = 1;
 /// One remembered design: the source file to re-load and whether it was visible.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDesignEntry {
-    /// Absolute path of the file the user loaded (the dialog/drag-drop source).
+    /// Primary absolute path the user loaded. This is the only path for ordinary
+    /// loads and the first path for a multi-file nested flux-surface design.
     pub path: PathBuf,
+    /// Remaining source paths for a multi-file design, in load order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_paths: Vec<PathBuf>,
     /// Whether the design's geometry was shown when the session was saved.
     pub visible: bool,
+}
+
+impl SessionDesignEntry {
+    pub fn source_paths(&self) -> Vec<PathBuf> {
+        std::iter::once(self.path.clone())
+            .chain(self.additional_paths.iter().cloned())
+            .collect()
+    }
 }
 
 /// The remembered set of loaded designs, in load order.
@@ -59,8 +72,8 @@ pub struct SessionManifest {
 }
 
 impl SessionManifest {
-    /// Build a manifest from the live design list, keeping only designs that carry a
-    /// source path. A path-less design (web-loaded bytes, or any future in-memory
+    /// Build a manifest from the live design list, keeping only designs that carry
+    /// source path(s). A path-less design (web-loaded bytes, or any future in-memory
     /// design) cannot be re-loaded from disk, so it is omitted rather than written as
     /// an un-restorable entry.
     pub fn from_designs(designs: &[LoadedJsonDesign]) -> Self {
@@ -68,15 +81,25 @@ impl SessionManifest {
             version: MANIFEST_VERSION,
             designs: designs
                 .iter()
-                .filter_map(|design| {
-                    design.source_path.as_ref().map(|path| SessionDesignEntry {
-                        path: path.clone(),
-                        visible: design.visible,
-                    })
-                })
+                .filter_map(manifest_entry_for_design)
                 .collect(),
         }
     }
+}
+
+fn manifest_entry_for_design(design: &LoadedJsonDesign) -> Option<SessionDesignEntry> {
+    let source_paths = if design.source_paths.is_empty() {
+        design.source_path.iter().cloned().collect()
+    } else {
+        design.source_paths.clone()
+    };
+    let mut source_paths = source_paths.into_iter();
+    let path = source_paths.next()?;
+    Some(SessionDesignEntry {
+        path,
+        additional_paths: source_paths.collect(),
+        visible: design.visible,
+    })
 }
 
 /// The manifest file path, or `None` when persistence is disabled.
@@ -184,7 +207,9 @@ mod tests {
             info: LoadedDesignInfo::csv("d", 0),
             params: Params::default(),
             coils: CoilSet::default(),
+            flux_surfaces: Vec::new(),
             source_path: path.map(PathBuf::from),
+            source_paths: path.map(PathBuf::from).into_iter().collect(),
         }
     }
 
@@ -195,10 +220,12 @@ mod tests {
             designs: vec![
                 SessionDesignEntry {
                     path: PathBuf::from("/runs/a.json"),
+                    additional_paths: Vec::new(),
                     visible: true,
                 },
                 SessionDesignEntry {
                     path: PathBuf::from("/runs/b.json"),
+                    additional_paths: Vec::new(),
                     visible: false,
                 },
             ],
@@ -224,12 +251,40 @@ mod tests {
             vec![
                 SessionDesignEntry {
                     path: PathBuf::from("/runs/a.json"),
+                    additional_paths: Vec::new(),
                     visible: true,
                 },
                 SessionDesignEntry {
                     path: PathBuf::from("/runs/c.json"),
+                    additional_paths: Vec::new(),
                     visible: false,
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn from_designs_preserves_multi_source_design_as_one_entry() {
+        let mut design = design(Some("/runs/inner.json"), true);
+        design.source_paths = vec![
+            PathBuf::from("/runs/inner.json"),
+            PathBuf::from("/runs/outer.json"),
+        ];
+
+        let manifest = SessionManifest::from_designs(&[design]);
+        assert_eq!(
+            manifest.designs,
+            vec![SessionDesignEntry {
+                path: PathBuf::from("/runs/inner.json"),
+                additional_paths: vec![PathBuf::from("/runs/outer.json")],
+                visible: true,
+            }]
+        );
+        assert_eq!(
+            manifest.designs[0].source_paths(),
+            vec![
+                PathBuf::from("/runs/inner.json"),
+                PathBuf::from("/runs/outer.json"),
             ]
         );
     }

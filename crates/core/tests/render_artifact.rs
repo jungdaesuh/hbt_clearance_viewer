@@ -12,6 +12,7 @@ fn parse_viewer_artifact_fixture() {
     assert_eq!(artifact.source.source_object_class, "BoozerSurface");
     assert_eq!(artifact.coils.len(), 2);
     assert_eq!(artifact.mesh_triangle_count(), 1);
+    assert!(artifact.flux_surfaces.is_empty());
 
     let coil_set = artifact.to_coil_set();
     assert_eq!(coil_set.len(), 2);
@@ -94,6 +95,51 @@ fn generated_mesh_without_triangles_is_rejected() {
     let err = parse_boozer_render_artifact(&payload.to_string()).unwrap_err();
     assert!(
         matches!(err, RenderArtifactError::InvalidMesh(message) if message.contains("no triangles"))
+    );
+}
+
+#[test]
+fn surface_only_artifact_parses_without_coils() {
+    let payload = json!({
+        "artifact_type": "hbt_clearance_boozer_render_artifact",
+        "schema_version": 1,
+        "source": {
+            "display_name": "surf_init_inner.json",
+            "source_sha256": "abc123",
+            "contract_family": "simsopt_surrogate_vacuum",
+            "source_object_class": "SurfaceXYZTensorFourier",
+            "conversion_mode": "flux_surface_only"
+        },
+        "units": "m",
+        "coordinate_frame": "simsopt_xyz_m",
+        "coils": [],
+        "flux_surfaces": [{
+            "id": "flux_surface_001",
+            "volume_label": 0.05,
+            "positions": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "indices": [0, 1, 2]
+        }]
+    });
+
+    let artifact = parse_boozer_render_artifact(&payload.to_string()).unwrap();
+    assert_eq!(artifact.coils.len(), 0);
+    assert_eq!(artifact.flux_surfaces.len(), 1);
+    assert_eq!(artifact.flux_surface_triangle_count(), 1);
+}
+
+#[test]
+fn malformed_flux_surface_is_rejected_as_flux_surface() {
+    let mut payload = fixture_value();
+    payload["source"]["conversion_mode"] = json!("centerline_with_flux_surfaces");
+    payload["flux_surfaces"] = json!([{
+        "id": "flux_surface_001",
+        "positions": [[1.0, 0.0, 0.0]],
+        "indices": [0, 1, 2]
+    }]);
+
+    let err = parse_boozer_render_artifact(&payload.to_string()).unwrap_err();
+    assert!(
+        matches!(err, RenderArtifactError::InvalidFluxSurface(message) if message.contains("out-of-range"))
     );
 }
 

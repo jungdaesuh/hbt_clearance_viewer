@@ -15,11 +15,10 @@
 //!
 //! Both feed the shared [`load_design_text`] sink. CSV stays on the historical
 //! path (`parse_coil_csv` → `Params::apply_meta` → swap `AppParams` + `Coils`);
-//! JSON must be the stable viewer artifact parsed by
-//! [`parse_boozer_render_artifact`]. Raw Simsopt `SIMSON`/`BoozerSurface` JSON is
-//! never interpreted here; native loads resolve a same-directory
-//! `<raw-stem>.viewer.json` sidecar when present, otherwise they reject with
-//! converter guidance.
+//! JSON can be the stable viewer artifact parsed by [`parse_boozer_render_artifact`]
+//! or, on native builds, raw Simsopt `SIMSON`/`BoozerSurface`/surface JSON decoded
+//! into a viewer-owned artifact. Native loads still prefer a same-directory
+//! `<raw-stem>.viewer.json` sidecar when present.
 //!
 //! **Cross-platform file acquisition** is the only thing that differs between
 //! native and web, and it is the only target-cfg in the crate:
@@ -42,21 +41,20 @@ use bevy::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::tasks::IoTaskPool;
 use hbt_clearance_core::{
-    decode_boozer_surface_json, parse_boozer_render_artifact, parse_coil_csv, BoozerRenderArtifact,
-    CsvParseError, RenderArtifactError,
+    decode_boozer_surface_json, decode_flux_surface_render_artifact, parse_boozer_render_artifact,
+    parse_coil_csv, BoozerDecodeError, BoozerRenderArtifact, CsvParseError, FluxSurfaceMesh,
+    RenderArtifactError,
 };
-// The error *type* is named only by the native self-heal signature; the shared
-// decode path infers it. Importing it unconditionally is an unused import on wasm.
 #[cfg(not(target_arch = "wasm32"))]
-use hbt_clearance_core::BoozerDecodeError;
+use hbt_clearance_core::{decode_flux_surface_set_render_artifact, FluxSurfaceInput};
 use std::path::{Path, PathBuf};
 
 use crate::coils::to_bevy_mesh;
 use crate::materials::{clip_material, ClipMaterial};
 use crate::state::{
-    AppParams, CoilSolidTag, Coils, CoilsChanged, DesignLoadSeverity, DesignLoadStatus, Group,
-    LoadedDesignEntityTag, LoadedDesignId, LoadedDesignInfo, LoadedJsonDesigns, MachineRoot,
-    PartLabel,
+    AppParams, CoilSolidTag, Coils, CoilsChanged, DesignLoadSeverity, DesignLoadStatus,
+    FluxSurfaceDisplay, FluxSurfaceTag, Group, LoadedDesignEntityTag, LoadedDesignId,
+    LoadedDesignInfo, LoadedJsonDesigns, MachineRoot, PartLabel,
 };
 
 /// Installs design-file ingest: registers the [`OpenDesignDialogRequest`] message,
@@ -81,6 +79,7 @@ impl Plugin for CsvPlugin {
                     request_dialog_on_shortcut,
                     apply_remove_requests,
                     sync_design_entity_visibility,
+                    sync_flux_surface_materials,
                 ),
             );
 
@@ -304,21 +303,75 @@ fn drop_hover_target<'a>(events: impl Iterator<Item = &'a FileDragAndDrop>) -> O
 /// `LoadedDesignChannel`. Until then the rfd "Load design" button is the web load path.
 #[cfg(not(target_arch = "wasm32"))]
 fn accept_dropped_files(mut drops: MessageReader<FileDragAndDrop>, mut load: DesignLoadParams) {
+    let mut dropped_files = Vec::new();
     for event in drops.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
-            match std::fs::read_to_string(path_buf) {
-                Ok(text) => load_design_text(
-                    &source_name_for_path(path_buf),
-                    Some(path_buf),
-                    &text,
-                    &mut load,
-                ),
-                Err(err) => reject_load(
-                    &format!("could not read design file '{}': {err}", path_buf.display()),
-                    &mut load.load_status,
-                ),
+            match read_dropped_design_file(path_buf) {
+                Ok(file) => dropped_files.push(file),
+                Err(message) => reject_load(&message, &mut load.load_status),
             }
         }
+    }
+    if try_load_nested_flux_surface_drop(&dropped_files, &mut load) {
+        return;
+    }
+    for file in &dropped_files {
+        load_design_text(&file.source_name, Some(&file.path), &file.text, &mut load);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DroppedDesignFile {
+    source_name: String,
+    path: PathBuf,
+    text: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_dropped_design_file(path: &Path) -> Result<DroppedDesignFile, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("could not read design file '{}': {err}", path.display()))?;
+    Ok(DroppedDesignFile {
+        source_name: source_name_for_path(path),
+        path: path.to_path_buf(),
+        text,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_load_nested_flux_surface_drop(
+    files: &[DroppedDesignFile],
+    load: &mut DesignLoadParams,
+) -> bool {
+    if files.len() < 2
+        || !files.iter().all(|file| {
+            matches!(
+                infer_file_kind(&file.source_name, &file.text),
+                DesignFileKind::RenderArtifactJson
+            )
+        })
+    {
+        return false;
+    }
+    let inputs: Vec<FluxSurfaceInput<'_>> = files
+        .iter()
+        .map(|file| FluxSurfaceInput {
+            text: &file.text,
+            display_name: &file.source_name,
+        })
+        .collect();
+    match decode_flux_surface_set_render_artifact(&inputs) {
+        Ok(artifact) => {
+            let source_name = format!("nested flux surface set ({} files)", files.len());
+            let source_paths = files.iter().map(|file| file.path.clone()).collect();
+            if let Err(message) =
+                apply_render_artifact_with_paths(&source_name, artifact, load, source_paths)
+            {
+                reject_load(&message, &mut load.load_status);
+            }
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -522,6 +575,24 @@ fn load_render_artifact(
                 }
             };
 
+            if matches!(decode_error, BoozerDecodeError::NoBiotSavart) {
+                match decode_flux_surface_render_artifact(text, source_name) {
+                    Ok(artifact) => {
+                        if let Err(message) =
+                            apply_render_artifact(source_name, artifact, load, source_path)
+                        {
+                            reject_load(&message, &mut load.load_status);
+                        }
+                        return;
+                    }
+                    Err(surface_error) => {
+                        warn!(
+                            "in-process flux-surface decode of raw Simsopt JSON '{source_name}' failed ({surface_error}); trying converter sidecar"
+                        );
+                    }
+                }
+            }
+
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = source_path {
                 match load_or_heal_raw_simsopt_sidecar(path, &decode_error, load) {
@@ -552,14 +623,51 @@ fn apply_render_artifact(
     load: &mut DesignLoadParams,
     source_path: Option<&Path>,
 ) -> Result<(), String> {
+    apply_render_artifact_with_paths(
+        source_name,
+        artifact,
+        load,
+        source_path.map(Path::to_path_buf).into_iter().collect(),
+    )
+}
+
+fn apply_render_artifact_with_paths(
+    source_name: &str,
+    artifact: BoozerRenderArtifact,
+    load: &mut DesignLoadParams,
+    source_paths: Vec<PathBuf>,
+) -> Result<(), String> {
     let info = loaded_info_from_artifact(source_name, &artifact);
     let params = artifact.to_params();
     let coils = artifact.to_coil_set();
-    let design_id =
-        load.loaded_jsons
-            .add(info.clone(), params, coils, source_path.map(Path::to_path_buf));
+    let flux_surface_controls = artifact
+        .flux_surfaces
+        .iter()
+        .map(|surface| FluxSurfaceDisplay {
+            id: surface.id.clone(),
+            volume_label: surface.volume_label,
+            visible: true,
+            opacity: 0.34,
+        })
+        .collect();
+    let design_id = load.loaded_jsons.add_with_flux_surfaces_from_paths(
+        info.clone(),
+        params,
+        coils,
+        flux_surface_controls,
+        source_paths,
+    );
 
     spawn_generated_meshes(
+        &mut load.commands,
+        &load.root,
+        &mut load.meshes,
+        &mut load.materials,
+        &mut load.generated,
+        design_id,
+        &artifact,
+    )?;
+    spawn_flux_surfaces(
         &mut load.commands,
         &load.root,
         &mut load.meshes,
@@ -575,17 +683,24 @@ fn apply_render_artifact(
         &mut load.coils,
         &mut load.coils_changed,
     );
-    mark_loaded(
-        &format!(
-            "loaded {} coils from viewer artifact '{}'",
-            load.loaded_design.coil_count, source_name
-        ),
-        &mut load.load_status,
+    let loaded_message = format!(
+        "loaded {} coils and {} flux surfaces from viewer artifact '{}'",
+        load.loaded_design.coil_count,
+        artifact.flux_surfaces.len(),
+        source_name
     );
+    match flux_surface_load_warning(&artifact) {
+        Some(warning) => mark_loaded_warning(
+            &format!("{loaded_message}; {warning}"),
+            &mut load.load_status,
+        ),
+        None => mark_loaded(&loaded_message, &mut load.load_status),
+    }
     info!(
-        "loaded {} coils and {} generated mesh triangles from viewer artifact '{}'",
+        "loaded {} coils, {} generated mesh triangles, and {} flux-surface triangles from viewer artifact '{}'",
         load.coils.0.len(),
         artifact.mesh_triangle_count(),
+        artifact.flux_surface_triangle_count(),
         source_name
     );
     Ok(())
@@ -810,7 +925,12 @@ fn run_viewer_export_converter(raw_path: &Path, sidecar_path: &Path) -> Result<(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|err| format!("could not launch converter '{}': {err}", command.program.display()))?;
+        .map_err(|err| {
+            format!(
+                "could not launch converter '{}': {err}",
+                command.program.display()
+            )
+        })?;
 
     let deadline = std::time::Instant::now() + CONVERTER_TIMEOUT;
     loop {
@@ -893,6 +1013,58 @@ fn spawn_generated_meshes(
             .push(DynamicGeneratedMesh { entity, design_id });
     }
     Ok(())
+}
+
+fn spawn_flux_surfaces(
+    commands: &mut Commands,
+    root: &Query<Entity, With<MachineRoot>>,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<ClipMaterial>,
+    generated: &mut DynamicGeneratedCoils,
+    design_id: LoadedDesignId,
+    artifact: &BoozerRenderArtifact,
+) -> Result<(), String> {
+    if artifact.flux_surfaces.is_empty() {
+        return Ok(());
+    }
+    let root = root
+        .single()
+        .map_err(|_| "could not attach flux surfaces: MachineRoot missing".to_string())?;
+    for (surface_index, surface) in artifact.flux_surfaces.iter().enumerate() {
+        let handle = meshes.add(to_bevy_mesh(surface.to_geom_mesh()));
+        let material = materials.add(flux_surface_material(0.34));
+        let entity = commands
+            .spawn((
+                Mesh3d(handle),
+                MeshMaterial3d(material),
+                LoadedDesignEntityTag { design_id },
+                FluxSurfaceTag {
+                    design_id,
+                    surface_index,
+                    volume_label: surface.volume_label,
+                },
+                PartLabel(surface.id.clone()),
+                Visibility::Inherited,
+                ChildOf(root),
+            ))
+            .id();
+        generated
+            .entities
+            .push(DynamicGeneratedMesh { entity, design_id });
+    }
+    Ok(())
+}
+
+fn flux_surface_material(opacity: f32) -> ClipMaterial {
+    clip_material(StandardMaterial {
+        base_color: Color::srgb_u8(0x58, 0xd6, 0xa2).with_alpha(opacity),
+        metallic: 0.08,
+        perceptual_roughness: 0.42,
+        alpha_mode: AlphaMode::Blend,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    })
 }
 
 fn clear_generated_meshes(commands: &mut Commands, generated: &mut DynamicGeneratedCoils) {
@@ -984,17 +1156,27 @@ fn apply_remove_requests(
 fn sync_design_entity_visibility(
     loaded_jsons: Res<LoadedJsonDesigns>,
     fresh: Query<(), Added<LoadedDesignEntityTag>>,
-    mut tagged: Query<(&LoadedDesignEntityTag, &mut Visibility)>,
+    mut tagged: Query<(
+        &LoadedDesignEntityTag,
+        Option<&FluxSurfaceTag>,
+        &mut Visibility,
+    )>,
 ) {
     if !loaded_jsons.is_changed() && fresh.is_empty() {
         return;
     }
-    for (tag, mut visibility) in tagged.iter_mut() {
-        let visible = loaded_jsons
+    for (tag, surface, mut visibility) in tagged.iter_mut() {
+        let design_visible = loaded_jsons
             .designs
             .iter()
             .find(|design| design.id == tag.design_id)
             .is_some_and(|design| design.visible);
+        let surface_visible = surface.is_none_or(|surface| {
+            loaded_jsons
+                .flux_surface_control(surface.design_id, surface.surface_index)
+                .is_some_and(|control| control.visible)
+        });
+        let visible = design_visible && surface_visible;
         let want = if visible {
             Visibility::Inherited
         } else {
@@ -1003,6 +1185,31 @@ fn sync_design_entity_visibility(
         if *visibility != want {
             *visibility = want;
         }
+    }
+}
+
+fn sync_flux_surface_materials(
+    loaded_jsons: Res<LoadedJsonDesigns>,
+    fresh: Query<(), Added<FluxSurfaceTag>>,
+    surfaces: Query<(&FluxSurfaceTag, &MeshMaterial3d<ClipMaterial>)>,
+    mut materials: ResMut<Assets<ClipMaterial>>,
+) {
+    if !loaded_jsons.is_changed() && fresh.is_empty() {
+        return;
+    }
+    for (surface, handle) in &surfaces {
+        let Some(control) =
+            loaded_jsons.flux_surface_control(surface.design_id, surface.surface_index)
+        else {
+            continue;
+        };
+        let Some(material) = materials.get_mut(&handle.0) else {
+            continue;
+        };
+        material.base.base_color = material.base.base_color.with_alpha(control.opacity);
+        material.base.alpha_mode = AlphaMode::Blend;
+        material.base.double_sided = true;
+        material.base.cull_mode = None;
     }
 }
 
@@ -1034,19 +1241,38 @@ fn restore_session(mut session: ResMut<SessionState>, mut load: DesignLoadParams
 
     let mut restored = 0usize;
     for entry in &manifest.designs {
-        let text = match std::fs::read_to_string(&entry.path) {
-            Ok(text) => text,
-            Err(err) => {
-                warn!(
-                    "skipping restored design '{}': {err}",
-                    entry.path.display()
-                );
-                continue;
+        let mut files = Vec::new();
+        let mut read_failed = false;
+        for source_path in entry.source_paths() {
+            match read_dropped_design_file(&source_path) {
+                Ok(file) => files.push(file),
+                Err(message) => {
+                    warn!(
+                        "skipping restored design '{}': {message}",
+                        entry.path.display()
+                    );
+                    read_failed = true;
+                    break;
+                }
             }
-        };
+        }
+        if read_failed {
+            continue;
+        }
         let before = load.loaded_jsons.designs.len();
-        let source_name = source_name_for_path(&entry.path);
-        load_design_text(&source_name, Some(&entry.path), &text, &mut load);
+        match files.as_slice() {
+            [file] => load_design_text(&file.source_name, Some(&file.path), &file.text, &mut load),
+            [_first, ..] => {
+                if !try_load_nested_flux_surface_drop(&files, &mut load) {
+                    warn!(
+                        "skipping restored nested design '{}': source files no longer decode as one flux-surface set",
+                        entry.path.display()
+                    );
+                    continue;
+                }
+            }
+            [] => continue,
+        }
         // A rejected load adds no design; only the one that actually landed (pushed at
         // the tail) carries the saved visibility.
         if load.loaded_jsons.designs.len() == before + 1 {
@@ -1086,7 +1312,8 @@ fn restore_session(mut session: ResMut<SessionState>, mut load: DesignLoadParams
 /// Save the loaded-design set whenever it changes, after [`restore_session`] has run
 /// (the guard prevents the empty boot state from clobbering the saved manifest before
 /// the replay). The manifest records each design's source path + visibility; designs
-/// without a path (none on native) are omitted by [`crate::session::SessionManifest`].
+/// without source paths (none on native) are omitted by
+/// [`crate::session::SessionManifest`].
 #[cfg(not(target_arch = "wasm32"))]
 fn persist_session(session: Res<SessionState>, loaded_jsons: Res<LoadedJsonDesigns>) {
     if !session.restored || !loaded_jsons.is_changed() {
@@ -1109,7 +1336,8 @@ fn loaded_info_from_artifact(
         source_name: artifact.source.display_name.clone(),
         source_kind: "boozer_render_artifact".to_string(),
         coil_count: artifact.coils.len(),
-        mesh_triangle_count: artifact.mesh_triangle_count(),
+        mesh_triangle_count: artifact.mesh_triangle_count()
+            + artifact.flux_surface_triangle_count(),
         contract_family: Some(artifact.source.contract_family.clone()),
         source_object_class: Some(artifact.source.source_object_class.clone()),
         conversion_mode: Some(artifact.source.conversion_mode.clone()),
@@ -1124,6 +1352,63 @@ fn loaded_info_from_artifact(
             .validation
             .and_then(|validation| validation.max_surface_offset_mm),
     }
+}
+
+fn flux_surface_load_warning(artifact: &BoozerRenderArtifact) -> Option<String> {
+    let surfaces = &artifact.flux_surfaces;
+    if surfaces.len() < 2 {
+        return None;
+    }
+    if surfaces
+        .iter()
+        .any(|surface| surface.volume_label.is_none())
+    {
+        return Some(format!(
+            "{} flux surfaces loaded without complete target labels; preserving load order",
+            surfaces.len()
+        ));
+    }
+    if !flux_surface_extents_are_monotone(surfaces) {
+        return Some(format!(
+            "{} flux surfaces loaded, but the coarse nesting-radius check is not monotone",
+            surfaces.len()
+        ));
+    }
+    None
+}
+
+fn flux_surface_extents_are_monotone(surfaces: &[FluxSurfaceMesh]) -> bool {
+    let mut previous_radius = None;
+    for surface in surfaces {
+        let radius = mean_surface_radius_m(surface);
+        if previous_radius.is_some_and(|previous| radius + 1e-6 < previous) {
+            return false;
+        }
+        previous_radius = Some(radius);
+    }
+    true
+}
+
+fn mean_surface_radius_m(surface: &FluxSurfaceMesh) -> f64 {
+    let count = surface.positions.len() as f64;
+    let centroid = surface.positions.iter().fold([0.0; 3], |mut sum, point| {
+        for d in 0..3 {
+            sum[d] += f64::from(point[d]);
+        }
+        sum
+    });
+    let centroid = centroid.map(|coord| coord / count);
+    surface
+        .positions
+        .iter()
+        .map(|point| {
+            let dx = f64::from(point[0]) - centroid[0];
+            let dy = f64::from(point[1]) - centroid[1];
+            let dz = f64::from(point[2]) - centroid[2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        })
+        .sum::<f64>()
+        / count
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1146,6 +1431,12 @@ fn infer_file_kind(source_name: &str, text: &str) -> DesignFileKind {
 fn mark_loaded(message: &str, load_status: &mut DesignLoadStatus) {
     load_status.severity = DesignLoadSeverity::Info;
     load_status.message = Some(message.to_string());
+}
+
+fn mark_loaded_warning(message: &str, load_status: &mut DesignLoadStatus) {
+    load_status.severity = DesignLoadSeverity::Warning;
+    load_status.message = Some(message.to_string());
+    warn!("{message}");
 }
 
 fn reject_load(message: &str, load_status: &mut DesignLoadStatus) {
@@ -1514,7 +1805,10 @@ mod tests {
         );
         let source = run_dir.join("surf_best_hardware_near_miss_outer_boozer_surface.json");
         if !source.is_file() {
-            eprintln!("skipping: finite-build source artifact absent: {}", source.display());
+            eprintln!(
+                "skipping: finite-build source artifact absent: {}",
+                source.display()
+            );
             return;
         }
         let dir = std::env::temp_dir().join(format!(
@@ -1529,9 +1823,13 @@ mod tests {
         // partition finite-build packs; mirror the in-situ run-dir layout.
         let results_src = run_dir.join("results.json");
         if results_src.is_file() {
-            std::fs::copy(&results_src, dir.join("results.json")).expect("copy sibling results.json");
+            std::fs::copy(&results_src, dir.join("results.json"))
+                .expect("copy sibling results.json");
         }
-        assert!(!viewer_sidecar_path(&raw_path).exists(), "must start with no sidecar");
+        assert!(
+            !viewer_sidecar_path(&raw_path).exists(),
+            "must start with no sidecar"
+        );
 
         let mut app = drop_test_app();
         let window = app.world_mut().spawn_empty().id();
@@ -1548,8 +1846,14 @@ mod tests {
             "self-heal should have loaded; status: {:?}",
             load_status.message
         );
-        assert!(viewer_sidecar_path(&raw_path).exists(), "converter must have written a sidecar");
-        assert!(app.world().resource::<Coils>().0.len() > 0, "coils should be loaded");
+        assert!(
+            viewer_sidecar_path(&raw_path).exists(),
+            "converter must have written a sidecar"
+        );
+        assert!(
+            !app.world().resource::<Coils>().0.is_empty(),
+            "coils should be loaded"
+        );
 
         std::fs::remove_dir_all(&dir).expect("remove temp self-heal dir");
     }
@@ -1573,18 +1877,22 @@ mod tests {
         assert_eq!(loaded_design.coil_count, 10);
         assert_eq!(
             loaded_design.conversion_mode.as_deref(),
-            Some("centerline_only")
+            Some("centerline_with_flux_surfaces")
         );
 
         assert_eq!(app.world().resource::<Coils>().0.len(), 10);
-        assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 1);
-        // centerline_only emits no precomputed mesh overlay; the coils plugin
-        // rebuilds each U-channel frame from the centerline instead.
-        assert!(app
-            .world()
-            .resource::<DynamicGeneratedCoils>()
-            .entities
-            .is_empty());
+        let designs = &app.world().resource::<LoadedJsonDesigns>().designs;
+        assert_eq!(designs.len(), 1);
+        assert_eq!(designs[0].flux_surfaces.len(), 1);
+        // The centerline coils still rebuild through the coils plugin, while the
+        // decoded Boozer surface is a generated overlay.
+        assert_eq!(
+            app.world()
+                .resource::<DynamicGeneratedCoils>()
+                .entities
+                .len(),
+            1
+        );
 
         let load_status = app.world().resource::<DesignLoadStatus>();
         assert_eq!(load_status.severity, DesignLoadSeverity::Info);
@@ -1594,6 +1902,175 @@ mod tests {
             .is_some_and(|message| message.contains("viewer artifact")));
 
         std::fs::remove_file(raw_path).expect("temporary raw fixture should be removable");
+    }
+
+    #[test]
+    fn raw_banana_flux_surface_spawns_syncs_and_despawns_with_design() {
+        let raw_path = write_temp_design(RAW_BANANA_JSON);
+        let mut app = drop_test_app();
+        app.add_message::<RemoveDesignRequest>().add_systems(
+            Update,
+            (
+                sync_design_entity_visibility,
+                sync_flux_surface_materials,
+                apply_remove_requests,
+            ),
+        );
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: raw_path.clone(),
+        });
+        app.update();
+
+        let design_id = app.world().resource::<LoadedJsonDesigns>().designs[0].id;
+        let mut surface_query = app.world_mut().query::<(
+            Entity,
+            &FluxSurfaceTag,
+            &MeshMaterial3d<ClipMaterial>,
+            &Visibility,
+        )>();
+        let surfaces: Vec<_> = surface_query
+            .iter(app.world())
+            .map(|(entity, tag, material, visibility)| {
+                (entity, tag.clone(), material.0.clone(), *visibility)
+            })
+            .collect();
+        assert_eq!(surfaces.len(), 1);
+        let (surface_entity, surface_tag, material_handle, visibility) = surfaces[0].clone();
+        assert_eq!(surface_tag.design_id, design_id);
+        assert_eq!(surface_tag.surface_index, 0);
+        assert_eq!(visibility, Visibility::Inherited);
+
+        {
+            let mut loaded = app.world_mut().resource_mut::<LoadedJsonDesigns>();
+            assert!(loaded.set_flux_surface_opacity(design_id, 0, 0.71));
+            assert_eq!(
+                loaded.toggle_flux_surface_visible(design_id, 0),
+                Some(false)
+            );
+        }
+        app.update();
+
+        assert_eq!(
+            *app.world()
+                .entity(surface_entity)
+                .get::<Visibility>()
+                .expect("surface entity visibility"),
+            Visibility::Hidden
+        );
+        let material = app
+            .world()
+            .resource::<Assets<ClipMaterial>>()
+            .get(&material_handle)
+            .expect("flux surface material exists");
+        assert!((material.base.base_color.alpha() - 0.71).abs() < 1e-6);
+        assert_eq!(material.base.alpha_mode, AlphaMode::Blend);
+        assert!(material.base.double_sided);
+        assert_eq!(material.base.cull_mode, None);
+
+        app.world_mut()
+            .write_message(RemoveDesignRequest(design_id));
+        app.update();
+
+        let mut remaining_surfaces = app.world_mut().query::<&FluxSurfaceTag>();
+        assert_eq!(remaining_surfaces.iter(app.world()).count(), 0);
+        assert!(app
+            .world()
+            .resource::<DynamicGeneratedCoils>()
+            .entities
+            .is_empty());
+        assert!(app.world().resource::<LoadedJsonDesigns>().is_empty());
+
+        std::fs::remove_file(raw_path).expect("temporary raw fixture should be removable");
+    }
+
+    #[test]
+    fn dropped_single_bare_surface_loads_without_biotsavart() {
+        let surface_path = write_temp_design(&bare_surface_json_text(1.0));
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: surface_path.clone(),
+        });
+        app.update();
+
+        let loaded_design = app.world().resource::<LoadedDesignInfo>();
+        assert_eq!(loaded_design.source_kind, "boozer_render_artifact");
+        assert_eq!(loaded_design.coil_count, 0);
+        assert_eq!(
+            loaded_design.conversion_mode.as_deref(),
+            Some("flux_surface_only")
+        );
+        assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 1);
+        assert_eq!(
+            app.world().resource::<LoadedJsonDesigns>().designs[0]
+                .flux_surfaces
+                .len(),
+            1
+        );
+        assert_eq!(
+            app.world()
+                .resource::<DynamicGeneratedCoils>()
+                .entities
+                .len(),
+            1
+        );
+        let load_status = app.world().resource::<DesignLoadStatus>();
+        assert_eq!(load_status.severity, DesignLoadSeverity::Info);
+
+        std::fs::remove_file(surface_path).expect("surface temporary fixture should be removable");
+    }
+
+    #[test]
+    fn dropped_bare_surface_batch_loads_as_one_nested_design() {
+        let inner = write_temp_design(&bare_surface_json_text(1.0));
+        let outer = write_temp_design(&bare_surface_json_text(1.3));
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        for path in [&inner, &outer] {
+            app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+                window,
+                path_buf: path.clone(),
+            });
+        }
+        app.update();
+
+        let loaded_design = app.world().resource::<LoadedDesignInfo>();
+        assert_eq!(loaded_design.source_kind, "boozer_render_artifact");
+        assert_eq!(loaded_design.coil_count, 0);
+        assert_eq!(
+            loaded_design.conversion_mode.as_deref(),
+            Some("flux_surface_only")
+        );
+        let designs = &app.world().resource::<LoadedJsonDesigns>().designs;
+        assert_eq!(designs.len(), 1);
+        assert_eq!(designs[0].source_path.as_deref(), Some(inner.as_path()));
+        assert_eq!(designs[0].source_paths, vec![inner.clone(), outer.clone()]);
+        assert_eq!(designs[0].flux_surfaces.len(), 2);
+        assert_eq!(app.world().resource::<Coils>().0.len(), 0);
+        assert_eq!(
+            app.world()
+                .resource::<DynamicGeneratedCoils>()
+                .entities
+                .len(),
+            2
+        );
+        let mut surfaces = app.world_mut().query::<&FluxSurfaceTag>();
+        assert_eq!(surfaces.iter(app.world()).count(), 2);
+        let load_status = app.world().resource::<DesignLoadStatus>();
+        assert_eq!(load_status.severity, DesignLoadSeverity::Warning);
+        assert!(load_status
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("without complete target labels")));
+
+        std::fs::remove_file(inner).expect("inner temporary fixture should be removable");
+        std::fs::remove_file(outer).expect("outer temporary fixture should be removable");
     }
 
     #[test]
@@ -1613,7 +2090,10 @@ mod tests {
         }
         assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 2);
         assert_eq!(
-            app.world().resource::<DynamicGeneratedCoils>().entities.len(),
+            app.world()
+                .resource::<DynamicGeneratedCoils>()
+                .entities
+                .len(),
             2
         );
 
@@ -1628,7 +2108,10 @@ mod tests {
         assert_ne!(designs[0].id, first_id);
         let generated = app.world().resource::<DynamicGeneratedCoils>();
         assert_eq!(generated.entities.len(), 1);
-        assert!(generated.entities.iter().all(|mesh| mesh.design_id != first_id));
+        assert!(generated
+            .entities
+            .iter()
+            .all(|mesh| mesh.design_id != first_id));
         // The coil set was rebuilt from the surviving design alone.
         assert_eq!(app.world().resource::<Coils>().0.len(), 2);
 
@@ -1644,7 +2127,10 @@ mod tests {
             .resource::<DynamicGeneratedCoils>()
             .entities
             .is_empty());
-        assert!(app.world().resource::<LoadedDesignInfo>().is_bundled_default());
+        assert!(app
+            .world()
+            .resource::<LoadedDesignInfo>()
+            .is_bundled_default());
         let (_, bundled) = crate::state::bundled_dataset();
         assert!(!bundled.is_empty(), "sanity: bundled sample is non-empty");
         assert_eq!(
@@ -1677,7 +2163,10 @@ mod tests {
         // the design is hidden, and reveal it when the flag flips back.
         let overlay = app
             .world_mut()
-            .spawn((LoadedDesignEntityTag { design_id: id }, Visibility::Inherited))
+            .spawn((
+                LoadedDesignEntityTag { design_id: id },
+                Visibility::Inherited,
+            ))
             .id();
 
         app.world_mut()
@@ -1716,7 +2205,9 @@ mod tests {
             info: LoadedDesignInfo::none(),
             params: Params::default(),
             coils: CoilSet::default(),
+            flux_surfaces: Vec::new(),
             source_path: Some(artifact.clone()),
+            source_paths: vec![artifact.clone()],
         };
         crate::session::write_manifest(
             &manifest_path,
@@ -1741,6 +2232,63 @@ mod tests {
         assert!(app.world().resource::<SessionState>().restored);
 
         std::fs::remove_file(artifact).ok();
+        std::fs::remove_file(manifest_path).ok();
+    }
+
+    #[test]
+    fn restore_session_replays_nested_surface_entry_as_one_design() {
+        let env_lock = ENV_LOCK.lock().unwrap();
+        let inner = write_temp_design(&bare_surface_json_text(1.0));
+        let outer = write_temp_design(&bare_surface_json_text(1.3));
+        let manifest_path = std::env::temp_dir().join(format!(
+            "hbt_viewer_session_nested_restore_{}_{}.json",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let saved = crate::state::LoadedJsonDesign {
+            id: 0,
+            visible: true,
+            info: LoadedDesignInfo::none(),
+            params: Params::default(),
+            coils: CoilSet::default(),
+            flux_surfaces: Vec::new(),
+            source_path: Some(inner.clone()),
+            source_paths: vec![inner.clone(), outer.clone()],
+        };
+        crate::session::write_manifest(
+            &manifest_path,
+            &crate::session::SessionManifest::from_designs(&[saved]),
+        );
+        std::env::set_var(crate::session::SESSION_PATH_ENV, &manifest_path);
+
+        let mut app = drop_test_app();
+        app.init_resource::<SessionState>()
+            .add_systems(Update, restore_session);
+        app.update();
+
+        std::env::remove_var(crate::session::SESSION_PATH_ENV);
+        drop(env_lock);
+
+        let designs = &app.world().resource::<LoadedJsonDesigns>().designs;
+        assert_eq!(
+            designs.len(),
+            1,
+            "the nested entry should restore as one design"
+        );
+        assert_eq!(designs[0].source_path.as_deref(), Some(inner.as_path()));
+        assert_eq!(designs[0].source_paths, vec![inner.clone(), outer.clone()]);
+        assert_eq!(designs[0].flux_surfaces.len(), 2);
+        assert_eq!(
+            app.world()
+                .resource::<DynamicGeneratedCoils>()
+                .entities
+                .len(),
+            2
+        );
+        assert!(app.world().resource::<SessionState>().restored);
+
+        std::fs::remove_file(inner).ok();
+        std::fs::remove_file(outer).ok();
         std::fs::remove_file(manifest_path).ok();
     }
 
@@ -1808,5 +2356,29 @@ mod tests {
         ));
         std::fs::write(&path, text).expect("temporary drop fixture should be writable");
         path
+    }
+
+    fn bare_surface_json_text(major_radius: f64) -> String {
+        serde_json::json!({
+            "simsopt_objs": {
+                "SurfaceXYZTensorFourier1": {
+                    "@class": "SurfaceXYZTensorFourier",
+                    "nfp": 1,
+                    "stellsym": true,
+                    "mpol": 1,
+                    "ntor": 1,
+                    "clamped_dims": [false, false, false],
+                    "dofs": {
+                        "@class": "DOFs",
+                        "names": ["x(0,0)", "x(1,0)", "z(2,0)"],
+                        "x": {
+                            "@class": "array",
+                            "data": [major_radius, 0.2, 0.2]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string()
     }
 }
