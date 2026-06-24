@@ -105,6 +105,11 @@ surface would be a broader compatibility change.
          known callers (`parse_boozer_render_artifact`, app JSON load path,
          session restore, converter/audit scripts), compatibility tests, and
          rollback path.
+   - [ ] Generalize the `FluxSurfaceMesh` doc comment
+         (`crates/core/src/render_artifact.rs:170`), which currently states the mesh
+         is "sampled from a raw Simsopt `SurfaceXYZTensorFourier`". That is false for
+         an EQDSK-origin surface and must be corrected when EQDSK boundaries flow
+         through the type.
    - [ ] Add a core parser test proving a surface-only EQDSK-origin artifact is
          accepted with empty `coils` and one `flux_surfaces` entry.
 
@@ -140,6 +145,17 @@ surface would be a broader compatibility change.
          `set_flux_surface_opacity`.
    - [ ] Keep LCFS out of `MachineMeshes` and swept-solid contact targets; it is
          visual context, not hardware.
+   - [ ] Make the LCFS visually distinguishable from Simsopt vacuum flux surfaces.
+         Every flux surface currently spawns with the single shared material
+         `flux_surface_material(0.34)` (`crates/app/src/csv_load.rs:1087`) — a fixed
+         mint-green at alpha 0.34 — and `FluxSurfaceMesh`
+         (`crates/core/src/render_artifact.rs:173`) carries no color or role field,
+         so an EQDSK LCFS and a Simsopt nested-surface design loaded together render
+         identically and the plasma boundary cannot be told from a vacuum surface by
+         eye. Either parameterize the material with a per-surface color driven by
+         source family or a new `FluxSurfaceMesh` role field, or record an explicit
+         decision to defer differentiation. Do not assume the existing
+         single-material path satisfies the visual plasma-volume-reasoning goal.
 
 4. Documentation and operator workflow
    - [ ] Document the operator workflow:
@@ -197,6 +213,13 @@ surface would be a broader compatibility change.
 - Risk: The rendered LCFS is treated as a hardware clearance oracle.
   Mitigation: document and preserve the separation: LCFS is visual plasma context;
   hardware contact remains in the swept-solid CAD oracle.
+
+- Risk: The LCFS renders in the same shared material as Simsopt vacuum flux
+  surfaces and cannot be visually distinguished when both are loaded, so the
+  provenance is honest in the HUD but the render is not.
+  Mitigation: drive flux-surface color from source family or a `FluxSurfaceMesh`
+  role field, or explicitly scope differentiation out of this phase; do not rely on
+  the existing single-material spawn path to encode the plasma/vacuum distinction.
 
 - Risk: The mesh is too dense for responsive loading.
   Mitigation: start with a fixed 192 toroidal segments and expose resolution only

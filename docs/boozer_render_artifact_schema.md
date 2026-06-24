@@ -4,11 +4,14 @@ The clearance viewer loads CSV files and viewer render artifacts. The historical
 wire name remains `hbt_clearance_boozer_render_artifact`, but schema version 1 can
 carry coil centerlines, generated display meshes, and flux-surface meshes.
 
-On native builds, JSON can also be supported raw Simsopt `SIMSON` /
-`BoozerSurface` / surface JSON. The app first tries the stable viewer artifact
-parser; when the input is raw Simsopt JSON it decodes supported sources into the
-same viewer-owned artifact shape, while still preferring a same-directory
-`<raw-stem>.viewer.json` sidecar when one exists.
+The app can also load raw Simsopt `SIMSON` / `BoozerSurface` / surface JSON. It
+first tries the stable viewer artifact parser; when the input is raw Simsopt JSON
+it decodes supported sources **in-process** into the same viewer-owned artifact
+shape, which needs no filesystem and therefore works on both native and web
+builds. The same-directory `<raw-stem>.viewer.json` converter sidecar is the
+fallback, not the preferred path: it is consulted (and self-healed through the
+converter when missing) only on native builds, for curve classes the in-process
+decoder cannot handle.
 
 ## Artifact Contract
 
@@ -79,8 +82,9 @@ count-equivalent TF/banana/proxy/VF partition. If no such profile exists, pass
 Native viewer:
 
 - Drag-drop a `.csv` or viewer artifact `.json` onto the window.
-- Drag-drop a raw Simsopt `surf_*_boozer_surface.json` when its converted
-  `<raw-stem>.viewer.json` sidecar is next to it.
+- Drag-drop a raw Simsopt `surf_*_boozer_surface.json`; supported sources decode
+  in-process, and the `<raw-stem>.viewer.json` sidecar is used only as a fallback
+  (self-healed via the converter) for curve classes the decoder cannot handle.
 - Use the `Load design` button or `L` shortcut for the same file types.
 
 Web viewer:
