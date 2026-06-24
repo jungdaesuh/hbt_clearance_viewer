@@ -1,9 +1,14 @@
 # Boozer Render Artifact Schema
 
-The clearance viewer loads CSV files and preconverted Boozer render artifacts.
-It does not interpret raw Simsopt `SIMSON` / `BoozerSurface` JSON directly. On
-native builds, dropping a raw Simsopt JSON will load a same-directory
-`<raw-stem>.viewer.json` sidecar if present.
+The clearance viewer loads CSV files and viewer render artifacts. The historical
+wire name remains `hbt_clearance_boozer_render_artifact`, but schema version 1 can
+carry coil centerlines, generated display meshes, and flux-surface meshes.
+
+On native builds, JSON can also be supported raw Simsopt `SIMSON` /
+`BoozerSurface` / surface JSON. The app first tries the stable viewer artifact
+parser; when the input is raw Simsopt JSON it decodes supported sources into the
+same viewer-owned artifact shape, while still preferring a same-directory
+`<raw-stem>.viewer.json` sidecar when one exists.
 
 ## Artifact Contract
 
@@ -17,6 +22,12 @@ Top-level required fields:
 - `coils`: ordered centerline coils, each with `id`, optional `current_A`, and `points`
 - `generated_meshes`: optional precomputed display meshes with `positions` and
   non-empty triangle `indices` for each included mesh
+- `flux_surfaces`: optional precomputed flux-surface meshes with `id`, optional
+  `volume_label`, `positions`, and non-empty triangle `indices`
+
+At least one of `coils` or `flux_surfaces` must be non-empty. A surface-only
+artifact is valid when `coils` is empty and `flux_surfaces` contains at least one
+valid mesh.
 
 Supported `source.contract_family` values:
 
@@ -28,11 +39,13 @@ Supported `source.conversion_mode` values:
 
 - `centerline_only`
 - `generated_solid`
+- `centerline_with_flux_surfaces`
+- `flux_surface_only`
 
-The Rust parser rejects raw Simsopt JSON, unsupported units/frames, duplicate
-coil ids, non-finite coordinates, empty coils, and invalid or empty generated
-meshes. A rejected load leaves the active scene unchanged and reports the error
-in the viewer banner.
+The Rust parser rejects unsupported units/frames, duplicate coil ids, non-finite
+coordinates, artifacts with neither coils nor flux surfaces, invalid generated
+meshes, and invalid flux-surface meshes. A rejected load leaves the active scene
+unchanged and reports the error in the viewer banner.
 
 ## Converter
 
@@ -74,7 +87,10 @@ Web viewer:
 
 - Use `Load design` / `L`; browser drag-drop bytes still need explicit web glue.
 
-Successful artifact loads update the HUD with source name, contract family,
-object class, conversion mode, source SHA-256 prefix, lineage flags, coil count,
-and generated mesh triangle count. A raw Simsopt JSON without its sidecar is
-rejected with a converter-sidecar message and leaves the current scene unchanged.
+Successful artifact loads update the HUD provenance block with source name,
+contract family, object class, conversion mode, source SHA-256 prefix, lineage
+flags, coil count, and mesh triangle count. That mesh count includes both
+generated display meshes and flux-surface meshes. The loaded-design list row also
+shows the flux-surface count when a design carries surfaces. A raw Simsopt JSON
+without an in-process decode path or usable sidecar is rejected with a
+sidecar/converter message and leaves the current scene unchanged.
