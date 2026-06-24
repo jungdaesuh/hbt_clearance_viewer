@@ -11,7 +11,9 @@ use bevy::window::PrimaryWindow;
 
 use hbt_clearance_core::HardwareSeverity;
 
-use crate::state::{AppParams, Clearance, CoilTag, Coils, GroupTag, HardwareContacts, PartLabel};
+use crate::state::{
+    AppParams, Clearance, CoilTag, Coils, FluxSurfaceTag, GroupTag, HardwareContacts, PartLabel,
+};
 
 /// Picking + hover tooltip. Global observers (not per-entity `.observe`) cover the
 /// GLB parts and coil meshes that are spawned after startup; a cursor-follow system
@@ -68,9 +70,20 @@ fn spawn_tooltip(mut commands: Commands) {
 /// coil-contact severity + the offending coils' gaps from the latest report.
 /// Propagation is stopped so the same hover does not re-fire on the entity's
 /// machine-root / coil-group parent.
+type HoveredTargets<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static PartLabel>,
+        Option<&'static CoilTag>,
+        Option<&'static GroupTag>,
+        Option<&'static FluxSurfaceTag>,
+    ),
+>;
+
 fn on_over(
     mut over: On<Pointer<Over>>,
-    hovered: Query<(Option<&PartLabel>, Option<&CoilTag>, Option<&GroupTag>)>,
+    hovered: HoveredTargets,
     clearance: Res<Clearance>,
     params: Res<AppParams>,
     hardware: Res<HardwareContacts>,
@@ -78,19 +91,31 @@ fn on_over(
     mut tooltip: Query<(&mut Text, &mut Node), With<Tooltip>>,
 ) {
     over.propagate(false);
-    let Ok((label, coil, group)) = hovered.get(over.entity) else {
+    let Ok((label, coil, group, surface)) = hovered.get(over.entity) else {
         return;
     };
-    let text = match (coil, label) {
-        (Some(coil), _) => coil_tooltip(coil, &clearance, params.0.bracket_w_mm),
-        (None, Some(label)) => Some(part_tooltip(label, group, &hardware, &coils)),
-        (None, None) => None,
+    let text = match (coil, surface, label) {
+        (Some(coil), _, _) => coil_tooltip(coil, &clearance, params.0.bracket_w_mm),
+        (None, Some(surface), _) => Some(surface_tooltip(surface)),
+        (None, None, Some(label)) => Some(part_tooltip(label, group, &hardware, &coils)),
+        (None, None, None) => None,
     };
     let (Some(text), Ok((mut tip_text, mut tip_node))) = (text, tooltip.single_mut()) else {
         return;
     };
     tip_text.0 = text;
     tip_node.display = Display::Flex;
+}
+
+fn surface_tooltip(surface: &FluxSurfaceTag) -> String {
+    match surface.volume_label {
+        Some(label) => format!(
+            "Flux surface {}\nvolume {:.6}",
+            surface.surface_index + 1,
+            label
+        ),
+        None => format!("Flux surface {}", surface.surface_index + 1),
+    }
 }
 
 /// A machine-part tooltip: the part label, plus a clearance line for static hardware.

@@ -38,6 +38,12 @@ use crate::render_artifact::{
     BoozerRenderArtifact, BoozerRenderSource, RenderedCoil, ARTIFACT_TYPE, COORDINATE_FRAME,
     SCHEMA_VERSION,
 };
+use crate::simson_graph::{
+    as_f64, as_i64, as_u64, parse_parenthesized_indices, sanitize_non_finite, Graph,
+    SimsonGraphError,
+};
+use crate::source_hash::sha256_hex;
+use crate::surface_fourier::decode_flux_surfaces_from_graph;
 use crate::Point;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -79,12 +85,18 @@ pub enum BoozerDecodeError {
     MalformedField { class: String, field: String },
     /// The graph contained no `BiotSavart` node.
     NoBiotSavart,
+    /// The graph contained no `SurfaceXYZTensorFourier` flux surface.
+    NoFluxSurface,
     /// The `BiotSavart` exposed no banana coils — not a banana run.
     NoBananaCoils,
     /// A curve `@class` the decoder does not know how to evaluate.
     UnsupportedCurveClass(String),
+    /// A surface `@class` the decoder does not know how to evaluate.
+    UnsupportedSurfaceClass(String),
     /// A decoded centerline point or current was not finite.
     NonFinite(String),
+    /// A flux-surface coefficient, label, or sampled mesh was malformed.
+    InvalidFluxSurface(String),
 }
 
 impl fmt::Display for BoozerDecodeError {
@@ -102,6 +114,9 @@ impl fmt::Display for BoozerDecodeError {
                 write!(f, "{class} node has malformed field '{field}'")
             }
             Self::NoBiotSavart => write!(f, "graph contains no BiotSavart node"),
+            Self::NoFluxSurface => {
+                write!(f, "graph contains no SurfaceXYZTensorFourier flux surface")
+            }
             Self::NoBananaCoils => {
                 write!(
                     f,
@@ -111,7 +126,25 @@ impl fmt::Display for BoozerDecodeError {
             Self::UnsupportedCurveClass(class) => {
                 write!(f, "unsupported curve class '{class}'")
             }
+            Self::UnsupportedSurfaceClass(class) => {
+                write!(f, "unsupported surface class '{class}'")
+            }
             Self::NonFinite(what) => write!(f, "decoded {what} is not finite"),
+            Self::InvalidFluxSurface(message) => write!(f, "invalid flux surface: {message}"),
+        }
+    }
+}
+
+impl From<SimsonGraphError> for BoozerDecodeError {
+    fn from(value: SimsonGraphError) -> Self {
+        match value {
+            SimsonGraphError::NotSimsonGraph => Self::NotSimsonGraph,
+            SimsonGraphError::DanglingReference(id) => Self::DanglingReference(id),
+            SimsonGraphError::MissingField { class, field } => Self::MissingField { class, field },
+            SimsonGraphError::MalformedField { class, field } => {
+                Self::MalformedField { class, field }
+            }
+            SimsonGraphError::NoBiotSavart => Self::NoBiotSavart,
         }
     }
 }
@@ -201,21 +234,28 @@ pub fn decode_boozer_surface_json(
     }
 
     let finite_i = graph.has_finite_current_boozer_surface();
+    let flux_surfaces = decode_flux_surfaces_from_graph(&graph, display_name)?
+        .into_iter()
+        .map(|surface| surface.mesh())
+        .collect::<Vec<_>>();
+    let conversion_mode = if flux_surfaces.is_empty() {
+        "centerline_only"
+    } else {
+        "centerline_with_flux_surfaces"
+    };
     Ok(BoozerRenderArtifact {
         artifact_type: ARTIFACT_TYPE.to_string(),
         schema_version: SCHEMA_VERSION,
         source: BoozerRenderSource {
             display_name: display_name.to_string(),
-            // The graph hash is converter provenance; recomputing it would pull
-            // in a crypto dependency for a HUD label, so it is left empty here.
-            source_sha256: String::new(),
+            source_sha256: sha256_hex(text),
             contract_family: if finite_i {
                 "simsopt_surrogate_finite_i".to_string()
             } else {
                 "simsopt_surrogate_vacuum".to_string()
             },
             source_object_class: graph.primary_object_class().to_string(),
-            conversion_mode: "centerline_only".to_string(),
+            conversion_mode: conversion_mode.to_string(),
             source_commit: None,
             source_repo: None,
             vacuum_lineage_ok: !finite_i,
@@ -229,192 +269,12 @@ pub fn decode_boozer_surface_json(
         tf_current_ka: tf_current_a.map(|current| current / 1000.0),
         coils,
         generated_meshes: Vec::new(),
+        flux_surfaces,
         validation: None,
     })
 }
 
-/// Replace JSON-illegal `Infinity` / `-Infinity` / `NaN` value tokens with
-/// `0.0` so `serde_json` (which, unlike Python's `json`, rejects them) can parse
-/// the graph. simsopt emits these only in unused dof `lower_bounds` /
-/// `upper_bounds` arrays; the fields the decoder reads are finite, and decoded
-/// centerlines and currents are independently checked for finiteness. Tokens
-/// inside JSON strings are left untouched.
-fn sanitize_non_finite(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_string = false;
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        if in_string {
-            if c == '\\' {
-                // Copy an escape sequence's backslash + following char verbatim.
-                let mut chars = rest.chars();
-                chars.next();
-                if let Some(escaped) = chars.next() {
-                    out.push('\\');
-                    out.push(escaped);
-                    rest = &rest['\\'.len_utf8() + escaped.len_utf8()..];
-                    continue;
-                }
-            }
-            if c == '"' {
-                in_string = false;
-            }
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            out.push(c);
-            rest = &rest[1..];
-            continue;
-        }
-        if let Some(stripped) = rest
-            .strip_prefix("-Infinity")
-            .or_else(|| rest.strip_prefix("Infinity"))
-            .or_else(|| rest.strip_prefix("NaN"))
-        {
-            out.push_str("0.0");
-            rest = stripped;
-            continue;
-        }
-        out.push(c);
-        rest = &rest[c.len_utf8()..];
-    }
-    out
-}
-
-/// The SIMSON object graph: a flat `id -> node` table with `$type: ref` edges.
-struct Graph<'a> {
-    objs: &'a serde_json::Map<String, Value>,
-    root: &'a Value,
-}
-
 impl<'a> Graph<'a> {
-    fn new(root: &'a Value) -> Result<Self, BoozerDecodeError> {
-        let objs = root
-            .get("simsopt_objs")
-            .and_then(Value::as_object)
-            .ok_or(BoozerDecodeError::NotSimsonGraph)?;
-        Ok(Self { objs, root })
-    }
-
-    /// Resolve a value that may be a `{"$type":"ref","value":id}` edge into the
-    /// node it points at; pass other values through unchanged.
-    fn deref(&self, value: &'a Value) -> Result<&'a Value, BoozerDecodeError> {
-        if value.get("$type").and_then(Value::as_str) == Some("ref") {
-            let id = value
-                .get("value")
-                .and_then(Value::as_str)
-                .ok_or_else(|| BoozerDecodeError::DanglingReference("<missing id>".to_string()))?;
-            let node = self
-                .objs
-                .get(id)
-                .ok_or_else(|| BoozerDecodeError::DanglingReference(id.to_string()))?;
-            return self.deref(node);
-        }
-        Ok(value)
-    }
-
-    /// A required field of a node, with a class-tagged error if absent.
-    fn field(
-        &self,
-        node: &'a Value,
-        class: &str,
-        name: &str,
-    ) -> Result<&'a Value, BoozerDecodeError> {
-        node.get(name)
-            .ok_or_else(|| BoozerDecodeError::MissingField {
-                class: class.to_string(),
-                field: name.to_string(),
-            })
-    }
-
-    /// The single `BiotSavart` node carrying the coil list.
-    fn biot_savart(&self) -> Result<&'a Value, BoozerDecodeError> {
-        self.objs
-            .values()
-            .find(|node| node.get("@class").and_then(Value::as_str) == Some("BiotSavart"))
-            .ok_or(BoozerDecodeError::NoBiotSavart)
-    }
-
-    /// Numeric data of a numpy-array node `{"@class":"array","data":[...]}` or a
-    /// bare JSON array.
-    fn f64_array(
-        &self,
-        value: &'a Value,
-        class: &str,
-        field: &str,
-    ) -> Result<Vec<f64>, BoozerDecodeError> {
-        let value = self.deref(value)?;
-        let array = if value.get("@class").and_then(Value::as_str) == Some("array") {
-            value.get("data")
-        } else {
-            Some(value)
-        };
-        array
-            .and_then(Value::as_array)
-            .ok_or_else(|| BoozerDecodeError::MalformedField {
-                class: class.to_string(),
-                field: field.to_string(),
-            })?
-            .iter()
-            .map(|x| {
-                x.as_f64().ok_or_else(|| BoozerDecodeError::MalformedField {
-                    class: class.to_string(),
-                    field: field.to_string(),
-                })
-            })
-            .collect()
-    }
-
-    /// A node's degrees of freedom keyed by simsopt name (`rc(0,0)`, `phic(1)`,
-    /// …). Reading by name keeps the decode robust to dof ordering.
-    fn dofs_by_name(
-        &self,
-        node: &'a Value,
-        class: &str,
-    ) -> Result<HashMap<String, f64>, BoozerDecodeError> {
-        let dofs = self.deref(self.field(node, class, "dofs")?)?;
-        let names = self
-            .field(dofs, "DOFs", "names")?
-            .as_array()
-            .ok_or_else(|| BoozerDecodeError::MalformedField {
-                class: "DOFs".to_string(),
-                field: "names".to_string(),
-            })?;
-        let x = self.f64_array(self.field(dofs, "DOFs", "x")?, "DOFs", "x")?;
-        names
-            .iter()
-            .zip(x)
-            .map(|(name, value)| {
-                let name = name
-                    .as_str()
-                    .ok_or_else(|| BoozerDecodeError::MalformedField {
-                        class: "DOFs".to_string(),
-                        field: "names".to_string(),
-                    })?;
-                Ok((name.to_string(), value))
-            })
-            .collect()
-    }
-
-    /// Symmetry-unwrapped base-curve class: chase `RotatedCurve.curve` to the
-    /// underlying geometric curve and return its `@class`.
-    fn base_curve_class(&self, value: &'a Value) -> Result<&'a str, BoozerDecodeError> {
-        let node = self.deref(value)?;
-        let class = node.get("@class").and_then(Value::as_str).ok_or_else(|| {
-            BoozerDecodeError::MalformedField {
-                class: "Curve".to_string(),
-                field: "@class".to_string(),
-            }
-        })?;
-        if class == "RotatedCurve" {
-            return self.base_curve_class(self.field(node, "RotatedCurve", "curve")?);
-        }
-        Ok(class)
-    }
-
     /// Assemble one rendered banana coil from its coil reference: evaluate the
     /// centerline (CWS, CurveXYZFourier, or either behind `RotatedCurve`) and read
     /// its current. `ordinal` is the 1-based id position, matching the converter's
@@ -566,7 +426,7 @@ impl<'a> Graph<'a> {
                     self.current_value(self.field(node, "ScaledCurrent", "current_to_scale")?)?;
                 Ok(scale * inner)
             }
-            Some("Current") => as_f64(node, "Current", "current"),
+            Some("Current") => Ok(as_f64(node, "Current", "current")?),
             other => Err(BoozerDecodeError::UnsupportedCurveClass(
                 other.unwrap_or("<unknown current>").to_string(),
             )),
@@ -576,64 +436,13 @@ impl<'a> Graph<'a> {
     /// True if the graph carries a finite-current Boozer surface (a
     /// `BoozerSurfaceFiniteI` node or a `BoozerSurface` with a nonzero `I`).
     fn has_finite_current_boozer_surface(&self) -> bool {
-        self.objs.values().any(|node| {
-            let class = node.get("@class").and_then(Value::as_str);
-            if class == Some("BoozerSurfaceFiniteI") {
-                return true;
-            }
-            class == Some("BoozerSurface")
-                && node
-                    .get("I")
+        self.node_by_class("BoozerSurfaceFiniteI").is_some()
+            || self.nodes_by_class("BoozerSurface").iter().any(|node| {
+                node.get("I")
                     .and_then(Value::as_f64)
                     .is_some_and(|i| i != 0.0)
-        })
+            })
     }
-
-    /// Class of the saved primary object for the HUD: the Boozer surface if one
-    /// is present, otherwise the BiotSavart.
-    fn primary_object_class(&self) -> &str {
-        for class in ["BoozerSurfaceFiniteI", "BoozerSurface"] {
-            if self
-                .objs
-                .values()
-                .any(|node| node.get("@class").and_then(Value::as_str) == Some(class))
-            {
-                return class;
-            }
-        }
-        self.root
-            .get("@class")
-            .and_then(Value::as_str)
-            .unwrap_or("BiotSavart")
-    }
-}
-
-/// A required scalar field as `f64` (accepts JSON integers and floats).
-fn as_f64(node: &Value, class: &str, name: &str) -> Result<f64, BoozerDecodeError> {
-    node.get(name)
-        .and_then(Value::as_f64)
-        .ok_or_else(|| BoozerDecodeError::MalformedField {
-            class: class.to_string(),
-            field: name.to_string(),
-        })
-}
-
-fn as_u64(node: &Value, class: &str, name: &str) -> Result<u64, BoozerDecodeError> {
-    node.get(name)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| BoozerDecodeError::MalformedField {
-            class: class.to_string(),
-            field: name.to_string(),
-        })
-}
-
-fn as_i64(node: &Value, class: &str, name: &str) -> Result<i64, BoozerDecodeError> {
-    node.get(name)
-        .and_then(Value::as_i64)
-        .ok_or_else(|| BoozerDecodeError::MalformedField {
-            class: class.to_string(),
-            field: name.to_string(),
-        })
 }
 
 /// `CurveCWSFourierCPP.gamma_2d`: map each quadpoint `t∈[0,1)` to surface angles
@@ -729,9 +538,8 @@ fn surface_rz_xyz(
 
 /// Parse the `(m,n)` mode indices out of a name like `rc(1,0)` or `zs(2,-1)`.
 fn parse_mode_indices(name: &str) -> Option<(f64, f64)> {
-    let inner = name.split_once('(')?.1.strip_suffix(')')?;
-    let (m, n) = inner.split_once(',')?;
-    Some((m.trim().parse().ok()?, n.trim().parse().ok()?))
+    let (m, n) = parse_parenthesized_indices(name)?;
+    Some((m as f64, n as f64))
 }
 
 /// Apply a `RotatedCurve` transform to a centerline, exactly as simsopt does:
@@ -775,26 +583,37 @@ mod tests {
     fn only_unsupported_curve_class_is_self_healable() {
         // The one recoverable decode outcome: an unknown curve family (e.g. the
         // finite-build `CurveFilament`) that the Python converter can expand.
-        assert!(BoozerDecodeError::UnsupportedCurveClass("CurveFilament".to_string())
-            .is_unsupported_curve_class());
+        assert!(
+            BoozerDecodeError::UnsupportedCurveClass("CurveFilament".to_string())
+                .is_unsupported_curve_class()
+        );
 
         // Every other variant is a malformed/unexpected input: re-running the
         // converter would fail identically, so these stay hard rejects.
-        assert!(!BoozerDecodeError::Json(
-            serde_json::from_str::<Value>("{").unwrap_err()
-        )
-        .is_unsupported_curve_class());
+        assert!(
+            !BoozerDecodeError::Json(serde_json::from_str::<Value>("{").unwrap_err())
+                .is_unsupported_curve_class()
+        );
         assert!(!BoozerDecodeError::NotSimsonGraph.is_unsupported_curve_class());
-        assert!(!BoozerDecodeError::DanglingReference("x".to_string())
-            .is_unsupported_curve_class());
+        assert!(!BoozerDecodeError::DanglingReference("x".to_string()).is_unsupported_curve_class());
         assert!(!BoozerDecodeError::MissingField {
             class: "Coil".to_string(),
             field: "curve".to_string()
         }
         .is_unsupported_curve_class());
         assert!(!BoozerDecodeError::NoBananaCoils.is_unsupported_curve_class());
-        assert!(!BoozerDecodeError::NonFinite("coil current".to_string())
-            .is_unsupported_curve_class());
+        assert!(!BoozerDecodeError::NoFluxSurface.is_unsupported_curve_class());
+        assert!(
+            !BoozerDecodeError::UnsupportedSurfaceClass("SurfaceRZFourier".to_string())
+                .is_unsupported_curve_class()
+        );
+        assert!(
+            !BoozerDecodeError::InvalidFluxSurface("bad dof".to_string())
+                .is_unsupported_curve_class()
+        );
+        assert!(
+            !BoozerDecodeError::NonFinite("coil current".to_string()).is_unsupported_curve_class()
+        );
     }
 
     #[test]
@@ -833,7 +652,7 @@ mod tests {
             }
         });
         let graph = Graph::new(&root).unwrap();
-        let holder = graph.objs.get("A").unwrap();
+        let holder = graph.object("A").unwrap();
         let array = graph
             .f64_array(holder.get("v").unwrap(), "Holder", "v")
             .unwrap();
@@ -844,10 +663,10 @@ mod tests {
     fn dangling_reference_is_loud() {
         let root = json!({ "simsopt_objs": { "A": {"v": {"$type": "ref", "value": "missing"}} } });
         let graph = Graph::new(&root).unwrap();
-        let v = graph.objs.get("A").unwrap().get("v").unwrap();
+        let v = graph.object("A").unwrap().get("v").unwrap();
         assert!(matches!(
             graph.deref(v),
-            Err(BoozerDecodeError::DanglingReference(id)) if id == "missing"
+            Err(SimsonGraphError::DanglingReference(id)) if id == "missing"
         ));
     }
 

@@ -18,6 +18,9 @@ pub mod hardware_targets;
 pub mod interference;
 pub mod params;
 pub mod render_artifact;
+mod simson_graph;
+mod source_hash;
+pub mod surface_fourier;
 mod tri_geom;
 
 pub use boozer_decode::{decode_boozer_surface_json, BoozerDecodeError};
@@ -26,7 +29,8 @@ pub use coils::{Coil, CoilSet, Point};
 pub use csv::{parse_coil_csv, CsvParseError, ParsedCsv};
 pub use geom::{
     frames, tube, u_channel, u_channel_from_params, u_channel_inboard_relief,
-    u_channel_inboard_relief_from_params, Frame, Mesh,
+    u_channel_inboard_relief_from_params, winding_pack, winding_pack_from_params,
+    wrapped_grid_mesh, Frame, Mesh,
 };
 pub use hardware_targets::HardwareGroup;
 pub use interference::{
@@ -40,7 +44,12 @@ pub use interference::{
 };
 pub use params::Params;
 pub use render_artifact::{
-    parse_boozer_render_artifact, BoozerRenderArtifact, BoozerRenderSource, RenderArtifactError,
-    RenderValidationMetrics, RenderedCoil, RenderedMesh, WindingSurface, ARTIFACT_TYPE,
-    COORDINATE_FRAME, SCHEMA_VERSION,
+    parse_boozer_render_artifact, BoozerRenderArtifact, BoozerRenderSource, FluxSurfaceMesh,
+    RenderArtifactError, RenderValidationMetrics, RenderedCoil, RenderedMesh, WindingSurface,
+    ARTIFACT_TYPE, COORDINATE_FRAME, SCHEMA_VERSION,
+};
+pub use surface_fourier::{
+    decode_flux_surface_json, decode_flux_surface_render_artifact,
+    decode_flux_surface_set_render_artifact, FluxSurface, FluxSurfaceInput,
+    SurfaceXYZTensorFourier,
 };

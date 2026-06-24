@@ -20,7 +20,7 @@ use hbt_clearance_core::{HardwareSeverity, HardwareViolation};
 
 use crate::camera::CameraCommand;
 use crate::scene::{static_target_key, ViolationMarker};
-use crate::state::{CoilTag, GroupTag, HardwareContacts};
+use crate::state::{CoilTag, FluxSurfaceTag, GroupTag, HardwareContacts, LoadedDesignId};
 use crate::ui::PointerOverUi;
 
 /// Wires the selection resources, the click/keyboard handlers, and the in-scene
@@ -69,6 +69,11 @@ pub enum Selected {
     Coil(String),
     /// A static-hardware group, by its stable [`crate::state::Group::target_key`].
     Hardware(&'static str),
+    /// A flux surface shell, by loaded-design id and per-design surface index.
+    Surface {
+        design_id: LoadedDesignId,
+        surface_index: usize,
+    },
 }
 
 /// The one `(coil id, static target key, region index)` contact the user
@@ -257,6 +262,7 @@ struct ClickTargets<'w, 's> {
     markers: Query<'w, 's, (&'static ViolationMarker, &'static GlobalTransform)>,
     coils: Query<'w, 's, &'static CoilTag>,
     groups: Query<'w, 's, &'static GroupTag>,
+    surfaces: Query<'w, 's, &'static FluxSurfaceTag>,
 }
 
 /// The resources + camera channel a click writes, bundled for the same reason.
@@ -302,6 +308,18 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
     if let Ok(coil) = targets.coils.get(entity) {
         click.propagate(false);
         *writes.selected = Selected::Coil(coil.id.clone());
+        if double {
+            focus_hit_point(&click, &mut writes.camera_cmd);
+        }
+        return;
+    }
+
+    if let Ok(surface) = targets.surfaces.get(entity) {
+        click.propagate(false);
+        *writes.selected = Selected::Surface {
+            design_id: surface.design_id,
+            surface_index: surface.surface_index,
+        };
         if double {
             focus_hit_point(&click, &mut writes.camera_cmd);
         }
@@ -380,8 +398,17 @@ fn focus_hit_point(click: &Pointer<Click>, camera_cmd: &mut MessageWriter<Camera
 
 /// "Is this a selectable mesh" query, aliased to satisfy clippy's `type_complexity`
 /// lint (the codebase convention for multi-filter queries, see `camera::FitBounds`).
-type SelectableHover<'w, 's> =
-    Query<'w, 's, (), Or<(With<CoilTag>, With<GroupTag>, With<ViolationMarker>)>>;
+type SelectableHover<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    Or<(
+        With<CoilTag>,
+        With<GroupTag>,
+        With<FluxSurfaceTag>,
+        With<ViolationMarker>,
+    )>,
+>;
 
 /// Track the hovered selectable entity so [`apply_emphasis`] can pop it and
 /// [`apply_hover_cursor`] can switch the pointer. Only meshes that carry a
@@ -413,6 +440,7 @@ fn on_hover_leave(out: On<Pointer<Out>>, mut hovered: ResMut<Hovered>) {
 struct FocusTargets<'w, 's> {
     coils: Query<'w, 's, (&'static CoilTag, &'static GlobalTransform)>,
     groups: Query<'w, 's, (&'static GroupTag, &'static GlobalTransform)>,
+    surfaces: Query<'w, 's, (&'static FluxSurfaceTag, &'static GlobalTransform)>,
     markers: Query<'w, 's, (&'static ViolationMarker, &'static GlobalTransform)>,
 }
 
@@ -481,6 +509,14 @@ fn selection_focus_point(selected: &Selected, targets: &FocusTargets) -> Option<
             .iter()
             .find(|(tag, _)| tag.0.target_key() == *key)
             .map(|(_, transform)| transform.translation()),
+        Selected::Surface {
+            design_id,
+            surface_index,
+        } => targets
+            .surfaces
+            .iter()
+            .find(|(tag, _)| tag.design_id == *design_id && tag.surface_index == *surface_index)
+            .map(|(_, transform)| transform.translation()),
     }
 }
 
@@ -522,6 +558,14 @@ struct Emphasis {
     popped: LinearRgba,
 }
 
+#[derive(SystemParam)]
+struct EmphasisTargets<'w, 's> {
+    coils: Query<'w, 's, (Entity, &'static CoilTag)>,
+    groups: Query<'w, 's, (Entity, &'static GroupTag)>,
+    surfaces: Query<'w, 's, (Entity, &'static FluxSurfaceTag)>,
+    handles: Query<'w, 's, &'static MeshMaterial3d<crate::materials::ClipMaterial>>,
+}
+
 /// Apply the additive emissive pop to the selected and hovered coil/hardware
 /// meshes, restoring the saved base when emphasis moves off an entity. Runs in
 /// `PostUpdate` after the recolour/tint writes; if either of those overwrote an
@@ -530,14 +574,17 @@ struct Emphasis {
 fn apply_emphasis(
     selected: Res<Selected>,
     hovered: Res<Hovered>,
-    coils: Query<(Entity, &CoilTag)>,
-    groups: Query<(Entity, &GroupTag)>,
-    handles: Query<&MeshMaterial3d<crate::materials::ClipMaterial>>,
+    targets: EmphasisTargets,
     mut materials: ResMut<Assets<crate::materials::ClipMaterial>>,
     mut active: Local<Vec<Emphasis>>,
 ) {
     let mut wanted: Vec<Entity> = Vec::new();
-    for entity in selected_entities(&selected, &coils, &groups) {
+    for entity in selected_entities(
+        &selected,
+        &targets.coils,
+        &targets.groups,
+        &targets.surfaces,
+    ) {
         wanted.push(entity);
     }
     if let Some(entity) = hovered.0 {
@@ -552,7 +599,7 @@ fn apply_emphasis(
         if wanted.contains(&emphasis.entity) {
             return true;
         }
-        if let Ok(handle) = handles.get(emphasis.entity) {
+        if let Ok(handle) = targets.handles.get(emphasis.entity) {
             if let Some(material) = materials.get_mut(&handle.0) {
                 if material.base.emissive == emphasis.popped {
                     material.base.emissive = emphasis.base;
@@ -563,7 +610,7 @@ fn apply_emphasis(
     });
 
     for entity in wanted {
-        let Ok(handle) = handles.get(entity) else {
+        let Ok(handle) = targets.handles.get(entity) else {
             continue;
         };
         let Some(material) = materials.get_mut(&handle.0) else {
@@ -602,6 +649,7 @@ fn selected_entities(
     selected: &Selected,
     coils: &Query<(Entity, &CoilTag)>,
     groups: &Query<(Entity, &GroupTag)>,
+    surfaces: &Query<(Entity, &FluxSurfaceTag)>,
 ) -> Vec<Entity> {
     match selected {
         Selected::None => Vec::new(),
@@ -613,6 +661,14 @@ fn selected_entities(
         Selected::Hardware(key) => groups
             .iter()
             .filter(|(_, tag)| tag.0.target_key() == *key)
+            .map(|(entity, _)| entity)
+            .collect(),
+        Selected::Surface {
+            design_id,
+            surface_index,
+        } => surfaces
+            .iter()
+            .filter(|(_, tag)| tag.design_id == *design_id && tag.surface_index == *surface_index)
             .map(|(entity, _)| entity)
             .collect(),
     }

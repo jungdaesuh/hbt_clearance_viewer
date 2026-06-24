@@ -54,6 +54,12 @@ impl MaterialExtension for ClipExt { fn fragment_shader() -> ShaderRef { "shader
 - `Pickable { should_block_lower, is_hoverable }` (+ `Pickable::IGNORE`); entities hoverable by default.
 - `entity.observe(|e: On<Pointer<Over>>| ..)` / `Out` / `Click`. `On<Pointer<Click>>` has `.entity`,
   `.propagate(false)`.
+- **`Pointer<E>.entity` is RE-TARGETED during bubbling** (verified against bevy_ecs-0.18.1
+  `PropagateEntityTrigger::trigger` — `event.set_event_target(current_entity)` before each ancestor
+  hop, trigger.rs:313; `Pointer` is `#[entity_event(propagate = PointerTraversal, auto_propagate)]`).
+  So an observer on a parent node that looks itself up via `event.entity` (the `HoverFill` and
+  inspector-row pattern) sees ITS OWN entity when the hit child's event bubbles to it — never the
+  child. Global observers fire at every hop, so they must tolerate seeing ancestor entities.
 
 ## Panel scrolling + UI-over gate (Nav/UX Phase 5, verified against bevy_ui/bevy_picking-0.18.1 src 2026-06-11)
 - **`ScrollPosition(pub Vec2)`** (`bevy::ui::ScrollPosition`, NOT in the prelude) is the scroll
@@ -143,3 +149,17 @@ commands.spawn((
   (default circle normal is local +Z — rotate local Z → world Y for an equatorial ring); `gizmos.axes(
   Transform, base_length)` (R/G/B arrows); `gizmos.line(a, b, color)`; `gizmos.rect(iso, size, color)`.
   Gizmos draw lines only (no filled polys) — a low-alpha radial fan stands in for a translucent quad.
+
+## Fonts / default-font override (verified against bevy_text-0.18.1 src 2026-06-15)
+- **The embedded default font is `FiraMono-subset.ttf`** (`bevy_text-0.18.1/src/lib.rs:73`,
+  `DEFAULT_FONT_DATA`, behind the `default_font` feature) — basic-Latin only. Every UI symbol
+  (`✓ ✕ △ ▸ ▾ ① × √ ≤` + Greek) renders as a tofu box with no custom font loaded.
+- **`TextFont::default().font` is `Handle::<Font>::default()`** (`text.rs:312`), whose id is
+  `AssetId::<Font>::default()`. `TextPlugin::build` inserts the embedded font at exactly that id
+  (`lib.rs:101-106`: `assets.insert(AssetId::default(), Font::try_from_bytes(DEFAULT_FONT_DATA..))`).
+- **Re-skin ALL default-font text in one place** by overwriting that id, in a plugin built AFTER
+  `DefaultPlugins` (so `TextPlugin` already ran): `app.world_mut().resource_mut::<Assets<Font>>()
+  .insert(AssetId::<Font>::default(), Font::try_from_bytes(include_bytes!("..ttf").to_vec())?)`.
+  No per-`TextFont` `font:` handles needed. We bundle DejaVu Sans (Bitstream Vera / public-domain,
+  `crates/app/assets/fonts/`) — `include_bytes!` embeds it (no async load / missing-asset race),
+  and it covers the full glyph set used (verify with fonttools cmap vs the codepoints in `src/`).

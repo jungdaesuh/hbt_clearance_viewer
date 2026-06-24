@@ -9,7 +9,8 @@
 use std::collections::HashMap;
 
 use hbt_clearance_core::{
-    frames, tube, u_channel, u_channel_from_params, u_channel_inboard_relief, CoilSet, Mesh, Params,
+    frames, tube, u_channel, u_channel_from_params, u_channel_inboard_relief, winding_pack,
+    wrapped_grid_mesh, CoilSet, Mesh, Params,
 };
 use serde::Deserialize;
 
@@ -106,6 +107,27 @@ fn signed_volume_x6(m: &Mesh) -> f64 {
 
 fn all_finite(m: &Mesh) -> bool {
     m.positions.iter().all(|p| p.iter().all(|c| c.is_finite()))
+}
+
+#[test]
+fn wrapped_grid_mesh_builds_closed_torus_topology() {
+    let mesh = wrapped_grid_mesh(12, 8, |u, v| {
+        let phi = std::f64::consts::TAU * u as f64 / 12.0;
+        let theta = std::f64::consts::TAU * v as f64 / 8.0;
+        let major = 1.0;
+        let minor = 0.2;
+        let r = major + minor * theta.cos();
+        [r * phi.cos(), r * phi.sin(), minor * theta.sin()]
+    });
+
+    assert_eq!(mesh.positions.len(), 12 * 8);
+    assert_eq!(mesh.indices.len(), 12 * 8 * 2 * 3);
+    assert!(all_finite(&mesh));
+    assert_closed_oriented_manifold(&mesh);
+    assert!(
+        signed_volume_x6(&mesh) > 0.0,
+        "wrapped grid must be wound outward"
+    );
 }
 
 fn assert_same_point(a: [f32; 3], b: [f32; 3], label: &str) {
@@ -284,5 +306,31 @@ fn tube_has_expected_counts_and_finite_vertices() {
     );
     assert!(all_finite(&mesh), "all tube vertices finite");
     // Closed sweep of a closed ring: also a boundary-free oriented manifold.
+    assert_closed_oriented_manifold(&mesh);
+}
+
+#[test]
+fn winding_pack_is_closed_manifold_with_expected_counts() {
+    let coil = coil10();
+    let n = coil.len();
+    let params = Params::default();
+    let half_w = params.bracket_w_mm / 2000.0;
+    let half_d = params.bracket_d_mm / 2000.0;
+
+    let mesh = winding_pack(&coil, params.winding_r0, half_w, half_d);
+
+    // One 4-corner rectangle ring swept per centerline point.
+    assert_eq!(
+        mesh.positions.len(),
+        n * 4,
+        "winding-pack vertex count = n * 4 rectangle corners"
+    );
+    assert_eq!(
+        mesh.indices.len(),
+        n * 4 * 2 * 3,
+        "winding-pack index count = n*4 quads * 2 tris * 3"
+    );
+    assert!(all_finite(&mesh), "all winding-pack vertices finite");
+    // Closed sweep of a closed ring: a boundary-free oriented manifold.
     assert_closed_oriented_manifold(&mesh);
 }

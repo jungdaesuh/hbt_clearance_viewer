@@ -73,12 +73,12 @@ pub(crate) fn bundled_dataset() -> (Params, CoilSet) {
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupTag(pub Group);
 
-/// Whether a coil entity is the display tube or the as-built U-channel frame.
+/// Whether a coil entity is the display tube or the as-built Type KK winding pack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoilKind {
     /// Display-only conductor tube.
     Tube,
-    /// As-built U-channel frame (visible only in `ViewMode::AsBuilt`).
+    /// As-built filled Type KK winding pack (visible only in `ViewMode::AsBuilt`).
     Frame,
 }
 
@@ -295,6 +295,23 @@ impl LoadedDesignInfo {
 
 pub type LoadedDesignId = u64;
 
+/// Per-shell display controls for flux surfaces decoded from raw Simsopt JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FluxSurfaceDisplay {
+    pub id: String,
+    pub volume_label: Option<f64>,
+    pub visible: bool,
+    pub opacity: f32,
+}
+
+/// Scene tag for a rendered flux surface shell.
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct FluxSurfaceTag {
+    pub design_id: LoadedDesignId,
+    pub surface_index: usize,
+    pub volume_label: Option<f64>,
+}
+
 /// A loaded Boozer render artifact kept independently so several JSON designs can
 /// be shown at once. `Coils` is rebuilt from the visible subset.
 #[derive(Debug, Clone, PartialEq)]
@@ -304,11 +321,15 @@ pub struct LoadedJsonDesign {
     pub info: LoadedDesignInfo,
     pub params: Params,
     pub coils: CoilSet,
-    /// Absolute path of the file this design was loaded from, when known. Native
-    /// drag-drop and the file dialog both carry it; web loads (sandboxed bytes, no
-    /// path) leave it `None`. It is the key the session manifest persists so the
-    /// design can be re-loaded on the next launch (see [`crate::session`]).
+    pub flux_surfaces: Vec<FluxSurfaceDisplay>,
+    /// Primary source path for this design, when known. Single-file loads carry
+    /// their source here; multi-file nested flux-surface loads use the first path as
+    /// their primary path for legacy UI/session code.
     pub source_path: Option<PathBuf>,
+    /// Every source file needed to reconstruct this design. Empty for path-less
+    /// loads, one entry for ordinary file loads, and multiple entries for a nested
+    /// flux-surface set loaded from several files.
+    pub source_paths: Vec<PathBuf>,
 }
 
 /// Ordered list of Boozer JSON/viewer-sidecar designs available in the scene.
@@ -326,15 +347,46 @@ impl LoadedJsonDesigns {
         coils: CoilSet,
         source_path: Option<PathBuf>,
     ) -> LoadedDesignId {
+        self.add_with_flux_surfaces(info, params, coils, Vec::new(), source_path)
+    }
+
+    pub fn add_with_flux_surfaces(
+        &mut self,
+        info: LoadedDesignInfo,
+        params: Params,
+        coils: CoilSet,
+        flux_surfaces: Vec<FluxSurfaceDisplay>,
+        source_path: Option<PathBuf>,
+    ) -> LoadedDesignId {
+        self.add_with_flux_surfaces_from_paths(
+            info,
+            params,
+            coils,
+            flux_surfaces,
+            source_path.into_iter().collect(),
+        )
+    }
+
+    pub fn add_with_flux_surfaces_from_paths(
+        &mut self,
+        info: LoadedDesignInfo,
+        params: Params,
+        coils: CoilSet,
+        flux_surfaces: Vec<FluxSurfaceDisplay>,
+        source_paths: Vec<PathBuf>,
+    ) -> LoadedDesignId {
         let id = self.next_id;
         self.next_id += 1;
+        let source_path = source_paths.first().cloned();
         self.designs.push(LoadedJsonDesign {
             id,
             visible: true,
             info,
             params,
             coils,
+            flux_surfaces,
             source_path,
+            source_paths,
         });
         id
     }
@@ -360,6 +412,51 @@ impl LoadedJsonDesigns {
         let design = self.designs.iter_mut().find(|design| design.id == id)?;
         design.visible = !design.visible;
         Some(design.visible)
+    }
+
+    pub fn flux_surface_control(
+        &self,
+        id: LoadedDesignId,
+        surface_index: usize,
+    ) -> Option<&FluxSurfaceDisplay> {
+        self.designs
+            .iter()
+            .find(|design| design.id == id)?
+            .flux_surfaces
+            .get(surface_index)
+    }
+
+    pub fn toggle_flux_surface_visible(
+        &mut self,
+        id: LoadedDesignId,
+        surface_index: usize,
+    ) -> Option<bool> {
+        let control = self
+            .designs
+            .iter_mut()
+            .find(|design| design.id == id)?
+            .flux_surfaces
+            .get_mut(surface_index)?;
+        control.visible = !control.visible;
+        Some(control.visible)
+    }
+
+    pub fn set_flux_surface_opacity(
+        &mut self,
+        id: LoadedDesignId,
+        surface_index: usize,
+        opacity: f32,
+    ) -> bool {
+        let Some(control) = self
+            .designs
+            .iter_mut()
+            .find(|design| design.id == id)
+            .and_then(|design| design.flux_surfaces.get_mut(surface_index))
+        else {
+            return false;
+        };
+        control.opacity = opacity.clamp(0.02, 0.95);
+        true
     }
 
     pub fn active_params(&self) -> Params {
@@ -543,6 +640,7 @@ impl Default for DesignLoadStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesignLoadSeverity {
     Info,
+    Warning,
     Error,
 }
 
@@ -582,13 +680,14 @@ impl CadOverlayInfo {
     }
 }
 
-/// Filament (centerline tube) vs As-built (U-channel frame) display mode.
+/// Filament (centerline tube) vs As-built (filled Type KK winding pack) display
+/// mode. Defaults to As-built so the true coil-pack solids show on launch.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
     /// Show conductor tubes only.
-    #[default]
     Filament,
-    /// Also show the as-built U-channel frames.
+    /// Also show the as-built filled Type KK winding packs.
+    #[default]
     AsBuilt,
 }
 
@@ -1101,14 +1200,28 @@ mod tests {
             }])
         };
         let mut designs = LoadedJsonDesigns::default();
-        let a = designs.add(LoadedDesignInfo::csv("a", 1), Params::default(), design("ca"), None);
-        let b = designs.add(LoadedDesignInfo::csv("b", 1), Params::default(), design("cb"), None);
+        let a = designs.add(
+            LoadedDesignInfo::csv("a", 1),
+            Params::default(),
+            design("ca"),
+            None,
+        );
+        let b = designs.add(
+            LoadedDesignInfo::csv("b", 1),
+            Params::default(),
+            design("cb"),
+            None,
+        );
 
         // Removing the first design returns it and drops exactly its coil from the
         // visible set; the second design keeps its id and scene coil id.
         let removed = designs.remove(a).expect("design a present");
         assert_eq!(removed.id, a);
-        let ids: Vec<String> = designs.visible_coils().iter().map(|c| c.id.clone()).collect();
+        let ids: Vec<String> = designs
+            .visible_coils()
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
         assert_eq!(ids, vec!["json2:cb".to_string()]);
         assert_eq!(designs.designs.len(), 1);
 

@@ -31,6 +31,46 @@ pub struct Mesh {
     pub indices: Vec<u32>,
 }
 
+/// Convert a periodic rectangular parameter grid into a closed torus-topology
+/// triangle mesh. The point callback is indexed as `(u, v)` over
+/// `u_count * v_count` samples and the last ring wraps back to the first ring in
+/// both directions.
+pub fn wrapped_grid_mesh(
+    u_count: usize,
+    v_count: usize,
+    mut point_at: impl FnMut(usize, usize) -> Point,
+) -> Mesh {
+    assert!(u_count >= 3, "wrapped grid needs at least three u samples");
+    assert!(v_count >= 3, "wrapped grid needs at least three v samples");
+
+    let mut positions = Vec::with_capacity(u_count * v_count);
+    for u in 0..u_count {
+        for v in 0..v_count {
+            positions.push(point_at(u, v).map(|component| component as f32));
+        }
+    }
+
+    let indices: Vec<u32> = (0..u_count)
+        .flat_map(|u| {
+            let u2 = (u + 1) % u_count;
+            (0..v_count).flat_map(move |v| {
+                let v2 = (v + 1) % v_count;
+                let a = (u * v_count + v) as u32;
+                let b = (u * v_count + v2) as u32;
+                let c = (u2 * v_count + v2) as u32;
+                let d = (u2 * v_count + v) as u32;
+                [a, b, c, a, c, d]
+            })
+        })
+        .collect();
+
+    let mut mesh = Mesh { positions, indices };
+    if signed_volume_x6(&mesh) < 0.0 {
+        flip_winding(&mut mesh.indices);
+    }
+    mesh
+}
+
 /// Length-safe normalize: divides by `1e-12` whenever `|v| <= 1e-12`, so a
 /// degenerate segment yields a near-zero vector rather than NaN. This is not the
 /// JS reference exactly: `Math.hypot(...)||1e-12` substitutes `1e-12` only when
@@ -87,6 +127,15 @@ fn profile_with_radial_halves(w: f64, negative_h: f64, positive_h: f64, t: f64) 
     ]
 }
 
+/// The 4-vertex **filled** rectangular winding-pack cross-section ring `(u, v)` in
+/// (tangential, radial) metres: a sharp-cornered rectangle of half-width `w`
+/// (tangential) and half-depth `h` (radial), traced once around the perimeter. The
+/// solid Type KK conductor-pack jacket outline — the filled analogue of the hollow
+/// U-channel [`profile`].
+fn rect_profile(w: f64, h: f64) -> [(f64, f64); 4] {
+    [(-w, -h), (w, -h), (w, h), (-w, h)]
+}
+
 /// Closed-mesh signed volume (×6) from the divergence theorem over its triangles;
 /// positive iff the triangle winding is globally outward. Used to give
 /// [`u_channel`] a consistently outward orientation (correct vertex normals for
@@ -112,19 +161,13 @@ fn flip_winding(indices: &mut [u32]) {
     }
 }
 
-/// As-built U-channel envelope for one closed coil, exact port of JS
-/// `buildUChannel`: the closed 8-vertex profile (m vertices, `j2=(i+1)%m`) swept
-/// along the closed centerline (`i2=(i+1)%n`) gives a boundary-free torus-topology
-/// surface of `2·n·m` triangles. Winding is normalised to globally outward so the
-/// mesh is a consistently-oriented closed manifold (correct vertex normals for
-/// rendering + geometry hygiene); the parry3d interference queries are
-/// surface-crossing distance tests and do not read winding, so this is not
-/// required for correct clearances. Lengths in metres: `r0` is the winding major
-/// radius, `half_w`/`half_d` the profile half-extents, `wall` the channel wall
-/// thickness.
-pub fn u_channel(coil: &[Point], r0: f64, half_w: f64, half_d: f64, wall: f64) -> Mesh {
-    let fr = frames(coil, r0);
-    let prof = profile(half_w, half_d, wall);
+/// Sweep a closed 2D cross-section `prof` — points `(u, v)` in (tangential,
+/// radial) metres — along the closed `coil` with per-point `fr` frames, stitching
+/// torus-topology quads (`j2=(j+1)%m`, `i2=(i+1)%n`) into a boundary-free surface
+/// of `2·n·m` triangles, winding-normalised globally outward. Shared sweep core of
+/// [`u_channel`] and [`winding_pack`]; the per-ring relief variant
+/// [`u_channel_inboard_relief`] inlines its own because its profile varies by ring.
+fn sweep_closed_profile(coil: &[Point], fr: &[Frame], prof: &[(f64, f64)]) -> Mesh {
     let n = coil.len();
     let m = prof.len();
 
@@ -158,6 +201,36 @@ pub fn u_channel(coil: &[Point], r0: f64, half_w: f64, half_d: f64, wall: f64) -
         flip_winding(&mut mesh.indices);
     }
     mesh
+}
+
+/// As-built U-channel envelope for one closed coil, exact port of JS
+/// `buildUChannel`: the closed 8-vertex profile (m vertices, `j2=(j+1)%m`) swept
+/// along the closed centerline (`i2=(i+1)%n`) gives a boundary-free torus-topology
+/// surface of `2·n·m` triangles. Winding is normalised to globally outward so the
+/// mesh is a consistently-oriented closed manifold (correct vertex normals for
+/// rendering + geometry hygiene); the parry3d interference queries are
+/// surface-crossing distance tests and do not read winding, so this is not
+/// required for correct clearances. Lengths in metres: `r0` is the winding major
+/// radius, `half_w`/`half_d` the profile half-extents, `wall` the channel wall
+/// thickness.
+pub fn u_channel(coil: &[Point], r0: f64, half_w: f64, half_d: f64, wall: f64) -> Mesh {
+    let fr = frames(coil, r0);
+    let prof = profile(half_w, half_d, wall);
+    sweep_closed_profile(coil, &fr, &prof)
+}
+
+/// As-built **filled rectangular winding pack** for one closed coil: the solid Type
+/// KK conductor-pack jacket. Sweeps a sharp-cornered rectangle (half-width `half_w`
+/// tangential, half-depth `half_d` radial) along the closed centerline with the
+/// same [`frames`] transport as [`u_channel`], giving a boundary-free `2·n·4`-
+/// triangle surface normalised outward. Lengths in metres; `r0` is the winding
+/// major radius. Display-only: the clearance/interference engine reads
+/// [`u_channel`], not this, but the two share the same outer envelope so the
+/// rendered pack matches the worst-case bracket the clearance model subtracts.
+pub fn winding_pack(coil: &[Point], r0: f64, half_w: f64, half_d: f64) -> Mesh {
+    let fr = frames(coil, r0);
+    let prof = rect_profile(half_w, half_d);
+    sweep_closed_profile(coil, &fr, &prof)
 }
 
 /// As-built U-channel with selected inboard rings shortened to
@@ -242,6 +315,19 @@ pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
         params.bracket_w_mm / 2000.0,
         params.bracket_d_mm / 2000.0,
         0.003,
+    )
+}
+
+/// [`winding_pack`] with the viewer's parameters: `half_w = bracket_w_mm/2000`,
+/// `half_d = bracket_d_mm/2000`, `r0 = winding_r0` (defaults are the Type KK
+/// 46.1772 x 16.256 mm outer jacket). The filled-rectangle analogue of
+/// [`u_channel_from_params`], for the as-built solid coil display.
+pub fn winding_pack_from_params(coil: &[Point], params: &Params) -> Mesh {
+    winding_pack(
+        coil,
+        params.winding_r0,
+        params.bracket_w_mm / 2000.0,
+        params.bracket_d_mm / 2000.0,
     )
 }
 

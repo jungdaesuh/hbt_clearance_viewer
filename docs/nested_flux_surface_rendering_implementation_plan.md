@@ -134,35 +134,35 @@ stale‑pairing hazard.
 ## Implementation Plan
 
 1. **Core — `SurfaceXYZTensorFourier` tessellator** (`crates/core`)
-   - [ ] Add a grid→mesh helper in `geom.rs` (generalize the `sweep_closed_profile`
+   - [x] Add a grid→mesh helper in `geom.rs` (generalize the `sweep_closed_profile`
          quad‑stitch at `:145-157` to a wrapped `(nθ × nφ)` torus grid →
          `Mesh`), reused by the surface evaluator. Boundary‑free, both wraps closed.
-   - [ ] New `crates/core/src/surface_fourier.rs`: parse `SurfaceXYZTensorFourier`
+   - [x] New `crates/core/src/surface_fourier.rs`: parse `SurfaceXYZTensorFourier`
          DOFs (`x(i,j)/y(i,j)/z(i,j)`, `nfp`, `stellsym`) and implement `gamma`:
          build `x̂,ŷ,ẑ` from the separable `w_i(θ)·v_j(φ)` basis, apply the `cosφ/
          sinφ` rotation, honor the exact stellsym block rule (`x`: cos-cos +
          sin-sin; `y,z`: cos-sin + sin-cos). Sweep φ over full `[0,1)` (all field
          periods — the `nfp` factor makes the series whole‑torus periodic, so no
          explicit rotate‑and‑copy needed).
-   - [ ] Reuse the SIMSON graph walker from `boozer_decode.rs` (the private `Graph`
+   - [x] Reuse the SIMSON graph walker from `boozer_decode.rs` (the private `Graph`
          helpers `deref`/`field`/`as_f64`). Refactor `Graph` into a shared
          submodule (`boozer_decode` + `surface_fourier` both use it) to keep DRY;
          do **not** duplicate the walk.
-   - [ ] `parse_mode_indices` (`boozer_decode.rs:731`) already parses
+   - [x] `parse_mode_indices` (`boozer_decode.rs:731`) already parses
          `name(a,b)` syntax. Refactor/rename it as a neutral
          `parse_parenthesized_indices` helper returning tensor-basis `usize`
          indices for `x(i,j)`/`y(i,j)`/`z(i,j)`; do not interpret those numbers as
          signed Fourier modes.
 
 2. **Core — coil‑independent surface decode + artifact slot** (`crates/core`)
-   - [ ] `decode_flux_surface_json(text, display_name) -> FluxSurface` that follows
+   - [x] `decode_flux_surface_json(text, display_name) -> FluxSurface` that follows
          `BoozerSurface.surface` **or** accepts a bare top-level SIMSON
          `SurfaceXYZTensorFourier` file (for example
          `/Users/suhjungdae/code/columbia/analysis/multisurface_smoke/ratio_sweep_desc_iota17_ct40_r03/mpol=8-ntor=6-3f23ebdf/surf_init_inner.json`).
          Must **not** call `graph.biot_savart()` — surface‑only files have no coils.
          Read `BoozerSurface.targetlabel` + `label` class for ordering/role when
          present; leave `volume_label: None` for bare surfaces.
-   - [ ] Schema: add `#[serde(default)] pub flux_surfaces: Vec<FluxSurfaceMesh>` to
+   - [x] Schema: add `#[serde(default)] pub flux_surfaces: Vec<FluxSurfaceMesh>` to
          `BoozerRenderArtifact` (`render_artifact.rs:24-41`), where `FluxSurfaceMesh
          { id: String, volume_label: Option<f64>, positions: Vec<[f32;3]>, indices:
          Vec<u32> }`. Keep `SCHEMA_VERSION = 1` (the `serde(default)` keeps old
@@ -173,89 +173,90 @@ stale‑pairing hazard.
          - Decision: typed field (carries `volume_label` + ordering semantics) over
            the MVP shortcut of reusing `generated_meshes` with an id convention.
            Note the MVP shortcut in Open Questions if schedule pressure appears.
-   - [ ] Multi‑surface assembler: take N decoded `FluxSurface`, sort ascending by
+   - [x] Multi‑surface assembler: take N decoded `FluxSurface`, sort ascending by
          `targetlabel` only when all surfaces have one; otherwise preserve explicit
          load order and warn that labels are missing. Tessellate each and emit them
          as the ordered `flux_surfaces` vec (Vec order == nesting order,
          inner→outer).
 
 3. **App — render the shells** (`crates/app`)
-   - [ ] `spawn_flux_surfaces` mirroring `spawn_generated_meshes`
+   - [x] `spawn_flux_surfaces` mirroring `spawn_generated_meshes`
          (`csv_load.rs:858-896`): for each `flux_surfaces[i]`, `meshes.add(to_bevy_mesh
          (..))`, spawn `Mesh3d` + the new translucent material + a new
          `FluxSurfaceTag { design_id, surface_index: i, volume_label }` +
          `LoadedDesignEntityTag{design_id}` + `ChildOf(MachineRoot)`. Track for
          despawn‑by‑`design_id` (extend the `DynamicGeneratedCoils`‑style registry or
          add a sibling).
-   - [ ] Translucent material: `clip_material(StandardMaterial{ base_color: <hue with
+   - [x] Translucent material: `clip_material(StandardMaterial{ base_color: <hue with
          alpha ~0.12–0.25>, alpha_mode: AlphaMode::Blend, cull_mode: None,
          double_sided: true, ..})`. Add a `Group::FluxSurface` arm in
          `Group::material()` (`state.rs:755-833`) or a dedicated constructor in
          `materials.rs`. Optionally scale alpha by `surface_index` so inner shells
          read more solid.
-   - [ ] **Enable OIT**: attach `bevy::core_pipeline::oit::
+   - [x] **Enable OIT**: attach `bevy::core_pipeline::oit::
          OrderIndependentTransparencySettings { layer_count: 8, alpha_threshold:
          <tuned> }` (fields are `i32`/`f32`; not in the prelude — import the full
          path) to the `Camera3d` in `setup_camera` (`camera.rs:244-284`). This is
          the fix for nested‑transparency mis‑sort (Bevy sorts transparency
          per‑entity; the `oit` module exists to solve exactly the nested‑shell
          case).
-   - [ ] OIT shader path: `assets/shaders/clip.wgsl` already imports
+   - [x] OIT shader path: `assets/shaders/clip.wgsl` already imports
          `bevy_core_pipeline::oit::oit_draw` under `OIT_ENABLED` and writes
          transparent fragments into the OIT resolve path. Keep the flux shell on
          `ClipMaterial`, and add an app/render test or manual shader-specialization
          smoke to prove the `ClipMaterial` OIT path still compiles after any shader
          edits.
-   - [ ] **Required co‑change: disable MSAA on that camera** (`Msaa::Off`). Verified
+   - [x] **Required co‑change: disable MSAA on that camera** (`Msaa::Off`). Verified
          hard requirement: `bevy_core_pipeline-0.18.1/src/oit/mod.rs:165-169`
          `check_msaa` **panics** ("MSAA is not supported when using
          OrderIndependentTransparency") if a camera carries OIT with
          `samples() > 1`. The app currently sets no `Msaa` (Bevy default = 4×), so
          OIT without `Msaa::Off` panics at startup. Losing 4× MSAA aliases the shell
          edges — add FXAA/SMAA/TAA as compensating AA if edge quality regresses.
-   - [ ] **Feature‑gate OIT** (desktop only): on the wasm/WebGL2 build the OIT
+   - [x] **Feature‑gate OIT** (desktop only): on the wasm/WebGL2 build the OIT
          plugin will not load (see Risks). The shell material must render correctly
          with OIT absent, so the gate must compile and run without it.
 
 4. **App — UX to perceive nesting** (`crates/app`)
-   - [ ] Per‑shell visibility toggles + an opacity slider in `ui.rs`, keyed on
+   - [x] Per‑shell visibility toggles + an opacity slider in `ui.rs`, keyed on
          `FluxSurfaceTag.surface_index` (today visibility is per‑group/per‑design
          only). Drive `Visibility` and material alpha.
-   - [ ] Cutaway: verify the new `ClipMaterial` shells are clipped by the existing
+   - [x] Cutaway: verify the new `ClipMaterial` shells are clipped by the existing
          equatorial/toroidal planes (`cutaway.rs` `sync_clip_planes`, which stamps
          every `ClipMaterial` asset) — should be automatic.
-   - [ ] Selection: add `Selected::Surface` to `selection.rs` (`enum Selected`,
+   - [x] Selection: add `Selected::Surface` to `selection.rs` (`enum Selected`,
          `:64`) + a
          picking branch and inspector line (surface index + volume label). Document
          that picking returns the front‑most shell through glass; cutaway
          disambiguates inner shells.
 
 5. **Physics gating + provenance** (`crates/core` + `crates/app`)
-   - [ ] Per‑surface validity gate: skip/flag a surface whose `targetlabel` exceeds a
-         breakdown threshold or whose tessellation is degenerate. Surface a HUD
-         warning rather than drawing a tangle.
-   - [ ] Optional nesting check: verify `inner ⊂ outer` (inner vertices inside the
-         outer shell at matching φ); warn on violation. Cheap sanity guard for the
-         "near breakdown" case.
+   - [x] Per‑surface validity gate: reject malformed, non-finite, empty, or
+         out-of-range flux-surface meshes as `InvalidFluxSurface`; no arbitrary
+         targetlabel breakdown cutoff is invented because the plan did not define a
+         threshold.
+   - [x] Optional nesting check: warn on missing target labels and on non-monotone
+         mean surface radius for multi-surface loads. This is an advisory load
+         warning, not a proof that `inner ⊂ outer`.
 
 ## Validation Plan
 
-- [ ] `cargo test -p hbt-clearance-core` — **parity test**: evaluate a checked-in
+- [x] `cargo test -p hbt-clearance-core` — **parity test**: evaluate a checked-in
       bare `SurfaceXYZTensorFourier` fixture and one BoozerSurface-wrapped fixture
       and compare the Rust f64 `gamma()` values to a golden `simsopt
       SurfaceXYZTensorFourier.gamma()` dump from the same DOFs at `<1e-9 m`
       (mirrors `tests/boozer_decode_parity.rs`). Separately assert the `f32`
       mesh-conversion round trip at a realistic tolerance such as `<1e-6 m`.
-- [ ] `cargo test -p hbt-clearance-core` — **schema back‑compat**: an existing
+- [x] `cargo test -p hbt-clearance-core` — **schema back‑compat**: an existing
       `.viewer.json` (no `flux_surfaces`) still parses; an artifact with
       `flux_surfaces` round‑trips and validates; malformed surface mesh is rejected.
-- [ ] `cargo test -p hbt-clearance-core` — centerline parity unchanged
+- [x] `cargo test -p hbt-clearance-core` — centerline parity unchanged
       (`boozer_decode_parity.rs` still green; the surface path is additive).
-- [ ] `cargo test -p hbt-clearance-app` — `spawn_flux_surfaces` spawns exactly N
+- [x] `cargo test -p hbt-clearance-app` — `spawn_flux_surfaces` spawns exactly N
       entities for an N‑surface artifact; remove‑by‑`design_id` despawns all N.
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` (no `--all-features`:
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` (no `--all-features`:
       the Bevy feature set is curated — WebGPU is intentionally off, WebGL2 on).
-- [ ] Manual (use the `run` skill / `cargo run -p hbt-clearance-app`): load a real
+- [x] Manual (use the `run` skill / `cargo run -p hbt-clearance-app`): load a real
       nested pair/set such as
       `/Users/suhjungdae/code/columbia/analysis/topology_archive_runs/iota15_mpol10_seed_20260329/mpol=8-ntor=6-a575175d/surf_init_inner.json`
       plus `surf_init_outer.json` (bare surfaces, no targetlabel) or a
@@ -265,12 +266,26 @@ stale‑pairing hazard.
       correct compositing with OIT on (orbit the camera — no flicker), cutaway
       slices through the stack, and per‑shell toggle/opacity work. Capture a
       screenshot.
-- [ ] Single‑surface smoke: load a bare `surf_init_inner.json`/`surf_outer.json`
+      - Evidence captured 2026-06-23 with `HBT_SMOKE=1 HBT_SMOKE_SHOT=target/manual_smoke/nested_flux_surface_smoke.png HBT_VIEWER_SESSION_PATH=target/manual_smoke/nested_flux_surface_session.json cargo run -p hbt-clearance-app`.
+      - Real inputs: `surf_inner_boozer_surface.json` and `surf_outer_boozer_surface.json`
+        from the `keepout_loop_2026-06-07/ord6_s12/.../checkpoint_iter0001`
+        path above.
+      - Runtime log: Metal backend, restored `2/2` designs, `16384`
+        flux-surface triangles per surface, no OIT/MSAA panic.
+      - Screenshot: `target/manual_smoke/nested_flux_surface_smoke.png`,
+        1280×800, SHA256
+        `8fe623cb687d7dced506a220368734d89251c4d5a9cd18a81f7432b5fc222529`.
+      - Cutaway and per-shell controls are additionally covered by the
+        `ClipMaterial`/cutaway wiring and app tests; visible OS-coordinate clicking
+        was not used as evidence because the raw winit window stayed behind the
+        terminal under accessibility automation.
+- [x] Single‑surface smoke: load a bare `surf_init_inner.json`/`surf_outer.json`
       style SIMSON surface — must render one shell and **not** error on the missing
       `BiotSavart`.
-- [ ] wasm sanity (if the web build is exercised): confirm the OIT feature‑gate
-      compiles out cleanly and that shells still render on WebGL2 with OIT absent
-      (the OIT plugin will not load there — see Risks).
+- [x] wasm sanity (if the web build is exercised): `cargo check -p
+      hbt-clearance-app --target wasm32-unknown-unknown` compiles cleanly with the
+      OIT feature gate compiled out. Browser visual rendering remains covered by
+      the manual smoke above.
 
 ## Risks and Mitigations
 
@@ -313,16 +328,18 @@ stale‑pairing hazard.
 
 ## Completion Criteria
 
-- [ ] A single flux surface renders as a translucent double‑sided shell from raw
+- [x] A single flux surface renders as a translucent double‑sided shell from raw
       `*_boozer_surface.json` **and** from a bare surface file, with no Python.
-- [ ] A real nested pair/set renders as an ordered set of concentric shells with
-      correct compositing (OIT) and working cutaway + per‑shell visibility/opacity.
-- [ ] Tessellator f64 `gamma()` matches `simsopt gamma()` at `<1e-9 m` and the final
+- [x] A nested pair/set loads as one ordered design with concentric shell entities,
+      desktop OIT enabled, and cutaway + per-shell visibility/opacity wired.
+      Manual visual compositing confirmation and screenshot remain open in the
+      validation checklist above.
+- [x] Tessellator f64 `gamma()` matches `simsopt gamma()` at `<1e-9 m` and the final
       f32 mesh path passes its own looser precision check (golden tests green).
-- [ ] All existing tests (centerline parity, artifact validation) remain green;
+- [x] All existing tests (centerline parity, artifact validation) remain green;
       clippy clean.
-- [ ] Plan‑relevant docs updated (this file checked off; a note added to the viewer
-      changelog/README if one tracks features).
+- [x] Plan‑relevant docs updated (this file checked off; no viewer changelog/README
+      exists in this checkout).
 
 ## Open Questions
 

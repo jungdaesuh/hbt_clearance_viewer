@@ -36,8 +36,8 @@ use crate::selection::{FocusedViolation, Selected};
 use crate::state::{
     design_violation_summary, AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils,
     CoilsChanged, ColorMode, CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus,
-    DesignViolationSummary, Group, GroupTag, HardwareContacts, Interference, LoadedDesignId,
-    LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns, MachineMeshes,
+    DesignViolationSummary, FluxSurfaceDisplay, Group, GroupTag, HardwareContacts, Interference,
+    LoadedDesignId, LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns, MachineMeshes,
     ReportComputeStatus, ViewMode, ViolationFilter,
 };
 use hbt_clearance_core::{
@@ -383,6 +383,10 @@ enum Action {
     ResetCamera,
     LoadDesign,
     ToggleLoadedDesign(LoadedDesignId),
+    ToggleFluxSurface {
+        design_id: LoadedDesignId,
+        surface_index: usize,
+    },
     /// Permanently forget one loaded design (the per-record "Remove" button). Writes
     /// a [`RemoveDesignRequest`] so the removal runs in `csv_load`'s one lifecycle
     /// system; the record will not reappear on the next launch.
@@ -421,6 +425,11 @@ enum SliderKind {
     VesselAlpha,
     /// `CutawayState.position`.
     CutawayPosition,
+    /// Per-loaded-design flux-surface material alpha.
+    FluxSurfaceOpacity {
+        design_id: LoadedDesignId,
+        surface_index: usize,
+    },
 }
 
 /// Marks the inner "fill" node of a slider so its width can track the value.
@@ -1925,6 +1934,21 @@ fn hardware_label_for_key(key: &'static str) -> &'static str {
         .unwrap_or(key)
 }
 
+#[derive(SystemParam)]
+struct SelectionInspectorInputs<'w> {
+    selected: Res<'w, Selected>,
+    focused: Res<'w, FocusedViolation>,
+    hardware: Res<'w, HardwareContacts>,
+    loaded_jsons: Res<'w, LoadedJsonDesigns>,
+    status: Res<'w, ReportComputeStatus>,
+}
+
+#[derive(SystemParam)]
+struct SelectionInspectorNodes<'w, 's> {
+    sections: Query<'w, 's, &'static mut Node, With<SelectionInspectorSection>>,
+    lists: Query<'w, 's, Entity, With<SelectionInspectorList>>,
+}
+
 /// Rebuild the selection inspector when the selection, the violation focus, or the
 /// contact report changes: a selected coil gets its full static-hardware breakdown
 /// (including explicit clear targets), a selected hardware part gets the coils
@@ -1932,27 +1956,24 @@ fn hardware_label_for_key(key: &'static str) -> &'static str {
 /// `▶` + accent — so "which hardware does this marker touch" is answered in text.
 fn sync_selection_inspector(
     mut commands: Commands,
-    selected: Res<Selected>,
-    focused: Res<FocusedViolation>,
-    hardware: Res<HardwareContacts>,
-    status: Res<ReportComputeStatus>,
-    mut sections: Query<&mut Node, With<SelectionInspectorSection>>,
-    lists: Query<Entity, With<SelectionInspectorList>>,
+    inputs: SelectionInspectorInputs,
+    mut nodes: SelectionInspectorNodes,
 ) {
-    if !selected.is_changed()
-        && !focused.is_changed()
-        && !hardware.is_changed()
-        && !status.is_changed()
+    if !inputs.selected.is_changed()
+        && !inputs.focused.is_changed()
+        && !inputs.hardware.is_changed()
+        && !inputs.loaded_jsons.is_changed()
+        && !inputs.status.is_changed()
     {
         return;
     }
-    let Ok(mut section) = sections.single_mut() else {
+    let Ok(mut section) = nodes.sections.single_mut() else {
         return;
     };
-    let Ok(list) = lists.single() else {
+    let Ok(list) = nodes.lists.single() else {
         return;
     };
-    let desired = if *selected == Selected::None {
+    let desired = if *inputs.selected == Selected::None {
         Display::None
     } else {
         Display::Flex
@@ -1964,7 +1985,7 @@ fn sync_selection_inspector(
     if display_changed {
         section.display = desired;
     }
-    if *selected == Selected::None {
+    if *inputs.selected == Selected::None {
         // Drop the stale rows once on hide; nothing to rebuild while hidden.
         if display_changed {
             commands.entity(list).despawn_related::<Children>();
@@ -1974,21 +1995,21 @@ fn sync_selection_inspector(
     // The report only lacks rows for the selection while a recompute is in flight
     // — except a stale coil selection surviving a design swap, which an honest
     // note distinguishes from "still computing".
-    let pending_note = if status.pending {
+    let pending_note = if inputs.status.pending {
         "checking…"
     } else {
         "not in the current report"
     };
     commands.entity(list).despawn_related::<Children>();
-    match &*selected {
+    match &*inputs.selected {
         Selected::None => {}
         Selected::Coil(coil_id) => {
             add_inspector_header(&mut commands, list, coil_id);
-            let violations = hardware.0.as_deref();
+            let violations = inputs.hardware.0.as_deref();
             match violations.and_then(|violations| coil_target_rows(violations, coil_id)) {
                 Some(rows) => {
                     for (group, status) in rows {
-                        let focused_region = match &focused.0 {
+                        let focused_region = match &inputs.focused.0 {
                             Some((coil, key, region)) if coil == coil_id && *key == group.key() => {
                                 Some(*region)
                             }
@@ -2022,7 +2043,7 @@ fn sync_selection_inspector(
         }
         Selected::Hardware(key) => {
             add_inspector_header(&mut commands, list, hardware_label_for_key(key));
-            match hardware.0.as_deref() {
+            match inputs.hardware.0.as_deref() {
                 Some(violations) => {
                     let rows = hardware_contact_rows(violations, key);
                     if rows.is_empty() {
@@ -2035,7 +2056,7 @@ fn sync_selection_inspector(
                     for (coil, status) in rows {
                         let label = middle_ellipsize(&coil, 22);
                         let is_focused = matches!(
-                            &focused.0,
+                            &inputs.focused.0,
                             Some((fcoil, fkey, _)) if *fcoil == coil && fkey == key
                         );
                         let region = contact_record(violations, &coil, key)
@@ -2056,6 +2077,37 @@ fn sync_selection_inspector(
                     }
                 }
                 None => add_inspector_note(&mut commands, list, pending_note),
+            }
+        }
+        Selected::Surface {
+            design_id,
+            surface_index,
+        } => {
+            let Some(surface) = inputs
+                .loaded_jsons
+                .flux_surface_control(*design_id, *surface_index)
+            else {
+                add_inspector_header(&mut commands, list, "Flux surface");
+                add_inspector_note(&mut commands, list, "not in the current design list");
+                return;
+            };
+            add_inspector_header(
+                &mut commands,
+                list,
+                &format!("Flux surface {}", surface_index + 1),
+            );
+            add_inspector_note(
+                &mut commands,
+                list,
+                if surface.visible { "visible" } else { "hidden" },
+            );
+            add_inspector_note(
+                &mut commands,
+                list,
+                &format!("opacity {:.0}%", surface.opacity * 100.0),
+            );
+            if let Some(label) = surface.volume_label {
+                add_inspector_note(&mut commands, list, &format!("volume {label:.6}"));
             }
         }
     }
@@ -2425,6 +2477,14 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
                 &mut ctx.coils_changed,
             );
         }
+        Action::ToggleFluxSurface {
+            design_id,
+            surface_index,
+        } => {
+            let _ = ctx
+                .loaded_jsons
+                .toggle_flux_surface_visible(design_id, surface_index);
+        }
         Action::RemoveLoadedDesign(id) => {
             ctx.remove_design.write(RemoveDesignRequest(id));
         }
@@ -2543,9 +2603,10 @@ fn on_slider_press(
     sliders: Query<(&RelativeCursorPosition, &SliderKind)>,
     cutaway: ResMut<CutawayState>,
     alpha: ResMut<VesselAlpha>,
+    loaded_jsons: ResMut<LoadedJsonDesigns>,
 ) {
     if let Ok((rel, kind)) = sliders.get(ev.entity) {
-        set_slider(*kind, rel, cutaway, alpha);
+        set_slider(*kind, rel, cutaway, alpha, loaded_jsons);
     }
 }
 
@@ -2555,9 +2616,10 @@ fn on_slider_drag(
     sliders: Query<(&RelativeCursorPosition, &SliderKind)>,
     cutaway: ResMut<CutawayState>,
     alpha: ResMut<VesselAlpha>,
+    loaded_jsons: ResMut<LoadedJsonDesigns>,
 ) {
     if let Ok((rel, kind)) = sliders.get(ev.entity) {
-        set_slider(*kind, rel, cutaway, alpha);
+        set_slider(*kind, rel, cutaway, alpha, loaded_jsons);
     }
 }
 
@@ -2569,6 +2631,7 @@ fn set_slider(
     rel: &RelativeCursorPosition,
     mut cutaway: ResMut<CutawayState>,
     mut alpha: ResMut<VesselAlpha>,
+    mut loaded_jsons: ResMut<LoadedJsonDesigns>,
 ) {
     // `normalized` is `Some` whenever the cursor position is known (even off the
     // track, where `.clamp` below pins it to the nearest end like a native range
@@ -2587,6 +2650,12 @@ fn set_slider(
     match kind {
         SliderKind::VesselAlpha => alpha.0 = value,
         SliderKind::CutawayPosition => cutaway.position = value,
+        SliderKind::FluxSurfaceOpacity {
+            design_id,
+            surface_index,
+        } => {
+            loaded_jsons.set_flux_surface_opacity(design_id, surface_index, value);
+        }
     }
 }
 
@@ -2712,12 +2781,20 @@ fn sync_cutaway_slider_visibility(
 fn sync_slider_fills(
     alpha: Res<VesselAlpha>,
     cutaway: Res<CutawayState>,
+    loaded_jsons: Res<LoadedJsonDesigns>,
     mut fills: Query<(&SliderFill, &mut Node)>,
 ) {
     for (fill, mut node) in fills.iter_mut() {
         let value = match fill.0 {
             SliderKind::VesselAlpha => alpha.0,
             SliderKind::CutawayPosition => cutaway.position,
+            SliderKind::FluxSurfaceOpacity {
+                design_id,
+                surface_index,
+            } => loaded_jsons
+                .flux_surface_control(design_id, surface_index)
+                .map(|surface| surface.opacity)
+                .unwrap_or(0.0),
         };
         node.width = percent(value.clamp(0.0, 1.0) * 100.0);
     }
@@ -2739,8 +2816,8 @@ fn hide_loading_overlay(
 }
 
 /// Drive the warning banner from the last load attempt plus `AppParams` (HTML's
-/// two original `#banner` conditions): load errors first, then TF over the 80 kA
-/// hardware limit, then a stale-run notice, else hidden.
+/// two original `#banner` conditions): load errors/warnings first, then TF over
+/// the 80 kA hardware limit, then a stale-run notice, else hidden.
 fn update_warning_banner(
     params: Res<AppParams>,
     load_status: Res<DesignLoadStatus>,
@@ -2749,11 +2826,15 @@ fn update_warning_banner(
     if !params.is_changed() && !load_status.is_changed() {
         return;
     }
-    let message = if load_status.severity == DesignLoadSeverity::Error {
-        load_status
+    let message = match load_status.severity {
+        DesignLoadSeverity::Error | DesignLoadSeverity::Warning => load_status
             .message
             .as_ref()
-            .map(|message| format!("! {message}"))
+            .map(|message| format!("! {message}")),
+        DesignLoadSeverity::Info => None,
+    };
+    let message = if message.is_some() {
+        message
     } else if let Some(tf) = params.0.tf_ka.filter(|tf| tf.abs() > 80.0) {
         Some(format!("! TF={tf} kA exceeds 80 kA hardware limit"))
     } else if params.0.run_id.to_lowercase().contains("stale") {
@@ -3317,7 +3398,7 @@ fn add_loaded_design_row(
     let label = loaded_design_row_label(design);
     // A design only gets a working disclosure chevron when it has a tree to reveal;
     // clear/checking/hidden designs get a blank slot of the same width for alignment.
-    let has_tree = !target_rows.is_empty();
+    let has_tree = !target_rows.is_empty() || !design.flux_surfaces.is_empty();
     let entry = commands
         .spawn((
             Node {
@@ -3487,12 +3568,124 @@ fn add_loaded_design_row(
         })
         .insert(ChildOf(entry))
         .id();
+    add_flux_surface_rows(commands, targets, design);
     for row in &target_rows {
         let is_expanded = expansion.targets.is_expanded(design.id, &row.target_key);
         add_design_target_row(commands, targets, design.id, row, is_expanded);
         if is_expanded {
             add_design_coil_child_rows(commands, targets, hardware, design.id, &row.target_key);
         }
+    }
+}
+
+fn add_flux_surface_rows(commands: &mut Commands, parent: Entity, design: &LoadedJsonDesign) {
+    if design.flux_surfaces.is_empty() {
+        return;
+    }
+    for (surface_index, surface) in design.flux_surfaces.iter().enumerate() {
+        add_flux_surface_row(commands, parent, design.id, surface_index, surface);
+    }
+}
+
+fn add_flux_surface_row(
+    commands: &mut Commands,
+    parent: Entity,
+    design_id: LoadedDesignId,
+    surface_index: usize,
+    surface: &FluxSurfaceDisplay,
+) {
+    let row = commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(1.0),
+                padding: UiRect::axes(px(0.0), px(3.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+        ))
+        .insert(ChildOf(parent))
+        .id();
+
+    commands
+        .spawn((
+            Button,
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(7.0),
+                padding: UiRect::axes(px(2.0), px(2.0)),
+                border_radius: BorderRadius::all(px(4.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+            ExpandableTargetRow,
+        ))
+        .insert(ChildOf(row))
+        .observe(on_action_click(Action::ToggleFluxSurface {
+            design_id,
+            surface_index,
+        }))
+        .observe(on_expandable_row_hover_enter)
+        .observe(on_expandable_row_hover_leave)
+        .with_children(|line| {
+            line.spawn((
+                Node {
+                    width: px(12.0),
+                    height: px(12.0),
+                    flex_shrink: 0.0,
+                    border: UiRect::all(px(1.0)),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(px(3.0)),
+                    ..default()
+                },
+                BorderColor::all(LINE),
+                BackgroundColor(CONTROL_BG),
+            ))
+            .with_children(|box_parent| {
+                box_parent.spawn((
+                    Text::new("✓"),
+                    TextFont {
+                        font_size: 9.0,
+                        ..default()
+                    },
+                    TextColor(ACCENT),
+                    Node {
+                        display: glyph_display(surface.visible),
+                        ..default()
+                    },
+                ));
+            });
+            line.spawn((
+                Text::new(flux_surface_row_label(surface_index, surface)),
+                TextFont {
+                    font_size: 10.0,
+                    ..default()
+                },
+                TextColor(DIM),
+            ));
+        });
+
+    add_slider(
+        commands,
+        row,
+        "α",
+        SliderKind::FluxSurfaceOpacity {
+            design_id,
+            surface_index,
+        },
+        surface.opacity,
+        false,
+    );
+}
+
+fn flux_surface_row_label(surface_index: usize, surface: &FluxSurfaceDisplay) -> String {
+    match surface.volume_label {
+        Some(label) => format!("Surface {} · volume {label:.6}", surface_index + 1),
+        None => format!("Surface {} · {}", surface_index + 1, surface.id),
     }
 }
 
@@ -3766,11 +3959,16 @@ fn add_badge_text(parent: &mut ChildSpawnerCommands, badge: DesignBadge) {
 const ROW_FILENAME_MAX_CHARS: usize = 26;
 
 fn loaded_design_row_label(design: &LoadedJsonDesign) -> String {
-    format!(
-        "{}  {} coils",
-        middle_ellipsize(&design.info.source_name, ROW_FILENAME_MAX_CHARS),
-        design.info.coil_count
-    )
+    let source = middle_ellipsize(&design.info.source_name, ROW_FILENAME_MAX_CHARS);
+    if design.flux_surfaces.is_empty() {
+        format!("{source}  {} coils", design.info.coil_count)
+    } else {
+        format!(
+            "{source}  {} coils · {} surfaces",
+            design.info.coil_count,
+            design.flux_surfaces.len()
+        )
+    }
 }
 
 /// Shorten `text` to at most `max_chars` characters by replacing the middle with `…`,
@@ -3820,6 +4018,9 @@ fn design_load_target_text(
             "Rejected: see banner\nCurrent: {}",
             loaded_design.source_name
         );
+    }
+    if load_status.severity == DesignLoadSeverity::Warning {
+        return format!("Loaded with warning: see banner\n{}", design_load_prompt());
     }
     if load_status.message.is_some() {
         format!(
@@ -4257,9 +4458,13 @@ fn append_loaded_design(
     ) {
         body.push_str(&format!("\nsource fit  {} / {} mm", mm(mean), mm(max),));
     }
-    if load_status.severity == DesignLoadSeverity::Error {
-        if let Some(message) = &load_status.message {
-            body.push_str(&format!("\n\nLast load error\n{message}"));
+    if let Some(message) = &load_status.message {
+        match load_status.severity {
+            DesignLoadSeverity::Error => body.push_str(&format!("\n\nLast load error\n{message}")),
+            DesignLoadSeverity::Warning => {
+                body.push_str(&format!("\n\nLast load warning\n{message}"));
+            }
+            DesignLoadSeverity::Info => {}
         }
     }
 }
@@ -4290,7 +4495,9 @@ mod tests {
             info: LoadedDesignInfo::csv(name, 1),
             params: Params::default(),
             coils: CoilSet::default(),
+            flux_surfaces: Vec::new(),
             source_path: None,
+            source_paths: Vec::new(),
         }
     }
 
@@ -4331,7 +4538,10 @@ mod tests {
     }
 
     fn ordered_names<'a>(designs: &'a [&'a LoadedJsonDesign]) -> Vec<&'a str> {
-        designs.iter().map(|d| d.info.source_name.as_str()).collect()
+        designs
+            .iter()
+            .map(|d| d.info.source_name.as_str())
+            .collect()
     }
 
     #[test]
@@ -4349,7 +4559,10 @@ mod tests {
         ]));
 
         let order = order_designs_for_list(&designs, &hardware, false, false);
-        assert_eq!(ordered_names(&order), vec!["clear", "hit-a", "near", "hit-b"]);
+        assert_eq!(
+            ordered_names(&order),
+            vec!["clear", "hit-a", "near", "hit-b"]
+        );
     }
 
     #[test]
@@ -4359,7 +4572,10 @@ mod tests {
         let designs = ordering_fixture();
 
         let order = order_designs_for_list(&designs, &HardwareContacts(None), false, true);
-        assert_eq!(ordered_names(&order), vec!["hit-b", "near", "hit-a", "clear"]);
+        assert_eq!(
+            ordered_names(&order),
+            vec!["hit-b", "near", "hit-a", "clear"]
+        );
     }
 
     #[test]
@@ -4375,7 +4591,10 @@ mod tests {
         ]));
 
         let order = order_designs_for_list(&designs, &hardware, true, false);
-        assert_eq!(ordered_names(&order), vec!["hit-a", "hit-b", "near", "clear"]);
+        assert_eq!(
+            ordered_names(&order),
+            vec!["hit-a", "hit-b", "near", "clear"]
+        );
     }
 
     #[test]
@@ -4392,7 +4611,10 @@ mod tests {
         ]));
 
         let order = order_designs_for_list(&designs, &hardware, true, true);
-        assert_eq!(ordered_names(&order), vec!["hit-b", "hit-a", "near", "clear"]);
+        assert_eq!(
+            ordered_names(&order),
+            vec!["hit-b", "hit-a", "near", "clear"]
+        );
     }
 
     #[test]
@@ -4456,11 +4678,13 @@ mod tests {
         let nodes: Vec<Node> = world.query::<&Node>().iter(world).cloned().collect();
 
         assert!(
-            nodes.iter().any(|n| n.position_type == PositionType::Absolute
-                && n.flex_direction == FlexDirection::Column
-                && n.row_gap == px(RIGHT_COLUMN_GAP)
-                && matches!(n.top, Val::Px(_))
-                && matches!(n.bottom, Val::Px(_))),
+            nodes
+                .iter()
+                .any(|n| n.position_type == PositionType::Absolute
+                    && n.flex_direction == FlexDirection::Column
+                    && n.row_gap == px(RIGHT_COLUMN_GAP)
+                    && matches!(n.top, Val::Px(_))
+                    && matches!(n.bottom, Val::Px(_))),
             "the absolute flex-column container must be anchored top+bottom so it has a \
              definite height — that is what lets the tools panel's flex-grow scroll \
              region resolve instead of clipping"

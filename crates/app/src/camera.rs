@@ -27,6 +27,8 @@
 //! The camera still carries the child point light (the HTML `camLight`).
 
 use bevy::camera::primitives::Aabb;
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::core_pipeline::oit::OrderIndependentTransparencySettings;
 use bevy::input::mouse::{AccumulatedMouseMotion, MouseWheel};
 use bevy::picking::pointer::PointerId;
 use bevy::picking::PickingSystems;
@@ -241,59 +243,61 @@ fn reset_eye_target(fit: &CameraFit) -> (Vec3, Vec3) {
 fn setup_camera(mut commands: Commands, fit: Res<CameraFit>) {
     let (eye, target) = reset_eye_target(&fit);
     let distance = (eye - target).length();
-    commands
-        .spawn((
-            Camera3d::default(),
-            // `near` is intentionally omitted: the controller rewrites the near plane
-            // every frame from the anchor depth, bounded by `EditorCam.perspective`
-            // below. `far` is left fixed (the controller does not touch it).
-            Projection::Perspective(PerspectiveProjection {
-                fov: FOV_RADIANS,
-                far: 200.0,
-                ..default()
-            }),
-            Transform::from_translation(eye).looking_at(target, Vec3::Y),
-            EditorCam {
-                // Keep "up" fixed to Y like the old el clamp, so the horizon never rolls.
-                orbit_constraint: OrbitConstraint::Fixed {
-                    up: Vec3::Y,
-                    can_pass_tdc: false,
-                },
-                // Bound the dynamic near plane: floor at 0.1 mm so a few-mm gap can be
-                // zoomed into without near-plane clipping, ceiling at 0.5 m so the near
-                // plane can't drift toward the fixed `far: 200` when zoomed far out (the
-                // crate default ceiling is unbounded). Replaces the old radius clamp's
-                // close-approach floor (Phase 2, #4).
-                perspective: PerspectiveSettings {
-                    near_clip_limits: 1e-4..0.5,
-                    near_clip_multiplier: 0.05,
-                },
-                // Allow a tight close-up (mm gaps on a ~1 m torus) without zooming
-                // through parts.
-                zoom_limits: ZoomLimits {
-                    min_size_per_pixel: 1e-5,
-                    max_size_per_pixel: 1.0,
-                    zoom_through_objects: false,
-                },
-                // Seed the fallback orbit/zoom pivot at the machine centre so the very
-                // first interaction (before any pick hit) rotates about the machine.
-                last_anchor_depth: -(distance as f64),
+    let mut camera = commands.spawn((
+        Camera3d::default(),
+        Msaa::Off,
+        // `near` is intentionally omitted: the controller rewrites the near plane
+        // every frame from the anchor depth, bounded by `EditorCam.perspective`
+        // below. `far` is left fixed (the controller does not touch it).
+        Projection::Perspective(PerspectiveProjection {
+            fov: FOV_RADIANS,
+            far: 200.0,
+            ..default()
+        }),
+        Transform::from_translation(eye).looking_at(target, Vec3::Y),
+        EditorCam {
+            // Keep "up" fixed to Y like the old el clamp, so the horizon never rolls.
+            orbit_constraint: OrbitConstraint::Fixed {
+                up: Vec3::Y,
+                can_pass_tdc: false,
+            },
+            // Bound the dynamic near plane: floor at 0.1 mm so a few-mm gap can be
+            // zoomed into without near-plane clipping, ceiling at 0.5 m so the near
+            // plane can't drift toward the fixed `far: 200` when zoomed far out (the
+            // crate default ceiling is unbounded). Replaces the old radius clamp's
+            // close-approach floor (Phase 2, #4).
+            perspective: PerspectiveSettings {
+                near_clip_limits: 1e-4..0.5,
+                near_clip_multiplier: 0.05,
+            },
+            // Allow a tight close-up (mm gaps on a ~1 m torus) without zooming
+            // through parts.
+            zoom_limits: ZoomLimits {
+                min_size_per_pixel: 1e-5,
+                max_size_per_pixel: 1.0,
+                zoom_through_objects: false,
+            },
+            // Seed the fallback orbit/zoom pivot at the machine centre so the very
+            // first interaction (before any pick hit) rotates about the machine.
+            last_anchor_depth: -(distance as f64),
+            ..default()
+        },
+        ViewerCamera,
+    ));
+    #[cfg(not(target_arch = "wasm32"))]
+    camera.insert(OrderIndependentTransparencySettings::default());
+    camera.with_children(|parent| {
+        parent.spawn((
+            PointLight {
+                color: Color::WHITE,
+                intensity: 60_000.0, // lumens; soft fill that follows the eye
+                range: 50.0,
+                shadows_enabled: false,
                 ..default()
             },
-            ViewerCamera,
-        ))
-        .with_children(|parent| {
-            parent.spawn((
-                PointLight {
-                    color: Color::WHITE,
-                    intensity: 60_000.0, // lumens; soft fill that follows the eye
-                    range: 50.0,
-                    shadows_enabled: false,
-                    ..default()
-                },
-                Transform::default(),
-            ));
-        });
+            Transform::default(),
+        ));
+    });
 }
 
 /// Enable or disable the controller's pan/orbit/zoom from the SSOT [`PointerOverUi`]

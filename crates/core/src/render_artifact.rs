@@ -7,7 +7,7 @@
 //! optional prebuilt display meshes, and source provenance.
 
 use crate::{Coil, CoilSet, Mesh, Params, Point};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt;
@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const COORDINATE_FRAME: &str = "simsopt_xyz_m";
 
 /// Parsed, validated Boozer render artifact.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct BoozerRenderArtifact {
     pub artifact_type: String,
     pub schema_version: u32,
@@ -36,6 +36,8 @@ pub struct BoozerRenderArtifact {
     pub coils: Vec<RenderedCoil>,
     #[serde(default)]
     pub generated_meshes: Vec<RenderedMesh>,
+    #[serde(default)]
+    pub flux_surfaces: Vec<FluxSurfaceMesh>,
     #[serde(default)]
     pub validation: Option<RenderValidationMetrics>,
 }
@@ -82,10 +84,17 @@ impl BoozerRenderArtifact {
             .map(|mesh| mesh.indices.len() / 3)
             .sum()
     }
+
+    pub fn flux_surface_triangle_count(&self) -> usize {
+        self.flux_surfaces
+            .iter()
+            .map(|mesh| mesh.indices.len() / 3)
+            .sum()
+    }
 }
 
 /// Provenance and contract summary from the external converter.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct BoozerRenderSource {
     pub display_name: String,
     pub source_sha256: String,
@@ -105,7 +114,7 @@ pub struct BoozerRenderSource {
 }
 
 /// Coil winding-surface dimensions in metres.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub struct WindingSurface {
     #[serde(rename = "R0_m")]
     pub r0_m: f64,
@@ -113,7 +122,7 @@ pub struct WindingSurface {
 }
 
 /// Swept hardware envelope dimensions carried by the converter.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RenderHardwareContract {
     pub contract_id: String,
     pub bracket_width_mm: f64,
@@ -123,7 +132,7 @@ pub struct RenderHardwareContract {
 }
 
 /// One rendered coil centerline.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RenderedCoil {
     pub id: String,
     #[serde(rename = "current_A", default)]
@@ -132,7 +141,7 @@ pub struct RenderedCoil {
 }
 
 /// Optional precomputed display mesh, already in the viewer frame/units.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RenderedMesh {
     pub id: String,
     pub positions: Vec<[f32; 3]>,
@@ -148,8 +157,28 @@ impl RenderedMesh {
     }
 }
 
+/// Tessellated flux surface, sampled from a raw Simsopt
+/// `SurfaceXYZTensorFourier` in metre-frame coordinates.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct FluxSurfaceMesh {
+    pub id: String,
+    #[serde(default)]
+    pub volume_label: Option<f64>,
+    pub positions: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+}
+
+impl FluxSurfaceMesh {
+    pub fn to_geom_mesh(&self) -> Mesh {
+        Mesh {
+            positions: self.positions.clone(),
+            indices: self.indices.clone(),
+        }
+    }
+}
+
 /// Converter-side validation metrics shown as provenance, not recomputed here.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub struct RenderValidationMetrics {
     #[serde(default)]
     pub mean_surface_offset_mm: Option<f64>,
@@ -178,6 +207,7 @@ pub enum RenderArtifactError {
     InvalidHardwareContract,
     InvalidCurrent(String),
     InvalidMesh(String),
+    InvalidFluxSurface(String),
 }
 
 impl fmt::Display for RenderArtifactError {
@@ -202,7 +232,7 @@ impl fmt::Display for RenderArtifactError {
             Self::UnsupportedCoordinateFrame(frame) => {
                 write!(f, "unsupported artifact coordinate_frame '{frame}'")
             }
-            Self::EmptyCoils => write!(f, "render artifact contains no coils"),
+            Self::EmptyCoils => write!(f, "render artifact contains no coils or flux surfaces"),
             Self::DuplicateCoilId(id) => write!(f, "duplicate render-artifact coil id '{id}'"),
             Self::EmptyCoil(id) => write!(f, "render-artifact coil '{id}' contains no points"),
             Self::NonFinitePoint(id) => {
@@ -213,6 +243,7 @@ impl fmt::Display for RenderArtifactError {
             Self::InvalidHardwareContract => write!(f, "invalid hardware-contract dimensions"),
             Self::InvalidCurrent(name) => write!(f, "non-finite current value for '{name}'"),
             Self::InvalidMesh(message) => write!(f, "invalid generated mesh: {message}"),
+            Self::InvalidFluxSurface(message) => write!(f, "invalid flux surface: {message}"),
         }
     }
 }
@@ -241,9 +272,14 @@ pub fn parse_boozer_render_artifact(
 }
 
 fn looks_like_raw_simsopt_text(text: &str) -> bool {
-    ["SIMSON", "BoozerSurface", "BoozerSurfaceFiniteI"]
-        .iter()
-        .any(|class| contains_json_string_pair(text, "@class", class))
+    [
+        "SIMSON",
+        "BoozerSurface",
+        "BoozerSurfaceFiniteI",
+        "SurfaceXYZTensorFourier",
+    ]
+    .iter()
+    .any(|class| contains_json_string_pair(text, "@class", class))
 }
 
 fn contains_json_string_pair(text: &str, key: &str, value: &str) -> bool {
@@ -298,8 +334,14 @@ fn validate_artifact(artifact: &BoozerRenderArtifact) -> Result<(), RenderArtifa
     validate_winding(artifact.winding_surface)?;
     validate_hardware_contract(artifact.hardware_contract.as_ref())?;
     validate_optional_current("tf_current_kA", artifact.tf_current_ka)?;
-    validate_coils(&artifact.coils)?;
-    validate_meshes(&artifact.generated_meshes)
+    if artifact.coils.is_empty() && artifact.flux_surfaces.is_empty() {
+        return Err(RenderArtifactError::EmptyCoils);
+    }
+    if !artifact.coils.is_empty() {
+        validate_coils(&artifact.coils)?;
+    }
+    validate_meshes(&artifact.generated_meshes)?;
+    validate_flux_surfaces(&artifact.flux_surfaces)
 }
 
 fn validate_source(source: &BoozerRenderSource) -> Result<(), RenderArtifactError> {
@@ -329,7 +371,10 @@ fn validate_source(source: &BoozerRenderSource) -> Result<(), RenderArtifactErro
     }
     if !matches!(
         source.conversion_mode.as_str(),
-        "centerline_only" | "generated_solid"
+        "centerline_only"
+            | "generated_solid"
+            | "centerline_with_flux_surfaces"
+            | "flux_surface_only"
     ) {
         return Err(RenderArtifactError::InvalidSource(format!(
             "unsupported conversion_mode '{}'",
@@ -422,42 +467,86 @@ fn validate_meshes(meshes: &[RenderedMesh]) -> Result<(), RenderArtifactError> {
                 mesh.id
             )));
         }
-        if mesh.positions.is_empty() {
-            return Err(RenderArtifactError::InvalidMesh(format!(
-                "mesh '{}' has no positions",
+        validate_mesh_payload(
+            &mesh.id,
+            &mesh.positions,
+            &mesh.indices,
+            MeshPayloadKind::Generated,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_flux_surfaces(meshes: &[FluxSurfaceMesh]) -> Result<(), RenderArtifactError> {
+    let mut ids = HashSet::with_capacity(meshes.len());
+    for mesh in meshes {
+        if mesh.id.trim().is_empty() {
+            return Err(RenderArtifactError::InvalidFluxSurface(
+                "surface id is empty".to_string(),
+            ));
+        }
+        if !ids.insert(mesh.id.as_str()) {
+            return Err(RenderArtifactError::InvalidFluxSurface(format!(
+                "duplicate surface id '{}'",
                 mesh.id
             )));
         }
-        if mesh.indices.is_empty() {
-            return Err(RenderArtifactError::InvalidMesh(format!(
-                "mesh '{}' has no triangles",
+        if mesh.volume_label.is_some_and(|label| !label.is_finite()) {
+            return Err(RenderArtifactError::InvalidFluxSurface(format!(
+                "surface '{}' has a non-finite volume label",
                 mesh.id
             )));
         }
-        if mesh.indices.len() % 3 != 0 {
-            return Err(RenderArtifactError::InvalidMesh(format!(
-                "mesh '{}' index count is not divisible by 3",
-                mesh.id
-            )));
+        validate_mesh_payload(
+            &mesh.id,
+            &mesh.positions,
+            &mesh.indices,
+            MeshPayloadKind::FluxSurface,
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MeshPayloadKind {
+    Generated,
+    FluxSurface,
+}
+
+impl MeshPayloadKind {
+    fn invalid(self, message: String) -> RenderArtifactError {
+        match self {
+            Self::Generated => RenderArtifactError::InvalidMesh(message),
+            Self::FluxSurface => RenderArtifactError::InvalidFluxSurface(message),
         }
-        if mesh
-            .positions
-            .iter()
-            .flatten()
-            .any(|coordinate| !coordinate.is_finite())
-        {
-            return Err(RenderArtifactError::InvalidMesh(format!(
-                "mesh '{}' contains a non-finite position",
-                mesh.id
-            )));
-        }
-        let vertex_count = mesh.positions.len() as u32;
-        if mesh.indices.iter().any(|&index| index >= vertex_count) {
-            return Err(RenderArtifactError::InvalidMesh(format!(
-                "mesh '{}' has an out-of-range index",
-                mesh.id
-            )));
-        }
+    }
+}
+
+fn validate_mesh_payload(
+    id: &str,
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    kind: MeshPayloadKind,
+) -> Result<(), RenderArtifactError> {
+    if positions.is_empty() {
+        return Err(kind.invalid(format!("mesh '{id}' has no positions")));
+    }
+    if indices.is_empty() {
+        return Err(kind.invalid(format!("mesh '{id}' has no triangles")));
+    }
+    if indices.len() % 3 != 0 {
+        return Err(kind.invalid(format!("mesh '{id}' index count is not divisible by 3")));
+    }
+    if positions
+        .iter()
+        .flatten()
+        .any(|coordinate| !coordinate.is_finite())
+    {
+        return Err(kind.invalid(format!("mesh '{id}' contains a non-finite position")));
+    }
+    let vertex_count = positions.len() as u32;
+    if indices.iter().any(|&index| index >= vertex_count) {
+        return Err(kind.invalid(format!("mesh '{id}' has an out-of-range index")));
     }
     Ok(())
 }
@@ -468,7 +557,9 @@ fn looks_like_raw_simsopt_json(value: &Value) -> bool {
             let class = map.get("@class").and_then(Value::as_str);
             matches!(
                 class,
-                Some("SIMSON" | "BoozerSurface" | "BoozerSurfaceFiniteI")
+                Some(
+                    "SIMSON" | "BoozerSurface" | "BoozerSurfaceFiniteI" | "SurfaceXYZTensorFourier"
+                )
             ) || map.values().any(looks_like_raw_simsopt_json)
         }
         Value::Array(values) => values.iter().any(looks_like_raw_simsopt_json),

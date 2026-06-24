@@ -1,12 +1,12 @@
-//! Coil tube + as-built U-channel rendering.
+//! Coil tube + as-built Type KK winding-pack rendering.
 //!
 //! Ports the viewer's `rebuildCoils`/`applyView`/`applyColor`/`drawCallout`. Each
 //! coil spawns two meshes under `MachineRoot` — a display tube and the as-built
-//! U-channel frame — both with their own `ClipMaterial` handle so the cutaway
-//! clips them and per-coil colour can be mutated in place. Tubes are always shown;
-//! frames only in `ViewMode::AsBuilt`. Colour follows `ColorMode` (±pair grouping
-//! by circular-mean φ, or red/amber/green clearance status). The worst-pair
-//! callout is drawn each frame from `Clearance.cc_loc`.
+//! filled Type KK winding pack — both with their own `ClipMaterial` handle so the
+//! cutaway clips them and per-coil colour can be mutated in place. Tubes are always
+//! shown; packs only in `ViewMode::AsBuilt`. Colour follows `ColorMode` (±pair
+//! grouping by circular-mean φ, or red/amber/green clearance status). The
+//! worst-pair callout is drawn each frame from `Clearance.cc_loc`.
 //!
 //! Lengths are in metres (the core/geom contract). Colours are sRGB hex, matching
 //! the HTML palette byte-for-byte.
@@ -165,12 +165,12 @@ fn rebuild_coils(
             TUBE_RADIUS_M,
             TUBE_RADIAL_SEGMENTS,
         )));
-        let frame = meshes.add(to_bevy_mesh(geom::u_channel_from_params(
+        let pack = meshes.add(to_bevy_mesh(geom::winding_pack_from_params(
             &coil.points,
             &params.0,
         )));
 
-        // Each coil owns its tube + frame material so per-coil colour is mutable;
+        // Each coil owns its tube + pack material so per-coil colour is mutable;
         // base colour is set by the first `apply_color` pass (post-rebuild).
         commands.spawn((
             Mesh3d(tube),
@@ -183,7 +183,7 @@ fn rebuild_coils(
             ChildOf(root),
         ));
         commands.spawn((
-            Mesh3d(frame),
+            Mesh3d(pack),
             MeshMaterial3d(materials.add(clip_material(coil_base_material()))),
             CoilTag {
                 id: coil.id.clone(),
@@ -208,7 +208,7 @@ fn coil_base_material() -> StandardMaterial {
 
 // --- view -------------------------------------------------------------------
 
-/// Tubes are always visible; frames only in `ViewMode::AsBuilt` (HTML `applyView`).
+/// Tubes are always visible; packs only in `ViewMode::AsBuilt` (HTML `applyView`).
 /// Under `ViolationFilter::isolate_hits` only the coils that overlap hardware stay
 /// visible, so this system stays the single owner of coil visibility (no second
 /// writer can fight it). Isolation engages only once a contact report exists.
@@ -236,7 +236,7 @@ fn apply_view(
 }
 
 /// A coil mesh is shown when its geometry kind is active in the current view (tubes
-/// always, frames only As-built) and, under hit-isolation, only if it is one of the
+/// always, packs only As-built) and, under hit-isolation, only if it is one of the
 /// coils that overlaps hardware.
 fn coil_visible(kind: CoilKind, show_frames: bool, isolate: bool, is_hit: bool) -> bool {
     let kind_visible = match kind {
