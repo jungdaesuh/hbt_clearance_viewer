@@ -578,13 +578,15 @@ fn effective_severity(severity: HardwareSeverity, show_near_misses: bool) -> Har
 }
 
 /// Hide every hardware group that no coil overlaps while `ViolationFilter::isolate_hits`
-/// is on, leaving only the contacted parts (vessel/sensors/solenoid/… that a coil hits)
-/// visible alongside the isolated coils (`coils::apply_view`). This temporarily owns
-/// group visibility: on the *entry* edge it snapshots each group's prior visibility,
-/// and on exit it restores exactly that snapshot — so toggling isolate on and off is
-/// transparent, returning the user's hand-set group toggles rather than resetting them
-/// to defaults. `applied` tracks the on/off edge so a report recompute while *not*
-/// isolating never clobbers the user's manual toggles.
+/// is on and the latest report has at least one hit, leaving only the contacted parts
+/// (vessel/sensors/solenoid/… that a coil hits) visible alongside the isolated coils
+/// (`coils::apply_view`). A zero-hit report has nothing to isolate and restores any
+/// prior isolation. This temporarily owns group visibility: on the *entry* edge it
+/// snapshots each group's prior visibility, and on exit it restores exactly that
+/// snapshot — so toggling isolate on and off is transparent, returning the user's
+/// hand-set group toggles rather than resetting them to defaults. `applied` tracks
+/// the on/off edge so a report recompute while *not* isolating never clobbers the
+/// user's manual toggles.
 fn apply_group_isolation(
     filter: Res<ViolationFilter>,
     hardware: Res<HardwareContacts>,
@@ -593,9 +595,23 @@ fn apply_group_isolation(
     mut prior_visibility: Local<HashMap<Group, Visibility>>,
 ) {
     if filter.isolate_hits {
-        // Wait for a report before blanking the machine; re-apply on entry and
+        // Wait for a report before applying hit isolation; re-apply on entry and
         // whenever the toggle or the contact set changes.
         if hardware.0.is_none() {
+            return;
+        }
+        let hit_keys = hit_target_keys(&hardware);
+        if hit_keys.is_empty() {
+            if *applied {
+                for (tag, mut visibility) in &mut groups {
+                    *visibility = prior_visibility
+                        .get(&tag.0)
+                        .copied()
+                        .unwrap_or_else(|| tag.0.default_visibility());
+                }
+                prior_visibility.clear();
+                *applied = false;
+            }
             return;
         }
         if *applied && !filter.is_changed() && !hardware.is_changed() {
@@ -606,7 +622,6 @@ fn apply_group_isolation(
         if !*applied {
             *prior_visibility = groups.iter().map(|(tag, vis)| (tag.0, *vis)).collect();
         }
-        let hit_keys = hit_target_keys(&hardware);
         for (tag, mut visibility) in &mut groups {
             let keep = tag.0.is_static_hardware() && hit_keys.contains(tag.0.target_key());
             *visibility = if keep {
@@ -1238,6 +1253,13 @@ mod tests {
         }]))
     }
 
+    fn report_without_hits() -> HardwareContacts {
+        HardwareContacts(Some(vec![HardwareViolation {
+            coil: "banana_003".to_string(),
+            targets: Vec::new(),
+        }]))
+    }
+
     #[test]
     fn group_isolation_hides_uncontacted_then_restores_on_exit() {
         let mut app = App::new();
@@ -1331,6 +1353,47 @@ mod tests {
         assert_ne!(
             *app.world().get::<Visibility>(shells).unwrap(),
             Group::Shells.default_visibility()
+        );
+    }
+
+    #[test]
+    fn group_isolation_restores_when_report_has_no_hits() {
+        let mut app = App::new();
+        app.insert_resource(ViolationFilter::default())
+            .insert_resource(report_with_sensor_hit())
+            .add_systems(Update, apply_group_isolation);
+        let sensors = app
+            .world_mut()
+            .spawn((GroupTag(Group::Sensors), Visibility::Inherited))
+            .id();
+        let shells = app
+            .world_mut()
+            .spawn((GroupTag(Group::Shells), Visibility::Inherited))
+            .id();
+
+        app.world_mut()
+            .resource_mut::<ViolationFilter>()
+            .isolate_hits = true;
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(sensors).unwrap(),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(shells).unwrap(),
+            Visibility::Hidden
+        );
+
+        app.insert_resource(report_without_hits());
+        app.update();
+
+        assert_eq!(
+            *app.world().get::<Visibility>(sensors).unwrap(),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(shells).unwrap(),
+            Visibility::Inherited
         );
     }
 

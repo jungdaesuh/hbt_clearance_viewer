@@ -219,12 +219,12 @@ fn apply_view(
     mut coils: Query<(&CoilTag, &mut Visibility)>,
 ) {
     let show_frames = matches!(*mode, ViewMode::AsBuilt);
-    let isolate = filter.isolate_hits && hardware.0.is_some();
-    let hits = if isolate {
+    let hits = if filter.isolate_hits {
         hit_coil_ids(&hardware)
     } else {
         Default::default()
     };
+    let isolate = filter.isolate_hits && !hits.is_empty();
     for (tag, mut visibility) in &mut coils {
         let visible = coil_visible(tag.kind, show_frames, isolate, hits.contains(&tag.id));
         *visibility = if visible {
@@ -236,8 +236,9 @@ fn apply_view(
 }
 
 /// A coil mesh is shown when its geometry kind is active in the current view (tubes
-/// always, packs only As-built) and, under hit-isolation, only if it is one of the
-/// coils that overlaps hardware.
+/// always, packs only As-built) and, under active hit-isolation, only if it is one
+/// of the coils that overlaps hardware. A clear report has no active isolation, so
+/// ordinary visibility rules continue to apply.
 fn coil_visible(kind: CoilKind, show_frames: bool, isolate: bool, is_hit: bool) -> bool {
     let kind_visible = match kind {
         CoilKind::Tube => true,
@@ -451,6 +452,55 @@ mod tests {
         assert!(!coil_visible(CoilKind::Frame, true, true, false));
         // A hitting coil's frame still stays hidden in Filament view.
         assert!(!coil_visible(CoilKind::Frame, false, true, true));
+    }
+
+    #[test]
+    fn apply_view_does_not_blank_clear_coils_while_isolating() {
+        let mut app = App::new();
+        app.insert_resource(ViewMode::Filament)
+            .insert_resource(ViolationFilter {
+                isolate_hits: true,
+                ..Default::default()
+            })
+            .insert_resource(HardwareContacts(Some(vec![
+                hbt_clearance_core::HardwareViolation {
+                    coil: "json1:banana_001".to_string(),
+                    targets: Vec::new(),
+                },
+            ])))
+            .add_systems(Update, apply_view);
+        let tube = app
+            .world_mut()
+            .spawn((
+                CoilTag {
+                    id: "json1:banana_001".to_string(),
+                    kind: CoilKind::Tube,
+                },
+                Visibility::Hidden,
+            ))
+            .id();
+        let frame = app
+            .world_mut()
+            .spawn((
+                CoilTag {
+                    id: "json1:banana_001".to_string(),
+                    kind: CoilKind::Frame,
+                },
+                Visibility::Visible,
+            ))
+            .id();
+
+        app.update();
+
+        assert_eq!(
+            *app.world().get::<Visibility>(tube).unwrap(),
+            Visibility::Visible
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(frame).unwrap(),
+            Visibility::Hidden,
+            "Filament view still hides winding-pack frames"
+        );
     }
 
     /// A coil whose points all sit at one toroidal angle `phi` (unit ring), so its
