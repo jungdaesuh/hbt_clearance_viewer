@@ -19,19 +19,19 @@ const U_CHANNEL_WALL_M: f64 = 0.003;
 //
 // The umbilic coil's conductor pack is a different hardware part from the banana
 // Type KK channel: a closed rectangular jacket — narrower than the banana bracket
-// but the same radial depth — with a trapezoidal inner cavity holding six
-// conductor filaments in two radial rows of three. Figures are taken from the
-// umbilic cross-section drawing in inches; the metric values derive once here so
-// the drawing stays the single source of truth. The cavity is centered in the
-// jacket (the drawing does not fix its radial offset) and the strand diameter is
-// not dimensioned, so [`umbilic_filament_layout`] derives it from the cavity.
+// but the same radial depth — with a trapezoidal inner cavity holding seven
+// conductor filaments in a staggered three-over-four bundle. Figures are taken
+// from the umbilic cross-section drawing in inches; the metric values derive once
+// here so the drawing stays the single source of truth. The cavity is centered in
+// the jacket (the drawing does not fix its radial offset) and the strand diameter
+// is not dimensioned, so [`umbilic_filament_layout`] derives it from the cavity.
 
 /// Inches → metres, for the drawing-sourced umbilic figures below.
 const INCH_M: f64 = 0.0254;
 /// Umbilic outer jacket width (tangential), m — 1.086 in.
 const UMBILIC_JACKET_WIDTH_M: f64 = 1.086 * INCH_M;
-/// Umbilic outer jacket depth (radial), m — 0.640 in, equal to the banana
-/// bracket depth (`Params::bracket_d_mm`).
+/// Umbilic outer jacket depth (radial), m — 0.640 in / 16.256 mm, equal to the
+/// default Type KK banana bracket depth.
 const UMBILIC_JACKET_DEPTH_M: f64 = 0.640 * INCH_M;
 /// Umbilic inner-cavity wide (bottom) width (tangential), m — 0.836 in.
 const UMBILIC_CAVITY_BOTTOM_WIDTH_M: f64 = 0.836 * INCH_M;
@@ -464,24 +464,25 @@ fn umbilic_cavity_profile() -> [(f64, f64); 4] {
     ]
 }
 
-/// The six umbilic filament centres `(u, v)` in (tangential, radial) metres and
-/// their shared radius: two radial rows of three columns. The strand diameter is
-/// not dimensioned on the drawing, so it is sized to fill the cavity — three radii
-/// span the cavity's narrow (top) half-width, giving three touching columns that
-/// exactly reach the top corners, and the two rows touch at the cavity centre.
-fn umbilic_filament_layout() -> ([(f64, f64); 6], f64) {
-    let top_half = UMBILIC_CAVITY_BOTTOM_WIDTH_M / 2.0 - UMBILIC_CAVITY_TOP_INSET_M;
+/// The seven umbilic filament centres `(u, v)` in (tangential, radial) metres and
+/// their shared radius: a close-packed three-over-four bundle. The strand diameter
+/// is not dimensioned on the drawing, so it is sized to the limiting narrow
+/// cavity top: three radii span that top half-width, making the upper row fill
+/// the narrow opening while the wider lower row stays inside the tapered cavity.
+fn umbilic_filament_layout() -> ([(f64, f64); 7], f64) {
+    let bottom_half = UMBILIC_CAVITY_BOTTOM_WIDTH_M / 2.0;
+    let top_half = bottom_half - UMBILIC_CAVITY_TOP_INSET_M;
     let radius = top_half / 3.0;
-    let column = 2.0 * radius; // adjacent columns touch
-    let row = radius; // the two rows touch at v = 0
-    let mut centers = [(0.0, 0.0); 6];
-    let mut k = 0;
-    for row_sign in [-1.0, 1.0] {
-        for column_offset in [-1.0, 0.0, 1.0] {
-            centers[k] = (column_offset * column, row_sign * row);
-            k += 1;
-        }
-    }
+    let row = 3.0_f64.sqrt() * radius / 2.0;
+    let centers = [
+        (-3.0 * radius, -row),
+        (-radius, -row),
+        (radius, -row),
+        (3.0 * radius, -row),
+        (-2.0 * radius, row),
+        (0.0, row),
+        (2.0 * radius, row),
+    ];
     (centers, radius)
 }
 
@@ -517,7 +518,7 @@ fn merge_meshes(parts: impl IntoIterator<Item = Mesh>) -> Mesh {
 /// `fr` frames: the hollow rectangular jacket (outer rectangle
 /// [`UMBILIC_JACKET_WIDTH_M`] × [`UMBILIC_JACKET_DEPTH_M`] with the
 /// [`umbilic_cavity_profile`] trapezoid carved out — the cavity wall wound inward)
-/// plus the six [`umbilic_filament_layout`] conductor tubes, merged into one mesh.
+/// plus the seven [`umbilic_filament_layout`] conductor tubes, merged into one mesh.
 /// Display-only: the clearance engine reads the outer envelope through
 /// [`u_channel_from_params_framed`], not this. Lengths in metres.
 fn umbilic_pack_with_frames(coil: &[Point], fr: &[Frame]) -> Mesh {
@@ -546,7 +547,7 @@ fn umbilic_pack_with_frames(coil: &[Point], fr: &[Frame]) -> Mesh {
 /// banana/CSV coil gets the filled rectangular bracket at the `Params` size and the
 /// winding-axis frame, identical to [`winding_pack_from_params`]; an umbilic coil
 /// gets its full [`umbilic_pack_with_frames`] cross-section (hollow jacket +
-/// trapezoidal cavity + six filaments) swept with its supplied design frame. The
+/// trapezoidal cavity + seven filaments) swept with its supplied design frame. The
 /// As-built display sweep for every coil.
 pub fn winding_pack_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
     let fr = coil_frames(coil, params.winding_r0);
@@ -694,4 +695,54 @@ pub fn tube(coil: &[Point], radius: f64, radial_segments: usize) -> Mesh {
 fn rotate_about(v: DVec3, k: DVec3, angle: f64) -> DVec3 {
     let (s, c) = angle.sin_cos();
     v * c + k.cross(v) * s + k * (k.dot(v) * (1.0 - c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPS: f64 = 1e-12;
+
+    #[test]
+    fn umbilic_filament_layout_is_three_over_four_inside_cavity() {
+        let (centers, radius) = umbilic_filament_layout();
+        let bottom_half = UMBILIC_CAVITY_BOTTOM_WIDTH_M / 2.0;
+        let top_half = bottom_half - UMBILIC_CAVITY_TOP_INSET_M;
+        let cavity_half_depth = UMBILIC_CAVITY_DEPTH_M / 2.0;
+        let cavity_half_width_at = |v: f64| {
+            let from_bottom = (v + cavity_half_depth) / UMBILIC_CAVITY_DEPTH_M;
+            bottom_half - UMBILIC_CAVITY_TOP_INSET_M * from_bottom
+        };
+
+        let lower_count = centers.iter().filter(|(_, v)| *v < 0.0).count();
+        let upper_count = centers.iter().filter(|(_, v)| *v > 0.0).count();
+
+        assert_eq!(centers.len(), 7, "umbilic layout must have seven filaments");
+        assert_eq!(lower_count, 4, "umbilic lower row must have four filaments");
+        assert_eq!(
+            upper_count, 3,
+            "umbilic upper row must have three filaments"
+        );
+        assert!(
+            (radius - top_half / 3.0).abs() < EPS,
+            "upper row must be sized by the narrow cavity top"
+        );
+
+        for (u, v) in centers {
+            assert!(
+                u.abs() + radius <= cavity_half_width_at(v) + EPS,
+                "filament at u={u}, v={v} exceeds the trapezoidal cavity width"
+            );
+            assert!(
+                v.abs() + radius <= cavity_half_depth + EPS,
+                "filament at v={v} exceeds the cavity radial depth"
+            );
+            if v > 0.0 {
+                assert!(
+                    u.abs() + radius <= top_half + EPS,
+                    "upper filament at u={u} exceeds the cavity top width"
+                );
+            }
+        }
+    }
 }

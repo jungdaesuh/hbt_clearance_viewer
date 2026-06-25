@@ -1,8 +1,8 @@
-//! Coil tube + as-built Type KK winding-pack rendering.
+//! Coil tube + as-built winding-pack rendering.
 //!
 //! Ports the viewer's `rebuildCoils`/`applyView`/`applyColor`/`drawCallout`. Each
 //! coil spawns two meshes under `MachineRoot` — a display tube and the as-built
-//! filled Type KK winding pack — both with their own `ClipMaterial` handle so the
+//! winding pack — both with their own `ClipMaterial` handle so the
 //! cutaway clips them and per-coil colour can be mutated in place. Tubes are always
 //! shown; packs only in `ViewMode::AsBuilt`. Colour follows `ColorMode` (±pair
 //! grouping by circular-mean φ, or red/amber/green clearance status). The
