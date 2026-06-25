@@ -580,19 +580,17 @@ fn draw_callout(
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     mut gizmos: Gizmos<AidGizmos>,
 ) {
+    let camera = cameras.single().ok();
+    draw_cross_family_hit_beacons(&pair_view, &coils.0, camera, &mut gizmos);
+
     if let Some(row) = pair_view.focused_row(&focused_pair) {
-        if draw_pair_callout(row, &coils.0, cameras.single().ok(), &mut gizmos) {
+        if draw_pair_callout(row, &coils.0, camera, &mut gizmos) {
             return;
         }
     }
     if let Some(summary) = pair_view.cross_summary() {
         if summary.closest.severity != CoilPairSeverity::Clear
-            && draw_pair_callout(
-                &summary.closest,
-                &coils.0,
-                cameras.single().ok(),
-                &mut gizmos,
-            )
+            && draw_pair_callout(&summary.closest, &coils.0, camera, &mut gizmos)
         {
             return;
         }
@@ -609,6 +607,36 @@ fn draw_callout(
     gizmos.line(a, b, Color::WHITE);
     gizmos.sphere(a, CALLOUT_MARKER_RADIUS_M, Color::WHITE);
     gizmos.sphere(b, CALLOUT_MARKER_RADIUS_M, Color::WHITE);
+}
+
+fn draw_cross_family_hit_beacons(
+    pair_view: &CoilPairView,
+    coils: &CoilSet,
+    camera: Option<&GlobalTransform>,
+    gizmos: &mut Gizmos<AidGizmos>,
+) {
+    for row in pair_view
+        .rows()
+        .iter()
+        .filter(|row| row.cross_type && row.severity == CoilPairSeverity::Hit)
+    {
+        draw_pair_hit_beacon(row, coils, camera, gizmos);
+    }
+}
+
+fn draw_pair_hit_beacon(
+    row: &CoilPairRow,
+    coils: &CoilSet,
+    camera: Option<&GlobalTransform>,
+    gizmos: &mut Gizmos<AidGizmos>,
+) {
+    let Some([a, b]) = pair_callout_points(row, coils) else {
+        return;
+    };
+    let rot = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    let a = rot * a;
+    let b = rot * b;
+    draw_overlap_beacon(gizmos, (a + b) * 0.5, camera, gap_ramp_color(row.gap_mm));
 }
 
 fn draw_pair_callout(
