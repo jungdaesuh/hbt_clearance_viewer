@@ -21,13 +21,17 @@ an unchanged world bounding box. This is the structural guard that makes a dropp
 regression impossible.
 
   uv run tools/build_hbt_assembly.py [--tol-mm 0.3] [--ang-rad 0.2] [--out <path>]
+  uv run tools/build_hbt_assembly.py --part-tol remc_end_flange:0.2:0.1 --out <path>
+  uv run tools/build_hbt_assembly.py --split-node-solids remc_end_flange --out <path>
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 import tempfile
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import trimesh
@@ -120,6 +124,88 @@ def tessellate_step_metres(step_path: Path, n_solids: int,
     return mesh
 
 
+def _load_stl_mesh(stl: Path, step_name: str) -> trimesh.Trimesh:
+    mesh = trimesh.load(str(stl), force="mesh")
+    if mesh.is_empty or len(mesh.faces) == 0:
+        raise SystemExit(f"{step_name}: tessellation produced no triangles")
+    return mesh
+
+
+def _validate_span_mm(
+    *,
+    step_name: str,
+    span_mm: np.ndarray,
+    expected_span_mm: tuple[float, float, float],
+) -> None:
+    expected = np.asarray(expected_span_mm)
+    if not np.allclose(span_mm, expected, rtol=SPAN_REL_TOL, atol=SPAN_ABS_TOL_MM):
+        raise SystemExit(
+            f"{step_name}: full-shape span {tuple(round(float(v),1) for v in span_mm)} mm "
+            f"!= expected {expected_span_mm} mm (rtol {SPAN_REL_TOL}); a solid was dropped or "
+            f"the unit is wrong"
+        )
+
+
+def tessellate_step_solid_meshes_metres(step_path: Path, n_solids: int,
+                                        expected_span_mm: tuple[float, float, float],
+                                        tol_mm: float, ang_rad: float,
+                                        tmp: Path) -> list[trimesh.Trimesh]:
+    shape = import_step(str(step_path))
+    solids = list(shape.solids())
+    if n_solids > 0 and len(solids) != n_solids:
+        raise SystemExit(
+            f"{step_path.name}: expected {n_solids} solids, B-rep has {len(solids)} "
+            f"— STEP changed or the wrong file; refusing to write a partial node"
+        )
+    meshes: list[trimesh.Trimesh] = []
+    for index, solid in enumerate(solids):
+        stl = tmp / f"{step_path.stem}_{index:03d}.stl"
+        export_stl(solid, str(stl), tolerance=tol_mm, angular_tolerance=ang_rad)
+        meshes.append(_load_stl_mesh(stl, f"{step_path.name} solid {index}"))
+    if not meshes:
+        raise SystemExit(f"{step_path.name}: split-solid tessellation found no solids")
+    aggregate = trimesh.util.concatenate(meshes)
+    _validate_span_mm(
+        step_name=step_path.name,
+        span_mm=aggregate.extents,
+        expected_span_mm=expected_span_mm,
+    )
+    for mesh in meshes:
+        mesh.apply_scale(MM_TO_M)
+    return meshes
+
+
+def parse_part_tolerance_overrides(values: Sequence[str]) -> dict[str, tuple[float, float]]:
+    overrides: dict[str, tuple[float, float]] = {}
+    for value in values:
+        parts = value.split(":")
+        if len(parts) != 3:
+            raise SystemExit(
+                "--part-tol entries must be formatted as NODE:TOL_MM:ANG_RAD"
+            )
+        node, tol_text, ang_text = parts
+        if node not in PARTS:
+            raise SystemExit(f"--part-tol references unknown node {node!r}")
+        tol_mm = float(tol_text)
+        ang_rad = float(ang_text)
+        if not math.isfinite(tol_mm) or tol_mm <= 0.0:
+            raise SystemExit(f"--part-tol {node!r} tolerance must be finite and > 0")
+        if not math.isfinite(ang_rad) or ang_rad <= 0.0:
+            raise SystemExit(
+                f"--part-tol {node!r} angular tolerance must be finite and > 0"
+            )
+        overrides[node] = (tol_mm, ang_rad)
+    return overrides
+
+
+def parse_split_node_solids(values: Sequence[str]) -> set[str]:
+    nodes = set(values)
+    unknown = sorted(nodes - set(PARTS))
+    if unknown:
+        raise SystemExit(f"--split-node-solids references unknown nodes {unknown}")
+    return nodes
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     # Defaults ARE the canonical/committed tessellation (sub-0.4 mm chord, 6.4 MB GLB,
@@ -127,9 +213,34 @@ def main() -> None:
     # asset, so these must not drift from what was committed.
     parser.add_argument("--tol-mm", type=float, default=0.5, help="linear chord tolerance (mm)")
     parser.add_argument("--ang-rad", type=float, default=0.3, help="angular tolerance (rad)")
+    parser.add_argument(
+        "--part-tol",
+        action="append",
+        default=[],
+        metavar="NODE:TOL_MM:ANG_RAD",
+        help=(
+            "Override one STEP node tessellation tolerance, layered over the "
+            "canonical PART_TOL_OVERRIDE table. Repeat for multiple nodes."
+        ),
+    )
+    parser.add_argument(
+        "--split-node-solids",
+        action="append",
+        default=[],
+        metavar="NODE",
+        help=(
+            "Emit each B-rep solid from a STEP node as NODE__solid_###. "
+            "Useful for SDF builds that need component-union signing."
+        ),
+    )
     parser.add_argument("--src", type=Path, default=DEFAULT_OUT, help="existing GLB (carry-over source)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
+    part_tol_override = {
+        **PART_TOL_OVERRIDE,
+        **parse_part_tolerance_overrides(args.part_tol),
+    }
+    split_node_solids = parse_split_node_solids(args.split_node_solids)
 
     old = trimesh.load(args.src, force="scene")
     before = node_world_bounds(old)
@@ -143,14 +254,26 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         for node, (step_name, n_solids, span_mm) in PARTS.items():
-            tol, ang = PART_TOL_OVERRIDE.get(node, (args.tol_mm, args.ang_rad))
-            mesh = tessellate_step_metres(STEP_DIR / step_name, n_solids, span_mm,
-                                          tol, ang, tmp)
-            b = mesh.bounds
-            print(f"  [STEP] {node:24s} solids={n_solids:>3d} tris={len(mesh.faces):>6d} "
-                  f"span_m=({(b[1]-b[0])[0]:.3f},{(b[1]-b[0])[1]:.3f},{(b[1]-b[0])[2]:.3f}) "
-                  f"wt={mesh.is_watertight} tol={tol}/{ang}")
-            new.add_geometry(mesh, node_name=node, geom_name=node)
+            tol, ang = part_tol_override.get(node, (args.tol_mm, args.ang_rad))
+            if node in split_node_solids:
+                solid_meshes = tessellate_step_solid_meshes_metres(
+                    STEP_DIR / step_name, n_solids, span_mm, tol, ang, tmp
+                )
+                for solid_index, mesh in enumerate(solid_meshes):
+                    split_node = f"{node}__solid_{solid_index:03d}"
+                    b = mesh.bounds
+                    print(f"  [STEP] {split_node:24s} solids=  1 tris={len(mesh.faces):>6d} "
+                          f"span_m=({(b[1]-b[0])[0]:.3f},{(b[1]-b[0])[1]:.3f},{(b[1]-b[0])[2]:.3f}) "
+                          f"wt={mesh.is_watertight} tol={tol}/{ang}")
+                    new.add_geometry(mesh, node_name=split_node, geom_name=split_node)
+            else:
+                mesh = tessellate_step_metres(STEP_DIR / step_name, n_solids, span_mm,
+                                              tol, ang, tmp)
+                b = mesh.bounds
+                print(f"  [STEP] {node:24s} solids={n_solids:>3d} tris={len(mesh.faces):>6d} "
+                      f"span_m=({(b[1]-b[0])[0]:.3f},{(b[1]-b[0])[1]:.3f},{(b[1]-b[0])[2]:.3f}) "
+                      f"wt={mesh.is_watertight} tol={tol}/{ang}")
+                new.add_geometry(mesh, node_name=node, geom_name=node)
 
         # Context nodes with no STEP source: carry over verbatim (baked transform).
         for node in CARRY_OVER:
@@ -164,7 +287,13 @@ def main() -> None:
 
     # Fail-closed re-verification on the written file.
     check = node_world_bounds(trimesh.load(args.out, force="scene"))
-    expected_nodes = set(PARTS) | set(CARRY_OVER)
+    expected_step_nodes = set(PARTS) - split_node_solids
+    for node in split_node_solids:
+        expected_step_nodes.update(
+            f"{node}__solid_{index:03d}"
+            for index in range(PARTS[node][1])
+        )
+    expected_nodes = expected_step_nodes | set(CARRY_OVER)
     missing = expected_nodes - set(check)
     extra = set(check) - expected_nodes
     if missing or extra:
