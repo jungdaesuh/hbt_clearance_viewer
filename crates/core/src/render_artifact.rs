@@ -1,10 +1,12 @@
-//! Viewer-owned render artifact for preconverted Boozer-surface outputs.
+//! Viewer-owned render artifact for preconverted surface/design outputs.
 //!
-//! The clearance viewer intentionally does not interpret Simsopt `SIMSON` JSON.
-//! Raw BoozerSurface files are domain artifacts with Python-side contracts,
-//! compatibility loaders, and lineage rules. This module only accepts the small,
-//! stable JSON shape emitted by an external converter: metre-frame centerlines,
-//! optional prebuilt display meshes, and source provenance.
+//! The clearance viewer intentionally keeps domain-specific formats behind a
+//! stable JSON boundary. Raw BoozerSurface files are domain artifacts with
+//! Python-side contracts, compatibility loaders, and lineage rules; EQDSK files
+//! are equilibrium artifacts with a separate LCFS extraction contract. This
+//! module accepts only the small viewer-owned shape emitted by converters:
+//! metre-frame centerlines, optional display meshes, optional flux-surface
+//! meshes, and source provenance.
 
 use crate::{Coil, CoilSet, Mesh, Params, Point};
 use serde::{Deserialize, Serialize};
@@ -18,8 +20,11 @@ pub const ARTIFACT_TYPE: &str = "hbt_clearance_boozer_render_artifact";
 pub const SCHEMA_VERSION: u32 = 1;
 /// Only metre-frame Simsopt XYZ coordinates are accepted.
 pub const COORDINATE_FRAME: &str = "simsopt_xyz_m";
+const EQDSK_CONTRACT_FAMILY: &str = "hbt_ep_eqdsk_equilibrium";
+const EQDSK_SOURCE_OBJECT_CLASS: &str = "EQDSKLCFS";
+const EQDSK_CONVERSION_MODE: &str = "flux_surface_only";
 
-/// Parsed, validated Boozer render artifact.
+/// Parsed, validated viewer render artifact.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct BoozerRenderArtifact {
     pub artifact_type: String,
@@ -93,7 +98,7 @@ impl BoozerRenderArtifact {
     }
 }
 
-/// Provenance and contract summary from the external converter.
+/// Provenance and contract summary from the producer/converter.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct BoozerRenderSource {
     pub display_name: String,
@@ -157,8 +162,11 @@ impl RenderedMesh {
     }
 }
 
-/// Tessellated flux surface, sampled from a raw Simsopt
-/// `SurfaceXYZTensorFourier` in metre-frame coordinates.
+/// Tessellated flux surface in metre-frame coordinates.
+///
+/// The producer may be a raw Simsopt tensor-Fourier surface, a Boozer wrapper, or
+/// an EQDSK LCFS converter. The mesh contract is intentionally only positions,
+/// triangle indices, and an optional volume label.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct FluxSurfaceMesh {
     pub id: String,
@@ -331,6 +339,7 @@ fn validate_artifact(artifact: &BoozerRenderArtifact) -> Result<(), RenderArtifa
         ));
     }
     validate_source(&artifact.source)?;
+    validate_eqdsk_lcfs_contract(artifact)?;
     validate_winding(artifact.winding_surface)?;
     validate_hardware_contract(artifact.hardware_contract.as_ref())?;
     validate_optional_current("tf_current_kA", artifact.tf_current_ka)?;
@@ -357,7 +366,10 @@ fn validate_source(source: &BoozerRenderSource) -> Result<(), RenderArtifactErro
     }
     if !matches!(
         source.contract_family.as_str(),
-        "simsopt_surrogate_vacuum" | "simsopt_surrogate_finite_i" | "baseline_original_vacuum"
+        "simsopt_surrogate_vacuum"
+            | "simsopt_surrogate_finite_i"
+            | "baseline_original_vacuum"
+            | EQDSK_CONTRACT_FAMILY
     ) {
         return Err(RenderArtifactError::InvalidSource(format!(
             "unsupported contract_family '{}'",
@@ -382,6 +394,56 @@ fn validate_source(source: &BoozerRenderSource) -> Result<(), RenderArtifactErro
         )));
     }
     Ok(())
+}
+
+fn validate_eqdsk_lcfs_contract(
+    artifact: &BoozerRenderArtifact,
+) -> Result<(), RenderArtifactError> {
+    if artifact.source.contract_family != EQDSK_CONTRACT_FAMILY {
+        return Ok(());
+    }
+    if artifact.source.source_object_class != EQDSK_SOURCE_OBJECT_CLASS {
+        return Err(RenderArtifactError::InvalidSource(format!(
+            "{EQDSK_CONTRACT_FAMILY} artifacts must use source_object_class '{EQDSK_SOURCE_OBJECT_CLASS}'"
+        )));
+    }
+    if artifact.source.conversion_mode != EQDSK_CONVERSION_MODE {
+        return Err(RenderArtifactError::InvalidSource(format!(
+            "{EQDSK_CONTRACT_FAMILY} artifacts must use conversion_mode '{EQDSK_CONVERSION_MODE}'"
+        )));
+    }
+    if artifact.source.vacuum_lineage_ok
+        || artifact.source.finite_current_lineage_ok
+        || artifact.source.promotion_eligible
+    {
+        return Err(RenderArtifactError::InvalidSource(format!(
+            "{EQDSK_CONTRACT_FAMILY} artifacts must not claim Boozer lineage or promotion eligibility"
+        )));
+    }
+    if !artifact.coils.is_empty() {
+        return Err(RenderArtifactError::InvalidSource(format!(
+            "{EQDSK_CONTRACT_FAMILY} artifacts must not contain coils"
+        )));
+    }
+    if !artifact.generated_meshes.is_empty() {
+        return Err(RenderArtifactError::InvalidSource(format!(
+            "{EQDSK_CONTRACT_FAMILY} artifacts must not contain generated meshes"
+        )));
+    }
+    if artifact.flux_surfaces.len() != 1 {
+        return Err(RenderArtifactError::InvalidSource(format!(
+            "{EQDSK_CONTRACT_FAMILY} artifacts must contain exactly one LCFS flux surface"
+        )));
+    }
+    match artifact.flux_surfaces[0].volume_label {
+        Some(label) if label.is_finite() && label > 0.0 => Ok(()),
+        Some(_) => Err(RenderArtifactError::InvalidFluxSurface(
+            "EQDSK LCFS volume_label must be positive and finite".to_string(),
+        )),
+        None => Err(RenderArtifactError::InvalidFluxSurface(
+            "EQDSK LCFS volume_label is required".to_string(),
+        )),
+    }
 }
 
 fn validate_winding(winding: Option<WindingSurface>) -> Result<(), RenderArtifactError> {
