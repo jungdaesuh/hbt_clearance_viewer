@@ -78,6 +78,20 @@ const FAMILY_GLYPH_CAP_HALF_M: f32 = 0.011;
 const OVERLAP_BEACON_RADIUS_M: f32 = 0.035;
 const OVERLAP_BEACON_LIFT_M: f32 = 0.050;
 
+/// Vivid red for the per-hit cross-family beacons, deliberately brighter and more
+/// saturated than the muted Okabe-Ito vermillion `Severity::Hit` tint. The recolour
+/// alone washes out against the orange-heavy machine scene (REMC, the warm pair
+/// palette), so the beacon needs a colour that pops rather than blends.
+const HIT_MARKER_COLOR: Color = Color::srgb(1.0, 0.16, 0.10);
+/// Camera-facing ring radius (m) of a cross-family hit beacon.
+const HIT_MARKER_RADIUS_M: f32 = 0.045;
+/// Ring tessellation of a hit beacon — enough segments to read as a circle, not a
+/// polygon, at typical zoom.
+const HIT_MARKER_RING_SEGMENTS: usize = 28;
+/// How far (m) a hit beacon floats off the contact toward the camera, so it reads
+/// through the translucent vessel instead of z-fighting the coil surfaces it marks.
+const HIT_MARKER_LIFT_M: f32 = 0.045;
+
 // --- Run conditions ---------------------------------------------------------
 //
 // `rebuild_coils` spawns through `Commands`, so the new entities only exist after
@@ -618,7 +632,7 @@ fn draw_cross_family_hit_beacons(
     for row in pair_view
         .rows()
         .iter()
-        .filter(|row| row.cross_type && row.severity == CoilPairSeverity::Hit)
+        .filter(|row| is_cross_family_hit(row))
     {
         draw_pair_hit_beacon(row, coils, camera, gizmos);
     }
@@ -636,7 +650,7 @@ fn draw_pair_hit_beacon(
     let rot = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
     let a = rot * a;
     let b = rot * b;
-    draw_overlap_beacon(gizmos, (a + b) * 0.5, camera, gap_ramp_color(row.gap_mm));
+    draw_hit_marker(gizmos, (a + b) * 0.5, camera);
 }
 
 fn draw_pair_callout(
@@ -652,7 +666,7 @@ fn draw_pair_callout(
     let a = rot * a;
     let b = rot * b;
     draw_pair_bridge(gizmos, row.cross_type, row.gap_mm, a, b, camera);
-    if row.severity == CoilPairSeverity::Hit && row.witness.is_none() {
+    if draws_pair_overlap_beacon(row) {
         draw_overlap_beacon(gizmos, (a + b) * 0.5, camera, gap_ramp_color(row.gap_mm));
     }
     if let Some(camera) = camera {
@@ -696,6 +710,41 @@ fn draw_overlap_beacon(
 
 fn overlap_beacon_center(center: Vec3, camera_translation: Vec3) -> Vec3 {
     center + (camera_translation - center).normalize_or_zero() * OVERLAP_BEACON_LIFT_M
+}
+
+/// Whether a pair row earns an explicit cross-family hit beacon: a banana↔umbilic
+/// (cross-type) pair whose as-built envelopes actually overlap. Intra-family hits and
+/// cross-family near-misses are intentionally excluded — they keep the existing
+/// pair-colour / callout treatment.
+fn is_cross_family_hit(row: &CoilPairRow) -> bool {
+    row.cross_type && row.severity == CoilPairSeverity::Hit
+}
+
+fn draws_pair_overlap_beacon(row: &CoilPairRow) -> bool {
+    row.severity == CoilPairSeverity::Hit && row.witness.is_none() && !is_cross_family_hit(row)
+}
+
+/// Draw one cross-family hit beacon: a camera-facing ring + crosshair at `center`,
+/// floated toward the camera so it does not z-fight the coils. Falls back to a world
+/// sphere when no camera is available (headless / pre-camera frames).
+fn draw_hit_marker(gizmos: &mut Gizmos<AidGizmos>, center: Vec3, camera: Option<&GlobalTransform>) {
+    let Some(camera) = camera else {
+        gizmos.sphere(center, HIT_MARKER_RADIUS_M, HIT_MARKER_COLOR);
+        return;
+    };
+    let center = center + (camera.translation() - center).normalize_or_zero() * HIT_MARKER_LIFT_M;
+    let right = camera.right().as_vec3() * HIT_MARKER_RADIUS_M;
+    let up = camera.up().as_vec3() * HIT_MARKER_RADIUS_M;
+
+    let mut prev = center + right;
+    for segment in 1..=HIT_MARKER_RING_SEGMENTS {
+        let theta = segment as f32 / HIT_MARKER_RING_SEGMENTS as f32 * std::f32::consts::TAU;
+        let next = center + right * theta.cos() + up * theta.sin();
+        gizmos.line(prev, next, HIT_MARKER_COLOR);
+        prev = next;
+    }
+    gizmos.line(center - right, center + right, HIT_MARKER_COLOR);
+    gizmos.line(center - up, center + up, HIT_MARKER_COLOR);
 }
 
 fn pair_callout_points(row: &CoilPairRow, coils: &CoilSet) -> Option<[Vec3; 2]> {
@@ -815,7 +864,7 @@ fn point_to_vec3_f32(p: [f32; 3]) -> Vec3 {
 mod tests {
     use super::*;
     use crate::state::Group;
-    use hbt_clearance_core::{Contact, Frame, PairContact};
+    use hbt_clearance_core::{Contact, Frame, PairContact, Witness};
 
     const SAMPLE_CSV: &str = include_str!("../../../assets/sample_coils.csv");
 
@@ -1007,6 +1056,64 @@ mod tests {
         let lifted = overlap_beacon_center(center, camera);
 
         assert_eq!(lifted, Vec3::new(1.0, 2.0, 3.0 + OVERLAP_BEACON_LIFT_M));
+    }
+
+    #[test]
+    fn cross_family_hit_beacons_select_only_cross_type_overlaps() {
+        let row = |cross_type, severity, witness| CoilPairRow {
+            a: "banana".to_string(),
+            b: "umbilic".to_string(),
+            family_a: CoilFamily::Banana,
+            family_b: CoilFamily::Umbilic,
+            pair_family: hbt_clearance_core::CoilPairFamily::CrossType,
+            cross_type,
+            severity,
+            gap_mm: if severity == CoilPairSeverity::Hit {
+                0.0
+            } else {
+                3.0
+            },
+            overlapping: severity == CoilPairSeverity::Hit,
+            witness,
+        };
+
+        // The banana↔umbilic overlap is the only row that earns a beacon.
+        let cross_hit = row(true, CoilPairSeverity::Hit, None);
+        assert!(is_cross_family_hit(&cross_hit));
+        assert!(
+            !draws_pair_overlap_beacon(&cross_hit),
+            "cross-family hits use the explicit red marker, not the focused-pair overlap diamond"
+        );
+        // A cross-family near-miss keeps the callout/colour treatment, no beacon.
+        assert!(!is_cross_family_hit(&row(
+            true,
+            CoilPairSeverity::Near,
+            None
+        )));
+        // An intra-family overlap is out of scope for the cross-family indicator.
+        let same_family_hit = row(false, CoilPairSeverity::Hit, None);
+        assert!(!is_cross_family_hit(&same_family_hit));
+        assert!(
+            draws_pair_overlap_beacon(&same_family_hit),
+            "non-cross-family overlap callouts keep the existing overlap diamond"
+        );
+        let witness_hit = row(
+            false,
+            CoilPairSeverity::Hit,
+            Some(Witness {
+                on_a: [0.0, 0.0, 0.0],
+                on_b: [0.0, 0.0, 0.0],
+            }),
+        );
+        assert!(
+            !draws_pair_overlap_beacon(&witness_hit),
+            "rows with surface witnesses already draw an explicit pair bridge"
+        );
+        assert!(!is_cross_family_hit(&row(
+            true,
+            CoilPairSeverity::Clear,
+            None
+        )));
     }
 
     #[test]
