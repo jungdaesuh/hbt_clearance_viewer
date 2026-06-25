@@ -12,7 +12,10 @@ plus a byte-for-byte carry-over of the few context nodes that have no STEP sourc
 For each STEP-sourced node the whole B-rep shape is tessellated (``export_stl`` covers
 **all** solids/faces — it cannot selectively drop a solid the way the Fusion export did),
 scaled mm -> m (the registration contract: STEP-mm/1000 coincides with the viewer frame,
-no rigid transform), and added under its canonical node name.
+no rigid transform), and added under its canonical node name. When
+``--split-node-solids`` is requested, each selected node is emitted as
+``NODE__solid_###`` children that together replace the canonical node in the output
+and expected-node coverage check.
 
 Fails closed: refuses to write unless, per STEP-sourced node, the imported solid count
 matches the expected count AND the tessellated world span matches the full STEP bbox
