@@ -1,4 +1,9 @@
 /target
+/dist
+.DS_Store
+.pytest_cache/
+__pycache__/
+*.py[cod]
 
 # Bevy app's bundled machine mesh is staged from the canonical source by
 # crates/app/build.rs — a build artifact, not a second source of truth.
