@@ -31,7 +31,7 @@ use crate::state::{
 };
 
 /// Spawns the coil tubes + frames under `MachineRoot`, keeps their visibility and
-/// colour in sync with `ViewMode`/`ColorMode`, and draws the worst-pair callout.
+/// colour in sync with `ViewMode`/`ColorMode`, and draws the active pair callout.
 pub struct CoilsPlugin;
 
 impl Plugin for CoilsPlugin {

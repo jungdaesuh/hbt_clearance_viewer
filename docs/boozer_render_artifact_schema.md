@@ -79,7 +79,7 @@ conversion on the render/update thread. Generate the HBT-EP LCFS artifact first:
 cd /Users/suhjungdae/code/columbia/CAD/banana_coils/hbt_clearance_viewer
 python3 tools/eqdsk_lcfs_to_viewer_artifact.py \
   "/Users/suhjungdae/Downloads/HBT_105995_06 (1).eqdsk" \
-  -o hbt_105995_06_lcfs.viewer.json \
+  -o "/Users/suhjungdae/Downloads/HBT_105995_06 (1).viewer.json" \
   --overwrite
 ```
 
