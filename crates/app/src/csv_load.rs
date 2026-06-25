@@ -3,7 +3,7 @@
 //! Ports the HTML viewer's two CSV ingest paths onto the Bevy spine and extends
 //! them to viewer-owned Boozer render artifacts:
 //!
-//! 1. **Drag-drop** a `.csv` or viewer artifact `.json` onto the window
+//! 1. **Drag-drop** a `.csv`, `.eqdsk`, or viewer artifact `.json` onto the window
 //!    (`FileDragAndDrop::DroppedFile`). Native only — on web Bevy's drag-drop
 //!    event carries no file bytes, so the canvas drop path is deferred; the rfd
 //!    button is the web load path.
@@ -17,11 +17,12 @@
 //! path (`parse_coil_csv` → `Params::apply_meta` → swap `AppParams` + `Coils`);
 //! JSON can be the stable viewer artifact parsed by [`parse_boozer_render_artifact`]
 //! or, on native builds, raw Simsopt `SIMSON`/`BoozerSurface`/surface JSON decoded
-//! into a viewer-owned artifact. Native loads still prefer a same-directory
-//! `<raw-stem>.viewer.json` sidecar when present.
+//! into a viewer-owned artifact. Native raw Simsopt loads decode in-process first
+//! and use a same-directory `<raw-stem>.viewer.json` sidecar as fallback; native
+//! EQDSK loads require that sidecar because EQDSK conversion lives outside the app.
 //!
-//! **Cross-platform file acquisition** is the only thing that differs between
-//! native and web, and it is the only target-cfg in the crate:
+//! **Cross-platform file acquisition** is the usual thing that differs between
+//! native and web:
 //! - Native (`#[cfg(not(target_arch = "wasm32"))]`): drag-drop reads the dropped
 //!   `path_buf` directly; the button spawns a Bevy IO task that drives
 //!   [`rfd::AsyncFileDialog`].
@@ -29,11 +30,13 @@
 //!   (`wasm_bindgen_futures::spawn_local`) that drives [`rfd::AsyncFileDialog`].
 //!   Both dialog paths send decoded design text back into the Bevy world over an
 //!   `mpsc` channel; a polling system drains it and calls the *same*
-//!   [`load_design_text`]. Acquisition diverges; the load pipeline does not.
+//!   [`load_design_text`]. Acquisition diverges; raw EQDSK handling is also
+//!   target-specific because native can resolve a sidecar path while web can only
+//!   load preconverted `.viewer.json` bytes.
 //!
 //! Design text and the on-disk file are external input, so every failure on that
-//! boundary is surfaced loudly rather than swallowed: a bad drop, unreadable
-//! file, raw Simsopt JSON, or invalid artifact leaves the current dataset
+//! boundary is surfaced loudly rather than swallowed: a bad drop, unreadable file,
+//! unsupported raw Simsopt JSON, or invalid artifact leaves the current dataset
 //! untouched and records why in [`DesignLoadStatus`].
 
 use bevy::ecs::system::SystemParam;
@@ -198,6 +201,10 @@ impl LoadedDesignChannel {
 enum DesignFileKind {
     Csv,
     RenderArtifactJson,
+    /// A raw EQDSK equilibrium file. Native builds resolve an already-generated
+    /// `<stem>.viewer.json` sidecar; web builds reject it with an explicit
+    /// preconversion-required message rather than falling through to the CSV parser.
+    Eqdsk,
 }
 
 /// `L` opens the load dialog, mirroring the HTML viewer's keyboard shortcut.
@@ -436,9 +443,10 @@ async fn load_file_from_dialog(
 
 fn design_file_dialog() -> rfd::AsyncFileDialog {
     rfd::AsyncFileDialog::new()
-        .add_filter("Design files", &["csv", "json"])
+        .add_filter("Design files", &["csv", "json", "eqdsk"])
         .add_filter("Coil CSV", &["csv"])
         .add_filter("Viewer artifact JSON", &["json"])
+        .add_filter("EQDSK equilibrium", &["eqdsk"])
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -502,6 +510,7 @@ fn load_design_text(
         DesignFileKind::RenderArtifactJson => {
             load_render_artifact(source_name, source_path, text, load)
         }
+        DesignFileKind::Eqdsk => load_eqdsk_lcfs(source_name, source_path, load),
     }
 }
 
@@ -615,6 +624,31 @@ fn load_render_artifact(
             &mut load.load_status,
         ),
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_eqdsk_lcfs(source_name: &str, source_path: Option<&Path>, load: &mut DesignLoadParams) {
+    let Some(path) = source_path else {
+        reject_load(
+            &format!("EQDSK load rejected for '{source_name}': no source path available"),
+            &mut load.load_status,
+        );
+        return;
+    };
+    match load_eqdsk_sidecar(path, load) {
+        Ok(()) => {}
+        Err(message) => reject_load(&message, &mut load.load_status),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_eqdsk_lcfs(source_name: &str, _source_path: Option<&Path>, load: &mut DesignLoadParams) {
+    reject_load(
+        &format!(
+            "EQDSK load rejected for '{source_name}': raw EQDSK needs a native sidecar path; convert to .viewer.json and load that artifact"
+        ),
+        &mut load.load_status,
+    );
 }
 
 fn apply_render_artifact(
@@ -827,6 +861,29 @@ fn raw_simsopt_sidecar_missing_message(raw_path: &Path, sidecar_path: &Path) -> 
     )
 }
 
+/// Load a raw EQDSK equilibrium through an already-generated LCFS viewer sidecar.
+/// This makes `.eqdsk` an explicit file type without running conversion work on the
+/// Bevy schedule thread: if `<stem>.viewer.json` exists, load it; otherwise return a
+/// conversion-required error and leave the current scene untouched.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_eqdsk_sidecar(eqdsk_path: &Path, load: &mut DesignLoadParams) -> Result<(), String> {
+    let sidecar_path = viewer_sidecar_path(eqdsk_path);
+    if sidecar_path.exists() {
+        return load_existing_viewer_sidecar(eqdsk_path, &sidecar_path, load);
+    }
+
+    Err(eqdsk_sidecar_missing_message(eqdsk_path, &sidecar_path))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn eqdsk_sidecar_missing_message(eqdsk_path: &Path, sidecar_path: &Path) -> String {
+    format!(
+        "EQDSK load rejected for '{}': EQDSK must be converted to viewer sidecar '{}' first; run tools/eqdsk_lcfs_to_viewer_artifact.py, then drop the raw file again or drop the sidecar; keeping current coils",
+        source_name_for_path(eqdsk_path),
+        source_name_for_path(sidecar_path)
+    )
+}
+
 // ── Self-heal converter: `banana_opt.viewer_export` invocation (native only) ──
 //
 // These mirror `autoresearch/scripts/audit_hardware_contacts.py`
@@ -1032,7 +1089,10 @@ fn spawn_flux_surfaces(
         .map_err(|_| "could not attach flux surfaces: MachineRoot missing".to_string())?;
     for (surface_index, surface) in artifact.flux_surfaces.iter().enumerate() {
         let handle = meshes.add(to_bevy_mesh(surface.to_geom_mesh()));
-        let material = materials.add(flux_surface_material(0.34));
+        let material = materials.add(flux_surface_material(
+            0.34,
+            &artifact.source.contract_family,
+        ));
         let entity = commands
             .spawn((
                 Mesh3d(handle),
@@ -1055,9 +1115,9 @@ fn spawn_flux_surfaces(
     Ok(())
 }
 
-fn flux_surface_material(opacity: f32) -> ClipMaterial {
+fn flux_surface_material(opacity: f32, source_family: &str) -> ClipMaterial {
     clip_material(StandardMaterial {
-        base_color: Color::srgb_u8(0x58, 0xd6, 0xa2).with_alpha(opacity),
+        base_color: flux_surface_color(source_family).with_alpha(opacity),
         metallic: 0.08,
         perceptual_roughness: 0.42,
         alpha_mode: AlphaMode::Blend,
@@ -1065,6 +1125,13 @@ fn flux_surface_material(opacity: f32) -> ClipMaterial {
         cull_mode: None,
         ..default()
     })
+}
+
+fn flux_surface_color(source_family: &str) -> Color {
+    match source_family {
+        "hbt_ep_eqdsk_equilibrium" => Color::srgb_u8(0x00, 0x72, 0xB2),
+        _ => Color::srgb_u8(0x58, 0xd6, 0xa2),
+    }
 }
 
 fn clear_generated_meshes(commands: &mut Commands, generated: &mut DynamicGeneratedCoils) {
@@ -1218,8 +1285,9 @@ fn sync_flux_surface_materials(
 /// through the normal [`load_design_text`] ingest path, then marked hidden if it was
 /// hidden when saved. Sources that have moved or been deleted are skipped and pruned
 /// from the manifest; a design whose load is rejected is likewise dropped. The replay
-/// is synchronous on the boot frame: these inputs decode in-process (or resolve an
-/// already-present sidecar), so it adds milliseconds, not the converter's timeout.
+/// is synchronous on the boot frame. Viewer artifacts and sidecar-backed EQDSK
+/// loads decode in-process; raw Simsopt fallback may invoke its bounded
+/// `viewer_export` self-heal path.
 #[cfg(not(target_arch = "wasm32"))]
 fn restore_session(mut session: ResMut<SessionState>, mut load: DesignLoadParams) {
     if session.restored {
@@ -1421,6 +1489,9 @@ fn source_name_for_path(path: &std::path::Path) -> String {
 
 fn infer_file_kind(source_name: &str, text: &str) -> DesignFileKind {
     let lower = source_name.to_ascii_lowercase();
+    if lower.ends_with(".eqdsk") {
+        return DesignFileKind::Eqdsk;
+    }
     if lower.ends_with(".json") || text.trim_start().starts_with(['{', '[']) {
         DesignFileKind::RenderArtifactJson
     } else {
@@ -2026,6 +2097,147 @@ mod tests {
     }
 
     #[test]
+    fn dropped_eqdsk_lcfs_artifact_loads_surface_only_plasma_design() {
+        let artifact_path = write_temp_design(&eqdsk_lcfs_artifact_text());
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: artifact_path.clone(),
+        });
+        app.update();
+
+        let loaded_design = app.world().resource::<LoadedDesignInfo>();
+        assert_eq!(loaded_design.source_kind, "boozer_render_artifact");
+        assert_eq!(loaded_design.coil_count, 0);
+        assert_eq!(
+            loaded_design.contract_family.as_deref(),
+            Some("hbt_ep_eqdsk_equilibrium")
+        );
+        assert_eq!(
+            loaded_design.source_object_class.as_deref(),
+            Some("EQDSKLCFS")
+        );
+        assert_eq!(
+            loaded_design.conversion_mode.as_deref(),
+            Some("flux_surface_only")
+        );
+
+        let designs = &app.world().resource::<LoadedJsonDesigns>().designs;
+        assert_eq!(designs.len(), 1);
+        assert_eq!(designs[0].flux_surfaces.len(), 1);
+        assert_eq!(app.world().resource::<Coils>().0.len(), 0);
+        assert_eq!(
+            app.world()
+                .resource::<DynamicGeneratedCoils>()
+                .entities
+                .len(),
+            1
+        );
+
+        let surface_entity = app.world().resource::<DynamicGeneratedCoils>().entities[0].entity;
+        let material_handle = app
+            .world()
+            .entity(surface_entity)
+            .get::<MeshMaterial3d<ClipMaterial>>()
+            .expect("LCFS surface has a material")
+            .0
+            .clone();
+        let material = app
+            .world()
+            .resource::<Assets<ClipMaterial>>()
+            .get(&material_handle)
+            .expect("LCFS material exists");
+        assert_eq!(
+            material.base.base_color,
+            flux_surface_color("hbt_ep_eqdsk_equilibrium").with_alpha(0.34)
+        );
+
+        let load_status = app.world().resource::<DesignLoadStatus>();
+        assert_eq!(load_status.severity, DesignLoadSeverity::Info);
+
+        std::fs::remove_file(artifact_path).expect("EQDSK artifact fixture should be removable");
+    }
+
+    #[test]
+    fn dropped_eqdsk_loads_existing_viewer_sidecar() {
+        let eqdsk_path = write_temp_eqdsk("SYNTHETIC EQDSK 3 2\n");
+        let sidecar_path = viewer_sidecar_path(&eqdsk_path);
+        std::fs::write(&sidecar_path, eqdsk_lcfs_artifact_text())
+            .expect("temporary EQDSK sidecar fixture should be writable");
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: eqdsk_path.clone(),
+        });
+        app.update();
+
+        let loaded_design = app.world().resource::<LoadedDesignInfo>();
+        assert_eq!(
+            loaded_design.source_object_class.as_deref(),
+            Some("EQDSKLCFS")
+        );
+        assert_eq!(loaded_design.coil_count, 0);
+        let designs = &app.world().resource::<LoadedJsonDesigns>().designs;
+        assert_eq!(designs.len(), 1);
+        assert_eq!(
+            designs[0].source_path.as_deref(),
+            Some(eqdsk_path.as_path())
+        );
+        assert_eq!(designs[0].flux_surfaces.len(), 1);
+
+        let load_status = app.world().resource::<DesignLoadStatus>();
+        assert_eq!(load_status.severity, DesignLoadSeverity::Info);
+
+        std::fs::remove_file(eqdsk_path).expect("temporary EQDSK fixture should be removable");
+        std::fs::remove_file(sidecar_path).expect("temporary EQDSK sidecar should be removable");
+    }
+
+    #[test]
+    fn dropped_eqdsk_without_sidecar_reports_conversion_required_not_csv() {
+        let eqdsk_path = write_temp_eqdsk("SYNTHETIC EQDSK 3 2\n");
+        let sidecar_path = viewer_sidecar_path(&eqdsk_path);
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: eqdsk_path.clone(),
+        });
+        app.update();
+
+        let load_status = app.world().resource::<DesignLoadStatus>();
+        assert_eq!(load_status.severity, DesignLoadSeverity::Error);
+        let message = load_status
+            .message
+            .as_deref()
+            .expect("failed EQDSK load should explain the rejection");
+        assert!(
+            message.contains("EQDSK load rejected"),
+            "rejection should name the EQDSK route: {message}"
+        );
+        assert!(
+            message.contains("converted to viewer sidecar"),
+            "rejection should give the conversion-required remedy: {message}"
+        );
+        assert!(
+            !message.contains("CSV load rejected"),
+            "EQDSK must not fall through to the CSV parser: {message}"
+        );
+        assert!(app
+            .world()
+            .resource::<LoadedJsonDesigns>()
+            .designs
+            .is_empty());
+        assert!(!sidecar_path.exists());
+
+        std::fs::remove_file(eqdsk_path).expect("temporary EQDSK fixture should be removable");
+    }
+
+    #[test]
     fn dropped_bare_surface_batch_loads_as_one_nested_design() {
         let inner = write_temp_design(&bare_surface_json_text(1.0));
         let outer = write_temp_design(&bare_surface_json_text(1.3));
@@ -2333,6 +2545,18 @@ mod tests {
         std::fs::remove_file(artifact_path).expect("temporary drop fixture should be removable");
     }
 
+    #[test]
+    fn eqdsk_flux_surface_material_is_visually_distinct_from_simsopt_surfaces() {
+        let eqdsk = flux_surface_material(0.34, "hbt_ep_eqdsk_equilibrium");
+        let simsopt = flux_surface_material(0.34, "simsopt_surrogate_vacuum");
+
+        assert_ne!(eqdsk.base.base_color, simsopt.base.base_color);
+        assert!((eqdsk.base.base_color.alpha() - 0.34).abs() < 1e-6);
+        assert_eq!(eqdsk.base.alpha_mode, AlphaMode::Blend);
+        assert!(eqdsk.base.double_sided);
+        assert_eq!(eqdsk.base.cull_mode, None);
+    }
+
     /// The solid entity's current material base colour + emissive.
     fn solid_look(app: &App, entity: Entity) -> (Color, LinearRgba) {
         let handle = app
@@ -2358,6 +2582,17 @@ mod tests {
         path
     }
 
+    fn write_temp_eqdsk(text: &str) -> PathBuf {
+        let unique_id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "hbt_viewer_eqdsk_fixture_{}_{}.eqdsk",
+            std::process::id(),
+            unique_id
+        ));
+        std::fs::write(&path, text).expect("temporary EQDSK fixture should be writable");
+        path
+    }
+
     fn bare_surface_json_text(major_radius: f64) -> String {
         serde_json::json!({
             "simsopt_objs": {
@@ -2377,6 +2612,38 @@ mod tests {
                         }
                     }
                 }
+            }
+        })
+        .to_string()
+    }
+
+    fn eqdsk_lcfs_artifact_text() -> String {
+        serde_json::json!({
+            "artifact_type": "hbt_clearance_boozer_render_artifact",
+            "schema_version": 1,
+            "source": {
+                "display_name": "HBT_105995_06.eqdsk",
+                "source_sha256": "abc123",
+                "contract_family": "hbt_ep_eqdsk_equilibrium",
+                "source_object_class": "EQDSKLCFS",
+                "conversion_mode": "flux_surface_only",
+                "vacuum_lineage_ok": false,
+                "finite_current_lineage_ok": false,
+                "promotion_eligible": false
+            },
+            "units": "m",
+            "coordinate_frame": "simsopt_xyz_m",
+            "coils": [],
+            "flux_surfaces": [{
+                "id": "eqdsk_lcfs",
+                "volume_label": 0.425,
+                "positions": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                "indices": [0, 1, 2]
+            }],
+            "validation": {
+                "lcfs_boundary_points": 3,
+                "toroidal_segments": 1,
+                "pappus_volume_m3": 0.425
             }
         })
         .to_string()

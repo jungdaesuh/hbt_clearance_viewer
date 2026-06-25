@@ -128,6 +128,73 @@ fn surface_only_artifact_parses_without_coils() {
 }
 
 #[test]
+fn eqdsk_lcfs_surface_artifact_parses_without_boozer_provenance() {
+    let payload = eqdsk_lcfs_fixture_value();
+
+    let artifact = parse_boozer_render_artifact(&payload.to_string()).unwrap();
+
+    assert_eq!(artifact.source.contract_family, "hbt_ep_eqdsk_equilibrium");
+    assert_eq!(artifact.source.source_object_class, "EQDSKLCFS");
+    assert_eq!(artifact.source.conversion_mode, "flux_surface_only");
+    assert_eq!(artifact.coils.len(), 0);
+    assert_eq!(artifact.flux_surfaces.len(), 1);
+    assert_eq!(artifact.flux_surfaces[0].volume_label, Some(0.43));
+}
+
+#[test]
+fn eqdsk_lcfs_source_class_contract_is_enforced() {
+    let mut payload = eqdsk_lcfs_fixture_value();
+    payload["source"]["source_object_class"] = json!("SurfaceXYZTensorFourier");
+
+    let err = parse_boozer_render_artifact(&payload.to_string()).unwrap_err();
+
+    assert!(
+        matches!(err, RenderArtifactError::InvalidSource(message) if message.contains("EQDSKLCFS"))
+    );
+}
+
+#[test]
+fn eqdsk_lcfs_shape_contract_rejects_coil_payloads() {
+    let mut payload = eqdsk_lcfs_fixture_value();
+    payload["coils"] = json!([{
+        "id": "banana_001",
+        "points": [[1.0, 0.0, 0.0], [1.0, 0.1, 0.0]]
+    }]);
+
+    let err = parse_boozer_render_artifact(&payload.to_string()).unwrap_err();
+
+    assert!(
+        matches!(err, RenderArtifactError::InvalidSource(message) if message.contains("must not contain coils"))
+    );
+}
+
+#[test]
+fn eqdsk_lcfs_shape_contract_requires_one_positive_volume_surface() {
+    let mut multiple_surfaces = eqdsk_lcfs_fixture_value();
+    let surface = multiple_surfaces["flux_surfaces"][0].clone();
+    multiple_surfaces["flux_surfaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(surface);
+
+    let err = parse_boozer_render_artifact(&multiple_surfaces.to_string()).unwrap_err();
+    assert!(
+        matches!(err, RenderArtifactError::InvalidSource(message) if message.contains("exactly one LCFS"))
+    );
+
+    let mut missing_volume = eqdsk_lcfs_fixture_value();
+    missing_volume["flux_surfaces"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("volume_label");
+
+    let err = parse_boozer_render_artifact(&missing_volume.to_string()).unwrap_err();
+    assert!(
+        matches!(err, RenderArtifactError::InvalidFluxSurface(message) if message.contains("volume_label is required"))
+    );
+}
+
+#[test]
 fn malformed_flux_surface_is_rejected_as_flux_surface() {
     let mut payload = fixture_value();
     payload["source"]["conversion_mode"] = json!("centerline_with_flux_surfaces");
@@ -145,4 +212,35 @@ fn malformed_flux_surface_is_rejected_as_flux_surface() {
 
 fn fixture_value() -> Value {
     serde_json::from_str(FIXTURE).expect("fixture JSON should parse")
+}
+
+fn eqdsk_lcfs_fixture_value() -> Value {
+    json!({
+        "artifact_type": "hbt_clearance_boozer_render_artifact",
+        "schema_version": 1,
+        "source": {
+            "display_name": "HBT_105995_06.eqdsk",
+            "source_sha256": "abc123",
+            "contract_family": "hbt_ep_eqdsk_equilibrium",
+            "source_object_class": "EQDSKLCFS",
+            "conversion_mode": "flux_surface_only",
+            "vacuum_lineage_ok": false,
+            "finite_current_lineage_ok": false,
+            "promotion_eligible": false
+        },
+        "units": "m",
+        "coordinate_frame": "simsopt_xyz_m",
+        "coils": [],
+        "flux_surfaces": [{
+            "id": "eqdsk_lcfs",
+            "volume_label": 0.43,
+            "positions": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "indices": [0, 1, 2]
+        }],
+        "validation": {
+            "lcfs_boundary_points": 64,
+            "toroidal_segments": 192,
+            "pappus_volume_m3": 0.43
+        }
+    })
 }

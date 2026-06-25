@@ -42,7 +42,7 @@ use bevy_editor_cam::input::{
 };
 use bevy_editor_cam::prelude::*;
 
-use crate::state::{CoilTag, GroupTag, MachineMeshes};
+use crate::state::{CoilTag, FluxSurfaceTag, GroupTag, MachineMeshes};
 use crate::ui::PointerOverUi;
 
 /// Installs the `bevy_editor_cam` controller (minus its default input), the
@@ -118,7 +118,7 @@ const RESET_AZ_DEG: f32 = 35.0;
 const RESET_EL_DEG: f32 = 24.0;
 /// Fallback fitted bounding-sphere radius before any geometry has loaded (mirrors the
 /// old `Orbit::default` value so the very first frame is unchanged); replaced live by
-/// [`update_camera_fit`] once the machine + coil meshes exist.
+/// [`update_camera_fit`] once the machine + loaded-design meshes exist.
 const DEFAULT_FIT_RADIUS: f32 = 1.25;
 /// Floor for the fitted radius, so a degenerate/tiny bound can't frame the camera on
 /// top of the geometry.
@@ -168,10 +168,10 @@ impl Default for CameraFocus {
     }
 }
 
-/// The real fitted bounding sphere of the loaded machine + coil geometry, in the render
-/// frame. Recomputed by [`update_camera_fit`] from mesh AABBs once the GLB is ready;
-/// consumed by Reset/Focus so framing tracks the actual design instead of a hardcoded
-/// guess. Defaults to the pre-load fallback so startup framing is unchanged.
+/// The real fitted bounding sphere of the loaded machine plus design geometry, in the
+/// render frame. Recomputed by [`update_camera_fit`] from mesh AABBs once the GLB is
+/// ready; consumed by Reset/Focus so framing tracks the actual design instead of a
+/// hardcoded guess. Defaults to the pre-load fallback so startup framing is unchanged.
 #[derive(Resource, Debug, Clone, Copy)]
 pub struct CameraFit {
     /// Render-frame centre of the fitted bounding sphere.
@@ -670,20 +670,27 @@ fn wheel_notches(event: &MouseWheel) -> f32 {
     }
 }
 
-/// World-space-bounds query over the machine + coil meshes, aliased to satisfy clippy's
+/// World-space-bounds query over the machine, coil, and loaded flux-surface meshes,
+/// aliased to satisfy clippy's
 /// `type_complexity` lint (the codebase convention for multi-filter queries).
-type FitBounds<'w, 's> =
-    Query<'w, 's, (&'static Aabb, &'static GlobalTransform), Or<(With<GroupTag>, With<CoilTag>)>>;
+type FitBounds<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Aabb, &'static GlobalTransform),
+    Or<(With<GroupTag>, With<CoilTag>, With<FluxSurfaceTag>)>,
+>;
 
-/// Recompute [`CameraFit`] from the real machine + coil mesh bounds, and reframe the
-/// camera **once** when the geometry first becomes available (the HTML `fitCamera` on
-/// load). Runs in `Last` so the mesh `Aabb`s / `GlobalTransform`s are current. Cheap:
-/// only recomputes while still un-fitted or when the geometry actually changes (machine
-/// load, coil rebuild), and the `framed` latch keeps the reframe a one-shot — toggling a
-/// design's visibility never yanks the view (a deliberate Reset re-fits to the new set).
+/// Recompute [`CameraFit`] from the real machine, coil, and flux-surface mesh bounds,
+/// and reframe the camera **once** when the geometry first becomes available (the HTML
+/// `fitCamera` on load). Runs in `Last` so the mesh `Aabb`s / `GlobalTransform`s are
+/// current. Cheap: only recomputes while still un-fitted or when the geometry actually
+/// changes (machine load, coil rebuild, flux-surface load), and the `framed` latch keeps
+/// the reframe a one-shot — toggling a design's visibility never yanks the view (a
+/// deliberate Reset re-fits to the new set).
 fn update_camera_fit(
     machine: Res<MachineMeshes>,
     coils_added: Query<(), Added<CoilTag>>,
+    surfaces_added: Query<(), Added<FluxSurfaceTag>>,
     bounds: FitBounds,
     mut fit: ResMut<CameraFit>,
     mut camera_cmd: MessageWriter<CameraCommand>,
@@ -693,7 +700,7 @@ fn update_camera_fit(
     if !machine.ready() {
         return;
     }
-    if *framed && !machine.is_changed() && coils_added.is_empty() {
+    if *framed && !machine.is_changed() && coils_added.is_empty() && surfaces_added.is_empty() {
         return;
     }
     let Some((center, radius)) = fitted_sphere(bounds.iter()) else {
@@ -792,6 +799,32 @@ mod tests {
     #[test]
     fn fitted_sphere_empty_is_none() {
         assert!(fitted_sphere(std::iter::empty()).is_none());
+    }
+
+    #[test]
+    fn fit_bounds_query_includes_flux_surface_meshes() {
+        let mut world = World::new();
+        world.spawn((
+            Aabb {
+                center: Vec3::ZERO.into(),
+                half_extents: Vec3::splat(0.5).into(),
+            },
+            GlobalTransform::IDENTITY,
+            FluxSurfaceTag {
+                design_id: 7,
+                surface_index: 0,
+                volume_label: Some(0.4254335960268311),
+            },
+        ));
+        let mut state: bevy::ecs::system::SystemState<FitBounds> =
+            bevy::ecs::system::SystemState::new(&mut world);
+        let bounds = state.get(&world);
+
+        assert_eq!(
+            bounds.iter().count(),
+            1,
+            "surface-only artifacts must contribute to camera fit bounds"
+        );
     }
 
     #[test]

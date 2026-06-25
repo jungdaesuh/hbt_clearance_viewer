@@ -3962,6 +3962,14 @@ fn loaded_design_row_label(design: &LoadedJsonDesign) -> String {
     let source = middle_ellipsize(&design.info.source_name, ROW_FILENAME_MAX_CHARS);
     if design.flux_surfaces.is_empty() {
         format!("{source}  {} coils", design.info.coil_count)
+    } else if design.flux_surfaces.len() == 1 {
+        match design.flux_surfaces[0].volume_label {
+            Some(volume) => format!(
+                "{source}  {} coils · volume {volume:.6}",
+                design.info.coil_count
+            ),
+            None => format!("{source}  {} coils · 1 surface", design.info.coil_count),
+        }
     } else {
         format!(
             "{source}  {} coils · {} surfaces",
@@ -4735,6 +4743,25 @@ mod tests {
         let short = middle_ellipsize(multibyte, 7);
         assert_eq!(short.chars().count(), 7);
         assert!(short.contains('…'));
+    }
+
+    #[test]
+    fn loaded_design_row_label_exposes_single_surface_volume() {
+        let mut design = design(0, "HBT_105995_06 (1).viewer.json");
+        design.info.coil_count = 0;
+        design.flux_surfaces.push(FluxSurfaceDisplay {
+            id: "eqdsk_lcfs".to_string(),
+            volume_label: Some(0.4254335960268311),
+            visible: true,
+            opacity: 0.34,
+        });
+
+        let label = loaded_design_row_label(&design);
+
+        assert!(
+            label.contains("0 coils · volume 0.425434"),
+            "single-surface row should show the volume without expanding: {label}"
+        );
     }
 
     #[test]
