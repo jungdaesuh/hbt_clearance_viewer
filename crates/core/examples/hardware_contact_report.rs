@@ -35,7 +35,7 @@ mod hardware_example_support;
 use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
 use hbt_clearance_core::{
     hardware_violations, hardware_violations_with_coil_meshes, parse_boozer_render_artifact,
-    u_channel_from_params, u_channel_inboard_relief_from_params, HardwareSeverity,
+    u_channel_from_params_framed, u_channel_inboard_relief_from_params_framed, HardwareSeverity,
     HARDWARE_NEAR_MISS_MM,
 };
 use serde_json::json;
@@ -100,14 +100,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map(|coil| {
                 let mesh = if probe.coil == "all" || coil.id == probe.coil {
                     applied_coils.push(coil.id.clone());
-                    u_channel_inboard_relief_from_params(
-                        &coil.points,
+                    u_channel_inboard_relief_from_params_framed(
+                        coil,
                         &params,
                         inboard_half_depth_mm,
                         Some(probe.cylindrical_radius_le_m),
                     )
                 } else {
-                    u_channel_from_params(&coil.points, &params)
+                    u_channel_from_params_framed(coil, &params)
                 };
                 (coil.id.clone(), mesh)
             })

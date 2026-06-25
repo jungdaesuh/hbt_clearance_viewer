@@ -15,6 +15,34 @@ use glam::DVec3;
 /// sibling [`u_channel_from_params_framed`].
 const U_CHANNEL_WALL_M: f64 = 0.003;
 
+// --- Umbilic conductor pack (as-built cross-section) ------------------------
+//
+// The umbilic coil's conductor pack is a different hardware part from the banana
+// Type KK channel: a closed rectangular jacket — narrower than the banana bracket
+// but the same radial depth — with a trapezoidal inner cavity holding six
+// conductor filaments in two radial rows of three. Figures are taken from the
+// umbilic cross-section drawing in inches; the metric values derive once here so
+// the drawing stays the single source of truth. The cavity is centered in the
+// jacket (the drawing does not fix its radial offset) and the strand diameter is
+// not dimensioned, so [`umbilic_filament_layout`] derives it from the cavity.
+
+/// Inches → metres, for the drawing-sourced umbilic figures below.
+const INCH_M: f64 = 0.0254;
+/// Umbilic outer jacket width (tangential), m — 1.086 in.
+const UMBILIC_JACKET_WIDTH_M: f64 = 1.086 * INCH_M;
+/// Umbilic outer jacket depth (radial), m — 0.640 in, equal to the banana
+/// bracket depth (`Params::bracket_d_mm`).
+const UMBILIC_JACKET_DEPTH_M: f64 = 0.640 * INCH_M;
+/// Umbilic inner-cavity wide (bottom) width (tangential), m — 0.836 in.
+const UMBILIC_CAVITY_BOTTOM_WIDTH_M: f64 = 0.836 * INCH_M;
+/// Umbilic inner-cavity radial depth, m — 0.390 in.
+const UMBILIC_CAVITY_DEPTH_M: f64 = 0.390 * INCH_M;
+/// Horizontal run of each top cavity-corner slant, m — 0.149 in; the cavity
+/// narrows by this much per side from its wide bottom toward its narrow top.
+const UMBILIC_CAVITY_TOP_INSET_M: f64 = 0.149 * INCH_M;
+/// Radial facet count on each rendered filament tube (display-only geometry).
+const UMBILIC_FILAMENT_RADIAL_SEGMENTS: usize = 12;
+
 /// Per-point centerline frame, an orthonormal right-handed basis `(tangent,
 /// radial, tangential)` with `tangential = tangent × radial`. Field naming
 /// mirrors the JS (`T` = tangent, `rad` = radial, `tang` = tangential).
@@ -281,7 +309,26 @@ pub fn u_channel_inboard_relief(
     relief_cylindrical_radius_le: Option<f64>,
     wall: f64,
 ) -> Mesh {
-    let fr = frames(coil, r0);
+    u_channel_inboard_relief_with_frames(
+        coil,
+        &frames(coil, r0),
+        half_w,
+        half_d,
+        inboard_half_d,
+        relief_cylindrical_radius_le,
+        wall,
+    )
+}
+
+fn u_channel_inboard_relief_with_frames(
+    coil: &[Point],
+    fr: &[Frame],
+    half_w: f64,
+    half_d: f64,
+    inboard_half_d: f64,
+    relief_cylindrical_radius_le: Option<f64>,
+    wall: f64,
+) -> Mesh {
     let n = coil.len();
     const PROFILE_VERTEX_COUNT: usize = 8;
 
@@ -354,18 +401,35 @@ pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
     )
 }
 
-/// [`u_channel_from_params`] resolving the frame through [`coil_frames`]: a coil
-/// that ships its own design frame (umbilic) is swept with that frame; a frame-less
-/// coil (banana, CSV) gets the winding-axis frame at `params.winding_r0`, identical
-/// to [`u_channel_from_params`]. The clearance/interference engine builds every
-/// coil envelope through this, so a coil's true cross-section orientation flows into
-/// signed penetration without the engine knowing the coil's provenance.
+/// Outer half-extents `(half_w tangential, half_d radial)` of a coil's as-built
+/// metal envelope, in metres, resolved by family: a banana coil takes the active
+/// `Params` bracket size; an umbilic coil takes its fixed jacket
+/// ([`UMBILIC_JACKET_WIDTH_M`] × [`UMBILIC_JACKET_DEPTH_M`], the same depth as the
+/// banana bracket but narrower). The single source of truth for "how big is this
+/// coil's envelope", shared by the clearance U-channel and the as-built pack so
+/// display and clearance never disagree on outer size.
+fn coil_outer_half_extents(coil: &Coil, params: &Params) -> (f64, f64) {
+    if coil.is_umbilic() {
+        (UMBILIC_JACKET_WIDTH_M / 2.0, UMBILIC_JACKET_DEPTH_M / 2.0)
+    } else {
+        (params.bracket_w_mm / 2000.0, params.bracket_d_mm / 2000.0)
+    }
+}
+
+/// [`u_channel_from_params`] resolving both the frame (via [`coil_frames`]) and the
+/// outer size (via [`coil_outer_half_extents`]) by coil family: an umbilic coil is
+/// swept with its supplied design frame at its narrower umbilic jacket size; a
+/// frame-less banana/CSV coil gets the winding-axis frame at `params.winding_r0`
+/// and the `Params` bracket size, identical to [`u_channel_from_params`]. The
+/// clearance/interference engine builds every coil envelope through this, so each
+/// coil's true cross-section orientation *and* extent flow into signed penetration.
 pub fn u_channel_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
+    let (half_w, half_d) = coil_outer_half_extents(coil, params);
     u_channel_with_frames(
         &coil.points,
         &coil_frames(coil, params.winding_r0),
-        params.bracket_w_mm / 2000.0,
-        params.bracket_d_mm / 2000.0,
+        half_w,
+        half_d,
         U_CHANNEL_WALL_M,
     )
 }
@@ -383,18 +447,115 @@ pub fn winding_pack_from_params(coil: &[Point], params: &Params) -> Mesh {
     )
 }
 
-/// [`winding_pack_from_params`] resolving the frame through [`coil_frames`]: an
-/// umbilic coil's supplied design frame orients its rendered pack; a frame-less coil
-/// gets the winding-axis frame, identical to [`winding_pack_from_params`]. The
-/// As-built display sweep for every coil, so umbilic packs render in their true
-/// orientation while banana packs are unchanged.
+/// The 4-vertex umbilic inner-cavity cross-section `(u, v)` in (tangential,
+/// radial) metres: an isosceles trapezoid, wide at its `-v` (bottom) edge
+/// ([`UMBILIC_CAVITY_BOTTOM_WIDTH_M`]) and narrowing toward `+v` by
+/// [`UMBILIC_CAVITY_TOP_INSET_M`] per side, centered on the jacket. The hole the
+/// conductor filaments sit in.
+fn umbilic_cavity_profile() -> [(f64, f64); 4] {
+    let bottom_half = UMBILIC_CAVITY_BOTTOM_WIDTH_M / 2.0;
+    let top_half = bottom_half - UMBILIC_CAVITY_TOP_INSET_M;
+    let v = UMBILIC_CAVITY_DEPTH_M / 2.0;
+    [
+        (-bottom_half, -v),
+        (bottom_half, -v),
+        (top_half, v),
+        (-top_half, v),
+    ]
+}
+
+/// The six umbilic filament centres `(u, v)` in (tangential, radial) metres and
+/// their shared radius: two radial rows of three columns. The strand diameter is
+/// not dimensioned on the drawing, so it is sized to fill the cavity — three radii
+/// span the cavity's narrow (top) half-width, giving three touching columns that
+/// exactly reach the top corners, and the two rows touch at the cavity centre.
+fn umbilic_filament_layout() -> ([(f64, f64); 6], f64) {
+    let top_half = UMBILIC_CAVITY_BOTTOM_WIDTH_M / 2.0 - UMBILIC_CAVITY_TOP_INSET_M;
+    let radius = top_half / 3.0;
+    let column = 2.0 * radius; // adjacent columns touch
+    let row = radius; // the two rows touch at v = 0
+    let mut centers = [(0.0, 0.0); 6];
+    let mut k = 0;
+    for row_sign in [-1.0, 1.0] {
+        for column_offset in [-1.0, 0.0, 1.0] {
+            centers[k] = (column_offset * column, row_sign * row);
+            k += 1;
+        }
+    }
+    (centers, radius)
+}
+
+/// `coil` shifted by `(u, v)` metres in its per-point `fr` frame (tangential `u`,
+/// radial `v`): the centreline one umbilic filament is swept around.
+fn offset_centerline(coil: &[Point], fr: &[Frame], u: f64, v: f64) -> Vec<Point> {
+    coil.iter()
+        .zip(fr)
+        .map(|(&p, f)| {
+            (DVec3::from(p) + u * DVec3::from(f.tangential) + v * DVec3::from(f.radial)).to_array()
+        })
+        .collect()
+}
+
+/// Concatenate meshes into one, re-basing each part's indices onto the running
+/// vertex count. Used to assemble the umbilic pack from its jacket and filament
+/// sweeps; the parts keep their own winding (no re-orientation across the join).
+fn merge_meshes(parts: impl IntoIterator<Item = Mesh>) -> Mesh {
+    let mut out = Mesh {
+        positions: Vec::new(),
+        indices: Vec::new(),
+    };
+    for part in parts {
+        let base = out.positions.len() as u32;
+        out.positions.extend(part.positions);
+        out.indices
+            .extend(part.indices.into_iter().map(|i| i + base));
+    }
+    out
+}
+
+/// As-built umbilic conductor pack for one closed coil, swept with the supplied
+/// `fr` frames: the hollow rectangular jacket (outer rectangle
+/// [`UMBILIC_JACKET_WIDTH_M`] × [`UMBILIC_JACKET_DEPTH_M`] with the
+/// [`umbilic_cavity_profile`] trapezoid carved out — the cavity wall wound inward)
+/// plus the six [`umbilic_filament_layout`] conductor tubes, merged into one mesh.
+/// Display-only: the clearance engine reads the outer envelope through
+/// [`u_channel_from_params_framed`], not this. Lengths in metres.
+fn umbilic_pack_with_frames(coil: &[Point], fr: &[Frame]) -> Mesh {
+    let jacket_outer = sweep_closed_profile(
+        coil,
+        fr,
+        &rect_profile(UMBILIC_JACKET_WIDTH_M / 2.0, UMBILIC_JACKET_DEPTH_M / 2.0),
+    );
+    let mut cavity_wall = sweep_closed_profile(coil, fr, &umbilic_cavity_profile());
+    // Face the cavity wall into the cavity so the jacket reads as a hollow shell.
+    flip_winding(&mut cavity_wall.indices);
+
+    let (centers, radius) = umbilic_filament_layout();
+    let filaments = centers.into_iter().map(|(u, v)| {
+        tube(
+            &offset_centerline(coil, fr, u, v),
+            radius,
+            UMBILIC_FILAMENT_RADIAL_SEGMENTS,
+        )
+    });
+
+    merge_meshes([jacket_outer, cavity_wall].into_iter().chain(filaments))
+}
+
+/// [`winding_pack_from_params`] resolving the as-built pack by coil family: a
+/// banana/CSV coil gets the filled rectangular bracket at the `Params` size and the
+/// winding-axis frame, identical to [`winding_pack_from_params`]; an umbilic coil
+/// gets its full [`umbilic_pack_with_frames`] cross-section (hollow jacket +
+/// trapezoidal cavity + six filaments) swept with its supplied design frame. The
+/// As-built display sweep for every coil.
 pub fn winding_pack_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
-    winding_pack_with_frames(
-        &coil.points,
-        &coil_frames(coil, params.winding_r0),
-        params.bracket_w_mm / 2000.0,
-        params.bracket_d_mm / 2000.0,
-    )
+    let fr = coil_frames(coil, params.winding_r0);
+    if coil.is_umbilic() {
+        umbilic_pack_with_frames(&coil.points, &fr)
+    } else {
+        let (half_w, half_d) = coil_outer_half_extents(coil, params);
+        winding_pack_with_frames(&coil.points, &fr, half_w, half_d)
+    }
 }
 
 /// [`u_channel_inboard_relief`] with the viewer's parameters and an explicit
@@ -413,6 +574,28 @@ pub fn u_channel_inboard_relief_from_params(
         inboard_half_depth_mm / 1000.0,
         cylindrical_radius_le_m,
         0.003,
+    )
+}
+
+/// [`u_channel_inboard_relief_from_params`] resolving the sweep frame and outer
+/// size by coil family, like [`u_channel_from_params_framed`]. This keeps
+/// report-only relief probes from silently converting supplied-frame umbilic
+/// coils back into banana-sized, winding-axis channels.
+pub fn u_channel_inboard_relief_from_params_framed(
+    coil: &Coil,
+    params: &Params,
+    inboard_half_depth_mm: f64,
+    cylindrical_radius_le_m: Option<f64>,
+) -> Mesh {
+    let (half_w, half_d) = coil_outer_half_extents(coil, params);
+    u_channel_inboard_relief_with_frames(
+        &coil.points,
+        &coil_frames(coil, params.winding_r0),
+        half_w,
+        half_d,
+        inboard_half_depth_mm / 1000.0,
+        cylindrical_radius_le_m,
+        U_CHANNEL_WALL_M,
     )
 }
 
