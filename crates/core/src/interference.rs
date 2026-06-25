@@ -56,7 +56,7 @@
 //! it shows up as true surface-overlap regions with honest depths.
 
 use crate::coils::CoilSet;
-use crate::geom::{self, u_channel_from_params};
+use crate::geom::{self, u_channel_from_params_framed};
 use crate::hardware_targets::HardwareGroup;
 use crate::params::Params;
 use crate::tri_geom;
@@ -82,6 +82,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const WITNESS_MARGIN_M: Real = 10.0;
 /// Positive coil↔hardware gap below this threshold is an amber near miss.
 pub const HARDWARE_NEAR_MISS_MM: f32 = 5.0;
+/// Positive coil↔coil gap below this threshold is an amber near miss in
+/// selected-pair views. The band intentionally matches hardware near-misses.
+pub const COIL_COIL_NEAR_MISS_MM: f32 = HARDWARE_NEAR_MISS_MM;
 /// Maximum depth claimed for the non-watertight CAD vessel before treating the
 /// pseudo-normal walk as an open-surface artifact. Real HBT vessel contacts found
 /// by the direct all-vertex probe are below 3 mm; the bracket cross-section is
@@ -120,6 +123,26 @@ pub struct PairContact {
     pub a: String,
     pub b: String,
     pub contact: Contact,
+}
+
+/// Severity bucket for one as-built coil↔coil contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoilPairSeverity {
+    Hit,
+    Near,
+    Clear,
+}
+
+impl CoilPairSeverity {
+    pub fn from_contact(contact: &Contact) -> Self {
+        if contact.overlapping || contact.gap_mm <= 0.0 {
+            Self::Hit
+        } else if contact.gap_mm <= COIL_COIL_NEAR_MISS_MM {
+            Self::Near
+        } else {
+            Self::Clear
+        }
+    }
 }
 
 /// A coil↔structure (vessel or shell) clearance, tagged with the coil id.
@@ -707,19 +730,23 @@ fn overlap_marker_by_projection(a: &TriMesh, b: &TriMesh) -> Option<Witness> {
         .map(|(_, witness)| witness)
 }
 
-/// Build one as-built U-channel [`TriMesh`] per coil (via [`u_channel_from_params`]),
-/// tagged with the coil id. Shared by [`interference`] and [`hardware_contacts`] so
-/// both check the exact same swept-solid geometry.
+/// Build one as-built U-channel [`TriMesh`] per coil (via
+/// [`u_channel_from_params_framed`]), tagged with the coil id. Shared by
+/// [`interference`] and [`hardware_contacts`] so both check the exact same
+/// swept-solid geometry. The framed sweep means a coil that ships its own design
+/// frame (umbilic) is checked against hardware in its true orientation, while a
+/// frame-less coil (banana) gets the winding-axis envelope unchanged — the single
+/// place a coil's provenance enters the clearance engine.
 ///
 /// # Panics
 /// If a coil U-channel fails [`TriMesh`] construction. The U-channels come from the
-/// golden-pinned [`u_channel_from_params`], which always emits a closed manifold, so
-/// this only fires on a genuinely degenerate coil.
+/// golden-pinned [`u_channel_from_params_framed`], which always emits a closed
+/// manifold, so this only fires on a genuinely degenerate coil.
 fn coil_trimeshes(coils: &CoilSet, params: &Params) -> Vec<(String, TriMesh)> {
     coils
         .iter()
         .map(|c| {
-            let tm = trimesh_from_mesh(&u_channel_from_params(&c.points, params))
+            let tm = trimesh_from_mesh(&u_channel_from_params_framed(c, params))
                 .unwrap_or_else(|e| panic!("U-channel TriMesh for coil {}: {e:?}", c.id));
             (c.id.clone(), tm)
         })
@@ -766,6 +793,13 @@ pub fn interference(
     interference_from_trimeshes(&coil_meshes, &vessel_tm, &shell_tm)
 }
 
+/// Every as-built coil↔coil pair in iteration order, independent of machine
+/// structure meshes.
+pub fn coil_pair_contacts(coils: &CoilSet, params: &Params) -> Vec<PairContact> {
+    let coil_meshes = coil_trimeshes(coils, params);
+    coil_pair_contacts_from_trimeshes(&coil_meshes)
+}
+
 /// [`interference`] over already-built coil and structure trimeshes. Shared by
 /// the standalone entry point and [`MachineShapes::machine_report`] so both
 /// produce the identical report from the identical queries.
@@ -774,19 +808,7 @@ fn interference_from_trimeshes(
     vessel: &TriMesh,
     shell: &TriMesh,
 ) -> InterferenceReport {
-    // coil↔coil: every unordered pair, queried concurrently in (i, j) order.
-    let pairs: Vec<[usize; 2]> = (0..coil_meshes.len())
-        .flat_map(|i| ((i + 1)..coil_meshes.len()).map(move |j| [i, j]))
-        .collect();
-    let coil_coil = par_map(&pairs, |&[i, j]| {
-        let (ref a_id, ref a_tm) = coil_meshes[i];
-        let (ref b_id, ref b_tm) = coil_meshes[j];
-        PairContact {
-            a: a_id.clone(),
-            b: b_id.clone(),
-            contact: contact_between(a_tm, b_tm),
-        }
-    });
+    let coil_coil = coil_pair_contacts_from_trimeshes(coil_meshes);
 
     let mut cc_min_mm = f32::INFINITY;
     let mut cc_min_pair = [String::new(), String::new()];
@@ -816,6 +838,23 @@ fn interference_from_trimeshes(
         vessel_min_mm,
         shell_min_mm,
     }
+}
+
+/// Every unordered coil↔coil pair over prebuilt U-channel trimeshes, queried
+/// concurrently in `(i, j)` order.
+fn coil_pair_contacts_from_trimeshes(coil_meshes: &[(String, TriMesh)]) -> Vec<PairContact> {
+    let pairs: Vec<[usize; 2]> = (0..coil_meshes.len())
+        .flat_map(|i| ((i + 1)..coil_meshes.len()).map(move |j| [i, j]))
+        .collect();
+    par_map(&pairs, |&[i, j]| {
+        let (ref a_id, ref a_tm) = coil_meshes[i];
+        let (ref b_id, ref b_tm) = coil_meshes[j];
+        PairContact {
+            a: a_id.clone(),
+            b: b_id.clone(),
+            contact: contact_between(a_tm, b_tm),
+        }
+    })
 }
 
 /// Each coil's full-margin [`Contact`] against one machine structure, in coil

@@ -100,6 +100,7 @@ fn rotate_about_z(coils: &CoilSet, phi: f64) -> CoilSet {
             .iter()
             .map(|coil| Coil {
                 id: coil.id.clone(),
+                frames: None,
                 points: coil
                     .points
                     .iter()

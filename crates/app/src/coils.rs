@@ -16,11 +16,13 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use hbt_clearance_core::geom;
-use hbt_clearance_core::{Coil, CoilSet, Status};
+use hbt_clearance_core::{Coil, CoilFamily, CoilSet, Status};
 
+use crate::coil_pairs::{CoilPairKey, CoilPairView, FocusedCoilPair, HoveredCoilPair};
 use crate::materials::{clip_material, ClipMaterial};
 use crate::orient::AidGizmos;
 use crate::palette::Severity;
+use crate::scene::gap_ramp_color;
 use crate::state::{
     coil_id_for_solid, hit_coil_ids, AppParams, Clearance, CoilKind, CoilSolidTag, CoilTag, Coils,
     CoilsChanged, ColorMode, HardwareContacts, MachineRoot, ViewMode, ViolationFilter,
@@ -67,6 +69,11 @@ const PAIR_PHI_TOL: f64 = 0.04;
 /// Callout end-marker radius (m), matching the HTML `SphereGeometry(0.008, …)`.
 const CALLOUT_MARKER_RADIUS_M: f32 = 0.008;
 
+/// Focus-pair banana endpoint colour, matching the UI accent family.
+const ACCENT_BLUE: Color = Color::srgb_u8(0x5b, 0x9d, 0xff);
+const BRIDGE_WIDTH_OFFSET_M: f32 = 0.0025;
+const FAMILY_GLYPH_CAP_HALF_M: f32 = 0.011;
+
 // --- Run conditions ---------------------------------------------------------
 //
 // `rebuild_coils` spawns through `Commands`, so the new entities only exist after
@@ -98,9 +105,11 @@ fn color_dirty(
     mode: Res<ColorMode>,
     coils: Res<Coils>,
     clearance: Res<Clearance>,
+    focused_pair: Res<FocusedCoilPair>,
+    hovered_pair: Res<HoveredCoilPair>,
     fresh: Query<(), Added<CoilTag>>,
 ) -> bool {
-    color_inputs_dirty(&mode, &coils, &clearance) || !fresh.is_empty()
+    color_inputs_dirty(&mode, &coils, &clearance, &focused_pair, &hovered_pair) || !fresh.is_empty()
 }
 
 /// Solid overlays load through `scene`/`csv_load`, not `rebuild_coils`, so they
@@ -109,17 +118,25 @@ fn solid_color_dirty(
     mode: Res<ColorMode>,
     coils: Res<Coils>,
     clearance: Res<Clearance>,
+    focused_pair: Res<FocusedCoilPair>,
+    hovered_pair: Res<HoveredCoilPair>,
     fresh: Query<(), Added<CoilSolidTag>>,
 ) -> bool {
-    color_inputs_dirty(&mode, &coils, &clearance) || !fresh.is_empty()
+    color_inputs_dirty(&mode, &coils, &clearance, &focused_pair, &hovered_pair) || !fresh.is_empty()
 }
 
 fn color_inputs_dirty(
     mode: &Res<ColorMode>,
     coils: &Res<Coils>,
     clearance: &Res<Clearance>,
+    focused_pair: &Res<FocusedCoilPair>,
+    hovered_pair: &Res<HoveredCoilPair>,
 ) -> bool {
-    mode.is_changed() || coils.is_changed() || clearance.is_changed()
+    mode.is_changed()
+        || coils.is_changed()
+        || clearance.is_changed()
+        || focused_pair.is_changed()
+        || hovered_pair.is_changed()
 }
 
 // --- geom::Mesh → Bevy Mesh -------------------------------------------------
@@ -165,9 +182,8 @@ fn rebuild_coils(
             TUBE_RADIUS_M,
             TUBE_RADIAL_SEGMENTS,
         )));
-        let pack = meshes.add(to_bevy_mesh(geom::winding_pack_from_params(
-            &coil.points,
-            &params.0,
+        let pack = meshes.add(to_bevy_mesh(geom::winding_pack_from_params_framed(
+            coil, &params.0,
         )));
 
         // Each coil owns its tube + pack material so per-coil colour is mutable;
@@ -257,6 +273,8 @@ fn apply_color(
     mode: Res<ColorMode>,
     coils: Res<Coils>,
     clearance: Res<Clearance>,
+    focused_pair: Res<FocusedCoilPair>,
+    hovered_pair: Res<HoveredCoilPair>,
     mut materials: ResMut<Assets<ClipMaterial>>,
     tags: Query<(&CoilTag, &MeshMaterial3d<ClipMaterial>)>,
 ) {
@@ -266,7 +284,10 @@ fn apply_color(
         let Some(material) = materials.get_mut(&handle.0) else {
             continue;
         };
-        paint_material(material, colors.color(&tag.id));
+        paint_material(
+            material,
+            pair_focus_color(&focused_pair, &hovered_pair, &tag.id, colors.color(&tag.id)),
+        );
     }
 }
 
@@ -274,6 +295,8 @@ fn apply_solid_color(
     mode: Res<ColorMode>,
     coils: Res<Coils>,
     clearance: Res<Clearance>,
+    focused_pair: Res<FocusedCoilPair>,
+    hovered_pair: Res<HoveredCoilPair>,
     mut materials: ResMut<Assets<ClipMaterial>>,
     solids: Query<(&CoilSolidTag, &MeshMaterial3d<ClipMaterial>)>,
 ) {
@@ -284,16 +307,47 @@ fn apply_solid_color(
             continue;
         };
         let alpha = material.base.base_color.alpha();
-        let color = coil_id_for_solid(&coils.0, solid)
-            .map(|coil_id| colors.color(coil_id).with_alpha(alpha))
-            .unwrap_or_else(|| solid.fallback_group.material().base_color.with_alpha(alpha));
+        let color = if let Some(coil_id) = coil_id_for_solid(&coils.0, solid) {
+            pair_focus_color(
+                &focused_pair,
+                &hovered_pair,
+                coil_id,
+                colors.color(coil_id).with_alpha(alpha),
+            )
+        } else {
+            solid.fallback_group.material().base_color.with_alpha(alpha)
+        };
         paint_material(material, color);
     }
 }
 
 fn paint_material(material: &mut ClipMaterial, color: Color) {
     material.base.base_color = color;
+    material.base.alpha_mode = if color.alpha() < 1.0 {
+        AlphaMode::Blend
+    } else {
+        AlphaMode::Opaque
+    };
     material.base.emissive = LinearRgba::BLACK;
+}
+
+fn pair_focus_color(
+    focused_pair: &FocusedCoilPair,
+    hovered_pair: &HoveredCoilPair,
+    coil_id: &str,
+    color: Color,
+) -> Color {
+    match active_pair_key(focused_pair, hovered_pair) {
+        Some(key) if key.a != coil_id && key.b != coil_id => color.with_alpha(0.18),
+        _ => color,
+    }
+}
+
+fn active_pair_key<'a>(
+    focused_pair: &'a FocusedCoilPair,
+    hovered_pair: &'a HoveredCoilPair,
+) -> Option<&'a CoilPairKey> {
+    hovered_pair.0.as_ref().or(focused_pair.0.as_ref())
 }
 
 /// Color lookup shared by filament coils and solid coil overlays. It owns the
@@ -410,7 +464,39 @@ fn srgb_hex(hex: u32) -> Color {
 /// so we apply that same −π/2 X rotation to put the line in the rendered frame.
 /// Drawn in the `AidGizmos` group so the callout reads THROUGH the translucent
 /// vessel (the Phase-4 negative `depth_bias` layer).
-fn draw_callout(clearance: Res<Clearance>, mut gizmos: Gizmos<AidGizmos>) {
+fn draw_callout(
+    clearance: Res<Clearance>,
+    pair_view: Res<CoilPairView>,
+    focused_pair: Res<FocusedCoilPair>,
+    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    mut gizmos: Gizmos<AidGizmos>,
+) {
+    if let Some(row) = pair_view.focused_row(&focused_pair) {
+        if let Some(witness) = row.witness {
+            let rot = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+            let a = rot * point_to_vec3_f32(witness.on_a);
+            let b = rot * point_to_vec3_f32(witness.on_b);
+            let camera = cameras.single().ok();
+            draw_pair_bridge(&mut gizmos, row.cross_type, row.gap_mm, a, b, camera);
+            if let Some(camera) = camera {
+                draw_family_glyph_cap(&mut gizmos, a, row.family_a, camera);
+                draw_family_glyph_cap(&mut gizmos, b, row.family_b, camera);
+            } else {
+                gizmos.sphere(
+                    a,
+                    CALLOUT_MARKER_RADIUS_M,
+                    coil_family_marker_color(row.family_a),
+                );
+                gizmos.sphere(
+                    b,
+                    CALLOUT_MARKER_RADIUS_M * 1.25,
+                    coil_family_marker_color(row.family_b),
+                );
+            }
+            return;
+        }
+    }
+
     // No callout for the bundled boot scene (no report) or when the worst pair has
     // no recorded location.
     let Some([a, b]) = clearance.0.as_ref().and_then(|report| report.cc_loc) else {
@@ -424,10 +510,80 @@ fn draw_callout(clearance: Res<Clearance>, mut gizmos: Gizmos<AidGizmos>) {
     gizmos.sphere(b, CALLOUT_MARKER_RADIUS_M, Color::WHITE);
 }
 
+fn coil_family_marker_color(family: CoilFamily) -> Color {
+    match family {
+        CoilFamily::Banana => ACCENT_BLUE,
+        CoilFamily::Umbilic => Color::WHITE,
+    }
+}
+
+fn draw_pair_bridge(
+    gizmos: &mut Gizmos<AidGizmos>,
+    cross_type: bool,
+    gap_mm: f32,
+    a: Vec3,
+    b: Vec3,
+    camera: Option<&GlobalTransform>,
+) {
+    let color = if cross_type {
+        gap_ramp_color(gap_mm)
+    } else {
+        gap_ramp_color(gap_mm).with_alpha(0.55)
+    };
+    for offset in bridge_offsets(cross_type, camera) {
+        gizmos.line(a + offset, b + offset, color);
+    }
+}
+
+fn bridge_offsets(cross_type: bool, camera: Option<&GlobalTransform>) -> Vec<Vec3> {
+    if !cross_type {
+        return vec![Vec3::ZERO];
+    }
+    let right = camera
+        .map(|transform| transform.right().as_vec3())
+        .unwrap_or(Vec3::X);
+    vec![
+        Vec3::ZERO,
+        right * BRIDGE_WIDTH_OFFSET_M,
+        -right * BRIDGE_WIDTH_OFFSET_M,
+    ]
+}
+
+fn draw_family_glyph_cap(
+    gizmos: &mut Gizmos<AidGizmos>,
+    center: Vec3,
+    family: CoilFamily,
+    camera: &GlobalTransform,
+) {
+    let right = camera.right().as_vec3() * FAMILY_GLYPH_CAP_HALF_M;
+    let up = camera.up().as_vec3() * FAMILY_GLYPH_CAP_HALF_M;
+    let color = coil_family_marker_color(family);
+    let corners = [
+        center - right - up,
+        center + right - up,
+        center + right + up,
+        center - right + up,
+    ];
+    for index in 0..corners.len() {
+        gizmos.line(corners[index], corners[(index + 1) % corners.len()], color);
+    }
+    if matches!(family, CoilFamily::Banana) {
+        // Camera-facing filled-square marker (`▪`): outline plus crosshatch.
+        gizmos.line(corners[0], corners[2], color);
+        gizmos.line(corners[1], corners[3], color);
+        gizmos.line(center - right, center + right, color);
+        gizmos.line(center - up, center + up, color);
+    }
+}
+
 /// `[f64; 3]` metre point → `Vec3` (rendering is f32; sub-mm rounding is below any
 /// visible scale).
 fn point_to_vec3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
+}
+
+fn point_to_vec3_f32(p: [f32; 3]) -> Vec3 {
+    Vec3::from_array(p)
 }
 
 #[cfg(test)]
@@ -509,10 +665,7 @@ mod tests {
         let points = (0..8)
             .map(|_| [phi.cos(), phi.sin(), 0.0])
             .collect::<Vec<_>>();
-        Coil {
-            id: id.to_string(),
-            points,
-        }
+        Coil::new(id.to_string(), points)
     }
 
     #[test]
@@ -559,6 +712,18 @@ mod tests {
     }
 
     #[test]
+    fn focused_bridge_uses_thick_cross_type_and_thin_same_type_offsets() {
+        assert_eq!(bridge_offsets(false, None), vec![Vec3::ZERO]);
+
+        let cross_offsets = bridge_offsets(true, None);
+
+        assert_eq!(cross_offsets.len(), 3);
+        assert!(cross_offsets.contains(&Vec3::ZERO));
+        assert!(cross_offsets.contains(&(Vec3::X * BRIDGE_WIDTH_OFFSET_M)));
+        assert!(cross_offsets.contains(&(-Vec3::X * BRIDGE_WIDTH_OFFSET_M)));
+    }
+
+    #[test]
     fn bundled_sample_pair_mode_colors_physical_pairs_together() {
         let parsed = hbt_clearance_core::parse_coil_csv(SAMPLE_CSV)
             .expect("bundled sample_coils.csv must parse");
@@ -595,6 +760,8 @@ mod tests {
         app.insert_resource(ColorMode::Pair)
             .insert_resource(Coils(parsed.coils))
             .insert_resource(Clearance(Some(clearance)))
+            .insert_resource(FocusedCoilPair::default())
+            .insert_resource(HoveredCoilPair::default())
             .insert_resource(materials)
             .add_systems(Update, apply_color);
         for (kind, handle) in [
@@ -642,6 +809,8 @@ mod tests {
         app.insert_resource(ColorMode::Pair)
             .insert_resource(Coils(parsed.coils))
             .insert_resource(Clearance(Some(clearance)))
+            .insert_resource(FocusedCoilPair::default())
+            .insert_resource(HoveredCoilPair::default())
             .insert_resource(materials)
             .add_systems(Update, apply_solid_color);
         for (mesh_id, handle, fallback_group) in [

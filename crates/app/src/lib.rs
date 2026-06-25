@@ -7,6 +7,7 @@
 //! `App` so the binary and any headless harness share one wiring (SSOT).
 
 pub mod camera;
+pub mod coil_pairs;
 pub mod coils;
 pub mod csv_load;
 pub mod cutaway;
@@ -33,6 +34,7 @@ use std::path::{Path, PathBuf};
 use materials::ClipMaterial;
 
 use camera::CameraPlugin;
+use coil_pairs::CoilPairsPlugin;
 use coils::CoilsPlugin;
 use csv_load::CsvPlugin;
 use cutaway::CutawayPlugin;
@@ -87,6 +89,7 @@ pub fn build_app() -> App {
     .add_systems(Startup, setup_lighting)
     .add_plugins((
         StatePlugin,
+        CoilPairsPlugin,
         ScenePlugin,
         CameraPlugin,
         CoilsPlugin,

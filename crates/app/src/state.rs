@@ -478,6 +478,7 @@ impl LoadedJsonDesigns {
                 design.coils.iter().map(|coil| Coil {
                     id: scene_coil_id(design.id, &coil.id),
                     points: coil.points.clone(),
+                    frames: coil.frames.clone(),
                 })
             })
             .collect();
@@ -1141,6 +1142,7 @@ mod tests {
             CoilSet::from_coils(vec![Coil {
                 id: coil_id.to_string(),
                 points: vec![[0.0, 0.0, 0.0]],
+                frames: None,
             }])
         };
         let mut designs = LoadedJsonDesigns::default();
@@ -1199,6 +1201,7 @@ mod tests {
             CoilSet::from_coils(vec![Coil {
                 id: coil_id.to_string(),
                 points: vec![[0.0, 0.0, 0.0]],
+                frames: None,
             }])
         };
         let mut designs = LoadedJsonDesigns::default();
@@ -1262,18 +1265,9 @@ mod tests {
     #[test]
     fn coil_solid_identity_uses_design_scope_when_present() {
         let coils = CoilSet::from_coils(vec![
-            Coil {
-                id: scene_coil_id(0, "banana_001"),
-                points: Vec::new(),
-            },
-            Coil {
-                id: scene_coil_id(1, "banana_001"),
-                points: Vec::new(),
-            },
-            Coil {
-                id: "2".to_string(),
-                points: Vec::new(),
-            },
+            Coil::new(scene_coil_id(0, "banana_001"), Vec::new()),
+            Coil::new(scene_coil_id(1, "banana_001"), Vec::new()),
+            Coil::new("2".to_string(), Vec::new()),
         ]);
 
         let design_solid = CoilSolidTag {

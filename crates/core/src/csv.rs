@@ -108,10 +108,7 @@ pub fn parse_coil_csv(text: &str) -> Result<ParsedCsv, CsvParseError> {
             Some(&i) => coils[i].points.push(point),
             None => {
                 slot.insert(id.clone(), coils.len());
-                coils.push(Coil {
-                    id,
-                    points: vec![point],
-                });
+                coils.push(Coil::new(id, vec![point]));
             }
         }
     }

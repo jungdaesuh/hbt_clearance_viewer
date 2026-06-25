@@ -765,7 +765,7 @@ fn gap_marker_radius(gap_mm: f32) -> f32 {
 /// swatch at zero gap to the [`Severity::Near`] swatch at the
 /// [`HARDWARE_NEAR_MISS_MM`] edge, so a marker's hue alone communicates how close the
 /// contact is along the SSOT severity palette (hit→near). Pure; unit-tested.
-fn gap_ramp_color(gap_mm: f32) -> Color {
+pub(crate) fn gap_ramp_color(gap_mm: f32) -> Color {
     let t = (gap_mm / HARDWARE_NEAR_MISS_MM).clamp(0.0, 1.0);
     let hit = Severity::Hit.color().to_linear();
     let near = Severity::Near.color().to_linear();
@@ -1120,6 +1120,7 @@ mod tests {
         let coils = Coils(CoilSet::from_coils(vec![Coil {
             id: "banana_001".to_string(),
             points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            frames: None,
         }]));
 
         let mut app = App::new();
@@ -1191,6 +1192,7 @@ mod tests {
         let coils = Coils(CoilSet::from_coils(vec![Coil {
             id: "banana_001".to_string(),
             points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            frames: None,
         }]));
 
         let mut app = App::new();
@@ -1460,6 +1462,7 @@ mod tests {
         let coils = CoilSet::from_coils(vec![Coil {
             id: "banana_001".to_string(),
             points: vec![[0.5, 0.5, 0.0], [0.55, 0.5, 0.0], [0.6, 0.5, 0.0]],
+            frames: None,
         }]);
         let params = Params::default();
         let clearance = compute(&coils, &params);
@@ -1566,6 +1569,7 @@ mod tests {
         let coils = CoilSet::from_coils(vec![Coil {
             id: "banana_001".to_string(),
             points: vec![[0.5, 0.5, 0.0], [0.55, 0.5, 0.0], [0.6, 0.5, 0.0]],
+            frames: None,
         }]);
 
         let mut app = App::new();
@@ -1698,6 +1702,7 @@ mod tests {
         let visible = Coils(CoilSet::from_coils(vec![Coil {
             id: "json1:banana_001".to_string(),
             points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            frames: None,
         }]));
 
         assert_eq!(
@@ -1708,6 +1713,7 @@ mod tests {
         let visible = Coils(CoilSet::from_coils(vec![Coil {
             id: "json2:banana_001".to_string(),
             points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            frames: None,
         }]));
         assert_eq!(
             target_severity(&hardware, &visible, "vessel"),

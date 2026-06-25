@@ -161,8 +161,7 @@ impl HardwareGroup {
 pub const STATIC_HARDWARE_KEYS_MANIFEST_PATH: &str = "tools/static_hardware_keys.json";
 
 /// Provenance string recorded in the manifest pointing back at the SSOT enum.
-pub const STATIC_HARDWARE_KEYS_SOURCE: &str =
-    "crates/core/src/hardware_targets.rs STATIC_HARDWARE";
+pub const STATIC_HARDWARE_KEYS_SOURCE: &str = "crates/core/src/hardware_targets.rs STATIC_HARDWARE";
 
 /// On-disk shape of [`STATIC_HARDWARE_KEYS_MANIFEST_PATH`]. Projected entirely
 /// from [`HardwareGroup::STATIC_HARDWARE`] so the enum stays the single source

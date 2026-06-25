@@ -202,6 +202,7 @@ mod tests {
         let coils = CoilSet::from_coils(vec![Coil {
             id: "solo".to_string(),
             points: vec![[0.976, 0.0, 0.0], [0.0, 0.976, 0.0]],
+            frames: None,
         }]);
         let report = compute(&coils, &Params::default());
 

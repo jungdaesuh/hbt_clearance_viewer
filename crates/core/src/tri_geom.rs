@@ -347,7 +347,10 @@ mod tests {
             !tri_tri_intersect(a, b),
             "coplanar triangles disjoint in y must not be reported as intersecting"
         );
-        assert!(!tri_tri_intersect(b, a), "argument order must not change the verdict");
+        assert!(
+            !tri_tri_intersect(b, a),
+            "argument order must not change the verdict"
+        );
     }
 
     /// Two triangles crossing through each other's face *interior* (an X, with
@@ -389,7 +392,11 @@ mod tests {
     fn shallow_crossing_of_a_sliver_target_is_detected() {
         let sliver = [[0.0, 0.0, 0.0], [1e-3, 0.0, 0.0], [0.5e-3, 2.5e-5, 0.0]];
         // Edge pierces the sliver interior near its centroid, straddling z=0 ±10 µm.
-        let crosser = [[0.5e-3, 1e-5, 1e-5], [0.5e-3, 1e-5, -1e-5], [0.6e-3, 1e-5, 0.0]];
+        let crosser = [
+            [0.5e-3, 1e-5, 1e-5],
+            [0.5e-3, 1e-5, -1e-5],
+            [0.6e-3, 1e-5, 0.0],
+        ];
         assert!(
             tri_tri_intersect(sliver, crosser),
             "a shallow crossing of a sliver target must be detected"
@@ -400,7 +407,11 @@ mod tests {
         );
 
         // The same crosser lifted clear of the sliver plane is disjoint.
-        let clear = [[0.5e-3, 1e-5, 1.1e-5], [0.5e-3, 1e-5, 1e-6], [0.6e-3, 1e-5, 1e-6]];
+        let clear = [
+            [0.5e-3, 1e-5, 1.1e-5],
+            [0.5e-3, 1e-5, 1e-6],
+            [0.6e-3, 1e-5, 1e-6],
+        ];
         assert!(
             !tri_tri_intersect(sliver, clear),
             "a sliver near-miss must stay disjoint"
@@ -420,14 +431,26 @@ mod tests {
         let other = [[0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [1.5, 0.0, 0.5]];
 
         let (d, pa, pb) = tri_tri_distance(needle, other);
-        assert!(d.is_finite(), "distance to a needle must be finite, got {d}");
-        assert!((d - 0.5).abs() < TOL, "nearest approach is the 0.5 m offset, got {d}");
-        assert!(pa.iter().chain(pb.iter()).all(|x| x.is_finite()), "witness must be finite");
+        assert!(
+            d.is_finite(),
+            "distance to a needle must be finite, got {d}"
+        );
+        assert!(
+            (d - 0.5).abs() < TOL,
+            "nearest approach is the 0.5 m offset, got {d}"
+        );
+        assert!(
+            pa.iter().chain(pb.iter()).all(|x| x.is_finite()),
+            "witness must be finite"
+        );
         assert!(!tri_tri_intersect(needle, other));
 
         // A fully-collapsed triangle (all three vertices coincident) is also finite.
         let point = [[2.0, 2.0, 2.0], [2.0, 2.0, 2.0], [2.0, 2.0, 2.0]];
         let (dp, _, _) = tri_tri_distance(point, other);
-        assert!(dp.is_finite(), "distance to a collapsed point must be finite, got {dp}");
+        assert!(
+            dp.is_finite(),
+            "distance to a collapsed point must be finite, got {dp}"
+        );
     }
 }

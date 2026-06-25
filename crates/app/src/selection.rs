@@ -19,6 +19,7 @@ use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
 use hbt_clearance_core::{HardwareSeverity, HardwareViolation};
 
 use crate::camera::CameraCommand;
+use crate::coil_pairs::{FocusedCoilPair, HoveredCoilPair, SelectedCoils};
 use crate::scene::{static_target_key, ViolationMarker};
 use crate::state::{CoilTag, FluxSurfaceTag, GroupTag, HardwareContacts, LoadedDesignId};
 use crate::ui::PointerOverUi;
@@ -269,9 +270,13 @@ struct ClickTargets<'w, 's> {
 #[derive(SystemParam)]
 struct ClickWrites<'w> {
     time: Res<'w, Time>,
+    keys: Res<'w, ButtonInput<KeyCode>>,
     last_click: ResMut<'w, LastClick>,
     selected: ResMut<'w, Selected>,
     focused: ResMut<'w, FocusedViolation>,
+    selected_coils: ResMut<'w, SelectedCoils>,
+    focused_pair: ResMut<'w, FocusedCoilPair>,
+    hovered_pair: ResMut<'w, HoveredCoilPair>,
     camera_cmd: MessageWriter<'w, CameraCommand>,
 }
 
@@ -297,7 +302,10 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
     if let Ok((marker, transform)) = targets.markers.get(entity) {
         click.propagate(false);
         *writes.selected = Selected::Coil(marker.coil.clone());
+        writes.selected_coils.set_single(marker.coil.clone());
         writes.focused.0 = Some((marker.coil.clone(), marker.target_key, marker.region));
+        writes.focused_pair.clear();
+        writes.hovered_pair.clear();
         writes
             .camera_cmd
             .write(CameraCommand::Focus(transform.translation()));
@@ -307,8 +315,16 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
     // A coil mesh selects that coil; a double-click dollies onto the clicked point.
     if let Ok(coil) = targets.coils.get(entity) {
         click.propagate(false);
-        *writes.selected = Selected::Coil(coil.id.clone());
-        if double {
+        writes.focused_pair.clear();
+        writes.hovered_pair.clear();
+        let multi = multi_select_modifier(writes.keys.as_ref());
+        apply_coil_click_selection(
+            &coil.id,
+            multi,
+            &mut writes.selected,
+            &mut writes.selected_coils,
+        );
+        if double && !multi {
             focus_hit_point(&click, &mut writes.camera_cmd);
         }
         return;
@@ -316,6 +332,9 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
 
     if let Ok(surface) = targets.surfaces.get(entity) {
         click.propagate(false);
+        writes.selected_coils.clear();
+        writes.focused_pair.clear();
+        writes.hovered_pair.clear();
         *writes.selected = Selected::Surface {
             design_id: surface.design_id,
             surface_index: surface.surface_index,
@@ -332,11 +351,41 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
     if let Ok(group) = targets.groups.get(entity) {
         if group.0.is_static_hardware() {
             click.propagate(false);
+            writes.selected_coils.clear();
+            writes.focused_pair.clear();
+            writes.hovered_pair.clear();
             *writes.selected = Selected::Hardware(group.0.target_key());
             if double {
                 focus_hit_point(&click, &mut writes.camera_cmd);
             }
         }
+    }
+}
+
+fn multi_select_modifier(keys: &ButtonInput<KeyCode>) -> bool {
+    keys.pressed(KeyCode::ShiftLeft)
+        || keys.pressed(KeyCode::ShiftRight)
+        || keys.pressed(KeyCode::ControlLeft)
+        || keys.pressed(KeyCode::ControlRight)
+}
+
+fn apply_coil_click_selection(
+    coil_id: &str,
+    multi: bool,
+    selected: &mut Selected,
+    selected_coils: &mut SelectedCoils,
+) {
+    if multi {
+        let was_selected = selected_coils.contains(coil_id);
+        selected_coils.toggle(coil_id.to_string());
+        *selected = if was_selected {
+            Selected::None
+        } else {
+            Selected::Coil(coil_id.to_string())
+        };
+    } else {
+        selected_coils.set_single(coil_id.to_string());
+        *selected = Selected::Coil(coil_id.to_string());
     }
 }
 
@@ -354,6 +403,9 @@ fn clear_selection_on_empty_click(
     hovered: Res<Hovered>,
     over_ui: Res<PointerOverUi>,
     mut selected: ResMut<Selected>,
+    mut selected_coils: ResMut<SelectedCoils>,
+    mut focused_pair: ResMut<FocusedCoilPair>,
+    mut hovered_pair: ResMut<HoveredCoilPair>,
 ) {
     if mouse.just_pressed(MouseButton::Left)
         && hovered.0.is_none()
@@ -361,6 +413,9 @@ fn clear_selection_on_empty_click(
         && *selected != Selected::None
     {
         *selected = Selected::None;
+        selected_coils.clear();
+        focused_pair.clear();
+        hovered_pair.clear();
     }
 }
 
@@ -444,30 +499,49 @@ struct FocusTargets<'w, 's> {
     markers: Query<'w, 's, (&'static ViolationMarker, &'static GlobalTransform)>,
 }
 
+#[derive(SystemParam)]
+struct KeyWrites<'w> {
+    cursor: ResMut<'w, ViolationCursor>,
+    selected: ResMut<'w, Selected>,
+    focused: ResMut<'w, FocusedViolation>,
+    selected_coils: ResMut<'w, SelectedCoils>,
+    focused_pair: ResMut<'w, FocusedCoilPair>,
+    hovered_pair: ResMut<'w, HoveredCoilPair>,
+    camera_cmd: MessageWriter<'w, CameraCommand>,
+}
+
 /// `F` frames the current selection; `[` / `]` step the violation walk prev/next,
 /// each focusing the marker and selecting the coil.
 fn selection_key_input(
     keys: Res<ButtonInput<KeyCode>>,
     targets: FocusTargets,
-    mut cursor: ResMut<ViolationCursor>,
-    mut selected: ResMut<Selected>,
-    mut focused: ResMut<FocusedViolation>,
-    mut camera_cmd: MessageWriter<CameraCommand>,
+    mut writes: KeyWrites,
 ) {
+    if keys.just_pressed(KeyCode::Escape) {
+        *writes.selected = Selected::None;
+        writes.focused.0 = None;
+        writes.selected_coils.clear();
+        writes.focused_pair.clear();
+        writes.hovered_pair.clear();
+        return;
+    }
+
     if keys.just_pressed(KeyCode::KeyF) {
-        if let Some(point) = selection_focus_point(&selected, &targets) {
-            camera_cmd.write(CameraCommand::Focus(point));
+        if let Some(point) = selection_focus_point(&writes.selected, &targets) {
+            writes.camera_cmd.write(CameraCommand::Focus(point));
         }
     }
 
     let forward = keys.just_pressed(KeyCode::BracketRight);
     let backward = keys.just_pressed(KeyCode::BracketLeft);
     if forward ^ backward {
-        if let Some((coil, target_key, region)) = cursor.step(forward) {
-            *selected = Selected::Coil(coil.clone());
-            focused.0 = Some((coil.clone(), target_key, region));
+        if let Some((coil, target_key, region)) = writes.cursor.step(forward) {
+            *writes.selected = Selected::Coil(coil.clone());
+            writes.focused.0 = Some((coil.clone(), target_key, region));
+            writes.selected_coils.set_single(coil.clone());
+            writes.focused_pair.clear();
             if let Some(point) = marker_point(&targets, &coil, target_key, region) {
-                camera_cmd.write(CameraCommand::Focus(point));
+                writes.camera_cmd.write(CameraCommand::Focus(point));
             }
         }
     }
@@ -847,6 +921,9 @@ mod tests {
         world.insert_resource(Hovered(None));
         world.insert_resource(crate::ui::PointerOverUi(true));
         world.insert_resource(Selected::Coil("json1:a".to_string()));
+        world.insert_resource(SelectedCoils::default());
+        world.insert_resource(FocusedCoilPair::default());
+        world.insert_resource(HoveredCoilPair::default());
 
         // A press over a UI panel must keep the selection: the inspector renders
         // the selection inside the tools panel, so clearing here would collapse it
@@ -862,9 +939,52 @@ mod tests {
         // The same press over empty scene space still deselects.
         world.insert_resource(crate::ui::PointerOverUi(false));
         world
+            .resource_mut::<HoveredCoilPair>()
+            .set("json1:a", "json1:b");
+        world
             .run_system_once(clear_selection_on_empty_click)
             .expect("system runs");
         assert_eq!(*world.resource::<Selected>(), Selected::None);
+        assert_eq!(world.resource::<HoveredCoilPair>().0, None);
+    }
+
+    #[test]
+    fn plain_coil_click_resets_selection_set_to_clicked_coil() {
+        let mut selected = Selected::Coil("old".to_string());
+        let mut selected_coils = SelectedCoils::default();
+        selected_coils.set_many(["old".to_string(), "other".to_string()]);
+
+        apply_coil_click_selection("clicked", false, &mut selected, &mut selected_coils);
+
+        assert_eq!(selected, Selected::Coil("clicked".to_string()));
+        assert_eq!(selected_coils.ids(), &["clicked".to_string()]);
+    }
+
+    #[test]
+    fn modifier_coil_click_toggles_membership_and_never_focuses_another_coil() {
+        let mut selected = Selected::Coil("first".to_string());
+        let mut selected_coils = SelectedCoils::default();
+        selected_coils.set_many(["first".to_string(), "second".to_string()]);
+
+        apply_coil_click_selection("third", true, &mut selected, &mut selected_coils);
+
+        assert_eq!(selected, Selected::Coil("third".to_string()));
+        assert_eq!(
+            selected_coils.ids(),
+            &[
+                "first".to_string(),
+                "second".to_string(),
+                "third".to_string()
+            ]
+        );
+
+        apply_coil_click_selection("third", true, &mut selected, &mut selected_coils);
+
+        assert_eq!(selected, Selected::None);
+        assert_eq!(
+            selected_coils.ids(),
+            &["first".to_string(), "second".to_string()]
+        );
     }
 
     #[test]
