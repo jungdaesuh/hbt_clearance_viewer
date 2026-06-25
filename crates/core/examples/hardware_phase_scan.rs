@@ -18,7 +18,7 @@
 mod hardware_example_support;
 
 use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
-use hbt_clearance_core::{hardware_violations, parse_boozer_render_artifact, Coil, CoilSet};
+use hbt_clearance_core::{hardware_violations, parse_boozer_render_artifact, Coil, CoilSet, Frame};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -100,15 +100,28 @@ fn rotate_about_z(coils: &CoilSet, phi: f64) -> CoilSet {
             .iter()
             .map(|coil| Coil {
                 id: coil.id.clone(),
-                frames: None,
+                frames: coil.frames.as_ref().map(|frames| {
+                    frames
+                        .iter()
+                        .map(|frame| Frame {
+                            tangent: rotate_vector_about_z(frame.tangent, sin, cos),
+                            radial: rotate_vector_about_z(frame.radial, sin, cos),
+                            tangential: rotate_vector_about_z(frame.tangential, sin, cos),
+                        })
+                        .collect()
+                }),
                 points: coil
                     .points
                     .iter()
-                    .map(|&[x, y, z]| [x * cos - y * sin, x * sin + y * cos, z])
+                    .map(|&point| rotate_vector_about_z(point, sin, cos))
                     .collect(),
             })
             .collect(),
     )
+}
+
+fn rotate_vector_about_z([x, y, z]: [f64; 3], sin: f64, cos: f64) -> [f64; 3] {
+    [x * cos - y * sin, x * sin + y * cos, z]
 }
 
 trait ExpectArg {
@@ -121,5 +134,61 @@ impl ExpectArg for std::iter::Skip<std::env::Args> {
             eprintln!("missing argument: {what}");
             std::process::exit(2);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_close(actual: f64, expected: f64, label: &str) {
+        assert!(
+            (actual - expected).abs() < 1e-12,
+            "{label}: got {actual}, expected {expected}"
+        );
+    }
+
+    fn assert_vec_close(actual: [f64; 3], expected: [f64; 3], label: &str) {
+        for axis in 0..3 {
+            assert_close(actual[axis], expected[axis], &format!("{label}[{axis}]"));
+        }
+    }
+
+    #[test]
+    fn toroidal_phase_scan_preserves_and_rotates_umbilic_frames() {
+        let coil = Coil {
+            id: "txt1:coil1".to_string(),
+            points: vec![[1.0, 0.0, 2.0]],
+            frames: Some(vec![Frame {
+                tangent: [1.0, 0.0, 0.0],
+                radial: [0.0, 1.0, 0.0],
+                tangential: [0.0, 0.0, 1.0],
+            }]),
+        };
+        let rotated = rotate_about_z(
+            &CoilSet::from_coils(vec![coil]),
+            std::f64::consts::FRAC_PI_2,
+        );
+        let rotated_coil = rotated.iter().next().expect("one rotated coil");
+        let rotated_frame = rotated_coil
+            .frames
+            .as_ref()
+            .expect("umbilic frame survives phase scan")[0];
+
+        assert!(rotated_coil.is_umbilic());
+        assert_vec_close(rotated_coil.points[0], [0.0, 1.0, 2.0], "point");
+        assert_vec_close(rotated_frame.tangent, [0.0, 1.0, 0.0], "tangent");
+        assert_vec_close(rotated_frame.radial, [-1.0, 0.0, 0.0], "radial");
+        assert_vec_close(rotated_frame.tangential, [0.0, 0.0, 1.0], "tangential");
+    }
+
+    #[test]
+    fn toroidal_phase_scan_keeps_banana_coils_frame_less() {
+        let coil = Coil::new("banana_001".to_string(), vec![[1.0, 0.0, 0.0]]);
+        let rotated = rotate_about_z(&CoilSet::from_coils(vec![coil]), 0.25);
+        let rotated_coil = rotated.iter().next().expect("one rotated coil");
+
+        assert!(!rotated_coil.is_umbilic());
+        assert!(rotated_coil.frames.is_none());
     }
 }

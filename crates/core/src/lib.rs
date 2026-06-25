@@ -30,9 +30,10 @@ pub use coils::{Coil, CoilFamily, CoilPairFamily, CoilSet, Point};
 pub use csv::{parse_coil_csv, CsvParseError, ParsedCsv};
 pub use geom::{
     coil_frames, frames, tube, u_channel, u_channel_from_params, u_channel_from_params_framed,
-    u_channel_inboard_relief, u_channel_inboard_relief_from_params, u_channel_with_frames,
-    winding_pack, winding_pack_from_params, winding_pack_from_params_framed,
-    winding_pack_with_frames, wrapped_grid_mesh, Frame, Mesh,
+    u_channel_inboard_relief, u_channel_inboard_relief_from_params,
+    u_channel_inboard_relief_from_params_framed, u_channel_with_frames, winding_pack,
+    winding_pack_from_params, winding_pack_from_params_framed, winding_pack_with_frames,
+    wrapped_grid_mesh, Frame, Mesh,
 };
 pub use hardware_targets::HardwareGroup;
 pub use interference::{

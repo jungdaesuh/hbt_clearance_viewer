@@ -9,8 +9,10 @@
 use std::collections::HashMap;
 
 use hbt_clearance_core::{
-    frames, tube, u_channel, u_channel_from_params, u_channel_inboard_relief, winding_pack,
-    wrapped_grid_mesh, CoilSet, Mesh, Params,
+    frames, tube, u_channel, u_channel_from_params, u_channel_from_params_framed,
+    u_channel_inboard_relief, u_channel_inboard_relief_from_params_framed, winding_pack,
+    winding_pack_from_params, winding_pack_from_params_framed, wrapped_grid_mesh, Coil, CoilSet,
+    Frame, Mesh, Params,
 };
 use serde::Deserialize;
 
@@ -333,4 +335,140 @@ fn winding_pack_is_closed_manifold_with_expected_counts() {
     assert!(all_finite(&mesh), "all winding-pack vertices finite");
     // Closed sweep of a closed ring: a boundary-free oriented manifold.
     assert_closed_oriented_manifold(&mesh);
+}
+
+/// A 4-point umbilic test coil with an explicit unit frame (tangential = +X,
+/// radial = +Y, tangent = +Z) on the z-axis, so every swept cross-section
+/// vertex's x is purely its tangential offset — the pack's x-extent then equals
+/// the umbilic jacket half-width exactly, independent of the centerline shape.
+fn umbilic_unit_frame_coil() -> Coil {
+    let points = vec![
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.1],
+        [0.0, 0.0, 0.2],
+        [0.0, 0.0, 0.3],
+    ];
+    let frame = Frame {
+        tangent: [0.0, 0.0, 1.0],
+        radial: [0.0, 1.0, 0.0],
+        tangential: [1.0, 0.0, 0.0],
+    };
+    Coil {
+        frames: Some(vec![frame; points.len()]),
+        id: "umbilic_test".to_string(),
+        points,
+    }
+}
+
+/// The umbilic jacket outer half-width, m — 1.086 in / 2. Mirrors the private
+/// `geom` constant so the test pins the drawing figure independently of the code.
+const UMBILIC_JACKET_HALF_WIDTH_M: f64 = 1.086 * 0.0254 / 2.0;
+
+/// Largest absolute tangential (x) coordinate over a mesh's vertices.
+fn max_abs_x(m: &Mesh) -> f64 {
+    m.positions
+        .iter()
+        .map(|p| p[0].abs() as f64)
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn umbilic_winding_pack_uses_jacket_width_and_carries_filaments() {
+    let coil = umbilic_unit_frame_coil();
+    let params = Params::default();
+
+    let umbilic = winding_pack_from_params_framed(&coil, &params);
+    // The bare rectangular bracket sweep of the same centerline, for comparison.
+    let bare_rect = winding_pack_from_params(&coil.points, &params);
+
+    assert!(all_finite(&umbilic), "all umbilic-pack vertices finite");
+    assert!(
+        (max_abs_x(&umbilic) - UMBILIC_JACKET_HALF_WIDTH_M).abs() < 1e-6,
+        "umbilic pack tangential extent must equal the umbilic jacket half-width, \
+         not the wider banana bracket"
+    );
+    assert!(
+        umbilic.positions.len() > bare_rect.positions.len(),
+        "umbilic pack adds a trapezoidal cavity wall and six filament tubes beyond \
+         the bare rectangle ring"
+    );
+}
+
+#[test]
+fn umbilic_u_channel_is_narrower_than_the_banana_bracket() {
+    let coil = umbilic_unit_frame_coil();
+    let params = Params::default();
+    let banana_bracket_half_w = params.bracket_w_mm / 2000.0;
+
+    let mesh = u_channel_from_params_framed(&coil, &params);
+
+    assert!(
+        (max_abs_x(&mesh) - UMBILIC_JACKET_HALF_WIDTH_M).abs() < 1e-6,
+        "umbilic clearance envelope must sweep the narrower umbilic jacket width"
+    );
+    assert!(
+        UMBILIC_JACKET_HALF_WIDTH_M < banana_bracket_half_w,
+        "the umbilic jacket must be narrower than the banana bracket (per-family \
+         width regression guard)"
+    );
+}
+
+#[test]
+fn umbilic_relief_probe_preserves_jacket_width_and_supplied_frame() {
+    let coil = umbilic_unit_frame_coil();
+    let params = Params::default();
+    let inboard_half_depth_mm = params.bracket_d_mm / 2.0 - 1.0;
+
+    let mesh =
+        u_channel_inboard_relief_from_params_framed(&coil, &params, inboard_half_depth_mm, None);
+
+    assert!(all_finite(&mesh), "all framed relief vertices finite");
+    assert!(
+        (max_abs_x(&mesh) - UMBILIC_JACKET_HALF_WIDTH_M).abs() < 1e-6,
+        "report-only relief probes must keep umbilic coils at the supplied-frame \
+         jacket width instead of falling back to the banana winding-axis channel"
+    );
+}
+
+#[test]
+fn banana_relief_probe_matches_legacy_centerline_sweep() {
+    let params = Params::default();
+    let banana = Coil::new("banana_test".to_string(), coil10());
+    let half_w = params.bracket_w_mm / 2000.0;
+    let half_d = params.bracket_d_mm / 2000.0;
+    let inboard_half_d = half_d - 0.001;
+
+    let direct = u_channel_inboard_relief(
+        &banana.points,
+        params.winding_r0,
+        half_w,
+        half_d,
+        inboard_half_d,
+        Some(0.0),
+        0.003,
+    );
+    let framed = u_channel_inboard_relief_from_params_framed(
+        &banana,
+        &params,
+        inboard_half_d * 1000.0,
+        Some(0.0),
+    );
+
+    assert_eq!(
+        framed, direct,
+        "frame-aware relief must be byte-identical for frame-less banana coils"
+    );
+}
+
+#[test]
+fn winding_pack_framed_is_unchanged_for_banana_coils() {
+    let params = Params::default();
+    let banana = Coil::new("banana_test".to_string(), coil10());
+
+    // A frame-less coil must still get the plain rectangular bracket sweep.
+    assert_eq!(
+        winding_pack_from_params_framed(&banana, &params),
+        winding_pack_from_params(&banana.points, &params),
+        "banana as-built pack must stay identical to the pre-umbilic rect sweep"
+    );
 }
