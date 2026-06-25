@@ -13,6 +13,7 @@
 //! the HTML palette byte-for-byte.
 
 use bevy::asset::RenderAssetUsages;
+use bevy::ecs::system::SystemParam;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
@@ -108,11 +109,19 @@ fn color_dirty(
     mode: Res<ColorMode>,
     coils: Res<Coils>,
     clearance: Res<Clearance>,
+    pair_view: Res<CoilPairView>,
     focused_pair: Res<FocusedCoilPair>,
     hovered_pair: Res<HoveredCoilPair>,
     fresh: Query<(), Added<CoilTag>>,
 ) -> bool {
-    color_inputs_dirty(&mode, &coils, &clearance, &focused_pair, &hovered_pair) || !fresh.is_empty()
+    color_inputs_dirty(
+        &mode,
+        &coils,
+        &clearance,
+        &pair_view,
+        &focused_pair,
+        &hovered_pair,
+    ) || !fresh.is_empty()
 }
 
 /// Solid overlays load through `scene`/`csv_load`, not `rebuild_coils`, so they
@@ -121,23 +130,33 @@ fn solid_color_dirty(
     mode: Res<ColorMode>,
     coils: Res<Coils>,
     clearance: Res<Clearance>,
+    pair_view: Res<CoilPairView>,
     focused_pair: Res<FocusedCoilPair>,
     hovered_pair: Res<HoveredCoilPair>,
     fresh: Query<(), Added<CoilSolidTag>>,
 ) -> bool {
-    color_inputs_dirty(&mode, &coils, &clearance, &focused_pair, &hovered_pair) || !fresh.is_empty()
+    color_inputs_dirty(
+        &mode,
+        &coils,
+        &clearance,
+        &pair_view,
+        &focused_pair,
+        &hovered_pair,
+    ) || !fresh.is_empty()
 }
 
 fn color_inputs_dirty(
     mode: &Res<ColorMode>,
     coils: &Res<Coils>,
     clearance: &Res<Clearance>,
+    pair_view: &Res<CoilPairView>,
     focused_pair: &Res<FocusedCoilPair>,
     hovered_pair: &Res<HoveredCoilPair>,
 ) -> bool {
     mode.is_changed()
         || coils.is_changed()
         || clearance.is_changed()
+        || pair_view.is_changed()
         || focused_pair.is_changed()
         || hovered_pair.is_changed()
 }
@@ -273,77 +292,150 @@ fn coil_visible(kind: CoilKind, show_frames: bool, isolate: bool, is_hit: bool) 
 /// status. Hardware hit/near overlays are drawn separately as local gizmo
 /// segments, so the candidate coil keeps its normal pair/clearance colour.
 fn apply_color(
-    mode: Res<ColorMode>,
-    coils: Res<Coils>,
-    clearance: Res<Clearance>,
-    focused_pair: Res<FocusedCoilPair>,
-    hovered_pair: Res<HoveredCoilPair>,
+    inputs: CoilPaintInputs,
     mut materials: ResMut<Assets<ClipMaterial>>,
     tags: Query<(&CoilTag, &MeshMaterial3d<ClipMaterial>)>,
 ) {
-    let colors = CoilColorLookup::new(*mode, &coils.0, &clearance);
+    let colors = CoilColorLookup::new(*inputs.mode, &inputs.coils.0, &inputs.clearance);
 
     for (tag, handle) in &tags {
         let Some(material) = materials.get_mut(&handle.0) else {
             continue;
         };
-        paint_material(
-            material,
-            pair_focus_color(&focused_pair, &hovered_pair, &tag.id, colors.color(&tag.id)),
+        let (color, emissive) = coil_pair_material(
+            &inputs.pair_view,
+            &inputs.focused_pair,
+            &inputs.hovered_pair,
+            &tag.id,
+            colors.color(&tag.id),
         );
+        paint_material(material, color, emissive);
     }
 }
 
 fn apply_solid_color(
-    mode: Res<ColorMode>,
-    coils: Res<Coils>,
-    clearance: Res<Clearance>,
-    focused_pair: Res<FocusedCoilPair>,
-    hovered_pair: Res<HoveredCoilPair>,
+    inputs: CoilPaintInputs,
     mut materials: ResMut<Assets<ClipMaterial>>,
     solids: Query<(&CoilSolidTag, &MeshMaterial3d<ClipMaterial>)>,
 ) {
-    let colors = CoilColorLookup::new(*mode, &coils.0, &clearance);
+    let colors = CoilColorLookup::new(*inputs.mode, &inputs.coils.0, &inputs.clearance);
 
     for (solid, handle) in &solids {
         let Some(material) = materials.get_mut(&handle.0) else {
             continue;
         };
         let alpha = material.base.base_color.alpha();
-        let color = if let Some(coil_id) = coil_id_for_solid(&coils.0, solid) {
-            pair_focus_color(
-                &focused_pair,
-                &hovered_pair,
+        let (color, emissive) = if let Some(coil_id) = coil_id_for_solid(&inputs.coils.0, solid) {
+            coil_pair_material(
+                &inputs.pair_view,
+                &inputs.focused_pair,
+                &inputs.hovered_pair,
                 coil_id,
                 colors.color(coil_id).with_alpha(alpha),
             )
         } else {
-            solid.fallback_group.material().base_color.with_alpha(alpha)
+            (
+                solid.fallback_group.material().base_color.with_alpha(alpha),
+                LinearRgba::BLACK,
+            )
         };
-        paint_material(material, color);
+        paint_material(material, color, emissive);
     }
 }
 
-fn paint_material(material: &mut ClipMaterial, color: Color) {
+/// Shared colour-policy inputs for filament coils and CAD/generated coil solids.
+/// Bundled so both Bevy systems stay within the app's clippy argument budget.
+#[derive(SystemParam)]
+struct CoilPaintInputs<'w> {
+    mode: Res<'w, ColorMode>,
+    coils: Res<'w, Coils>,
+    clearance: Res<'w, Clearance>,
+    pair_view: Res<'w, CoilPairView>,
+    focused_pair: Res<'w, FocusedCoilPair>,
+    hovered_pair: Res<'w, HoveredCoilPair>,
+}
+
+fn paint_material(material: &mut ClipMaterial, color: Color, emissive: LinearRgba) {
     material.base.base_color = color;
     material.base.alpha_mode = if color.alpha() < 1.0 {
         AlphaMode::Blend
     } else {
         AlphaMode::Opaque
     };
-    material.base.emissive = LinearRgba::BLACK;
+    material.base.emissive = emissive;
 }
 
-fn pair_focus_color(
+fn coil_pair_material(
+    pair_view: &CoilPairView,
     focused_pair: &FocusedCoilPair,
     hovered_pair: &HoveredCoilPair,
     coil_id: &str,
     color: Color,
-) -> Color {
-    match active_pair_key(focused_pair, hovered_pair) {
-        Some(key) if key.a != coil_id && key.b != coil_id => color.with_alpha(0.18),
-        _ => color,
+) -> (Color, LinearRgba) {
+    match coil_pair_paint_role(pair_view, focused_pair, hovered_pair, coil_id) {
+        CoilPairPaintRole::Hit => (Severity::Hit.color(), coil_pair_hit_glow()),
+        CoilPairPaintRole::Active => (color, LinearRgba::BLACK),
+        CoilPairPaintRole::Deemphasized => (color.with_alpha(0.18), LinearRgba::BLACK),
+        CoilPairPaintRole::Normal => (color, LinearRgba::BLACK),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoilPairPaintRole {
+    Hit,
+    Active,
+    Deemphasized,
+    Normal,
+}
+
+fn coil_pair_paint_role(
+    pair_view: &CoilPairView,
+    focused_pair: &FocusedCoilPair,
+    hovered_pair: &HoveredCoilPair,
+    coil_id: &str,
+) -> CoilPairPaintRole {
+    if let Some(row) = active_pair_row(pair_view, focused_pair, hovered_pair) {
+        if !row.involves(coil_id) {
+            return CoilPairPaintRole::Deemphasized;
+        }
+        return if row.severity == CoilPairSeverity::Hit {
+            CoilPairPaintRole::Hit
+        } else {
+            CoilPairPaintRole::Active
+        };
+    }
+    if let Some(key) = active_pair_key(focused_pair, hovered_pair) {
+        return if key.a == coil_id || key.b == coil_id {
+            CoilPairPaintRole::Active
+        } else {
+            CoilPairPaintRole::Deemphasized
+        };
+    }
+
+    let Some(summary) = pair_view.cross_summary() else {
+        return CoilPairPaintRole::Normal;
+    };
+    if summary.touching == 0 {
+        return CoilPairPaintRole::Normal;
+    }
+    if pair_view
+        .rows()
+        .iter()
+        .any(|row| row.cross_type && row.severity == CoilPairSeverity::Hit && row.involves(coil_id))
+    {
+        CoilPairPaintRole::Hit
+    } else {
+        CoilPairPaintRole::Deemphasized
+    }
+}
+
+fn active_pair_row<'a>(
+    pair_view: &'a CoilPairView,
+    focused_pair: &FocusedCoilPair,
+    hovered_pair: &HoveredCoilPair,
+) -> Option<&'a CoilPairRow> {
+    let key = active_pair_key(focused_pair, hovered_pair)?;
+    pair_view.pair_between(&key.a, &key.b)
 }
 
 fn active_pair_key<'a>(
@@ -351,6 +443,16 @@ fn active_pair_key<'a>(
     hovered_pair: &'a HoveredCoilPair,
 ) -> Option<&'a CoilPairKey> {
     hovered_pair.0.as_ref().or(focused_pair.0.as_ref())
+}
+
+fn coil_pair_hit_glow() -> LinearRgba {
+    const GLOW_SCALE: f32 = 0.7;
+    let hit = Severity::Hit.color().to_linear();
+    LinearRgba::rgb(
+        hit.red * GLOW_SCALE,
+        hit.green * GLOW_SCALE,
+        hit.blue * GLOW_SCALE,
+    )
 }
 
 /// Color lookup shared by filament coils and solid coil overlays. It owns the
@@ -685,6 +787,7 @@ fn point_to_vec3_f32(p: [f32; 3]) -> Vec3 {
 mod tests {
     use super::*;
     use crate::state::Group;
+    use hbt_clearance_core::{Contact, Frame, PairContact};
 
     const SAMPLE_CSV: &str = include_str!("../../../assets/sample_coils.csv");
 
@@ -761,6 +864,19 @@ mod tests {
             .map(|_| [phi.cos(), phi.sin(), 0.0])
             .collect::<Vec<_>>();
         Coil::new(id.to_string(), points)
+    }
+
+    fn umbilic_at_phi(id: &str, phi: f64) -> Coil {
+        let mut coil = coil_at_phi(id, phi);
+        coil.frames = Some(vec![
+            Frame {
+                tangent: [1.0, 0.0, 0.0],
+                radial: [0.0, 1.0, 0.0],
+                tangential: [0.0, 0.0, 1.0],
+            };
+            coil.points.len()
+        ]);
+        coil
     }
 
     #[test]
@@ -902,6 +1018,7 @@ mod tests {
         app.insert_resource(ColorMode::Pair)
             .insert_resource(Coils(parsed.coils))
             .insert_resource(Clearance(Some(clearance)))
+            .insert_resource(CoilPairView::default())
             .insert_resource(FocusedCoilPair::default())
             .insert_resource(HoveredCoilPair::default())
             .insert_resource(materials)
@@ -937,6 +1054,84 @@ mod tests {
     }
 
     #[test]
+    fn automatic_cross_family_hit_colors_involved_coils() {
+        let coils = CoilSet::from_coils(vec![
+            coil_at_phi("banana_hit", 0.1),
+            umbilic_at_phi("umbilic_hit", 0.2),
+            coil_at_phi("banana_clear", 1.0),
+        ]);
+        let pair_view = crate::coil_pairs::build_coil_pair_view(
+            &coils,
+            vec![PairContact {
+                a: "banana_hit".to_string(),
+                b: "umbilic_hit".to_string(),
+                contact: Contact {
+                    gap_mm: 0.0,
+                    witness: None,
+                    overlapping: true,
+                },
+            }],
+        );
+        let mut materials = Assets::<ClipMaterial>::default();
+        let banana_hit = materials.add(clip_material(coil_base_material()));
+        let umbilic_hit = materials.add(clip_material(coil_base_material()));
+        let banana_clear = materials.add(clip_material(coil_base_material()));
+
+        let mut app = App::new();
+        app.insert_resource(ColorMode::Pair)
+            .insert_resource(Coils(coils))
+            .insert_resource(Clearance(None))
+            .insert_resource(pair_view)
+            .insert_resource(FocusedCoilPair::default())
+            .insert_resource(HoveredCoilPair::default())
+            .insert_resource(materials)
+            .add_systems(Update, apply_color);
+        for (id, handle) in [
+            ("banana_hit", banana_hit.clone()),
+            ("umbilic_hit", umbilic_hit.clone()),
+            ("banana_clear", banana_clear.clone()),
+        ] {
+            app.world_mut().spawn((
+                CoilTag {
+                    id: id.to_string(),
+                    kind: CoilKind::Tube,
+                },
+                MeshMaterial3d(handle),
+            ));
+        }
+
+        app.update();
+
+        let material_of = |handle: &Handle<ClipMaterial>| {
+            app.world()
+                .resource::<Assets<ClipMaterial>>()
+                .get(handle)
+                .expect("test material exists")
+                .base
+                .clone()
+        };
+        assert_eq!(
+            material_of(&banana_hit).base_color,
+            Severity::Hit.color(),
+            "automatic banana-umbilic hits should force the banana coil to the hit swatch"
+        );
+        assert_eq!(
+            material_of(&umbilic_hit).base_color,
+            Severity::Hit.color(),
+            "automatic banana-umbilic hits should force the umbilic coil to the hit swatch"
+        );
+        assert!(
+            (material_of(&banana_clear).base_color.alpha() - 0.18).abs() < 1e-6,
+            "unrelated coils should dim so the overlap is visually discoverable"
+        );
+        assert_ne!(
+            material_of(&banana_hit).emissive,
+            LinearRgba::BLACK,
+            "hit coils should glow, not rely only on the base material color"
+        );
+    }
+
+    #[test]
     fn solid_coil_overlays_follow_pair_color_mode() {
         let parsed = hbt_clearance_core::parse_coil_csv(SAMPLE_CSV)
             .expect("bundled sample_coils.csv must parse");
@@ -951,6 +1146,7 @@ mod tests {
         app.insert_resource(ColorMode::Pair)
             .insert_resource(Coils(parsed.coils))
             .insert_resource(Clearance(Some(clearance)))
+            .insert_resource(CoilPairView::default())
             .insert_resource(FocusedCoilPair::default())
             .insert_resource(HoveredCoilPair::default())
             .insert_resource(materials)
