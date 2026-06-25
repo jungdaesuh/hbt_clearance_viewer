@@ -73,12 +73,12 @@ pub(crate) fn bundled_dataset() -> (Params, CoilSet) {
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupTag(pub Group);
 
-/// Whether a coil entity is the display tube or the as-built Type KK winding pack.
+/// Whether a coil entity is the display tube or the as-built winding pack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoilKind {
     /// Display-only conductor tube.
     Tube,
-    /// As-built filled Type KK winding pack (visible only in `ViewMode::AsBuilt`).
+    /// As-built winding pack (visible only in `ViewMode::AsBuilt`).
     Frame,
 }
 
@@ -683,13 +683,13 @@ impl CadOverlayInfo {
     }
 }
 
-/// Filament (centerline tube) vs As-built (filled Type KK winding pack) display
+/// Filament (centerline tube) vs As-built winding-pack display
 /// mode. Defaults to As-built so the true coil-pack solids show on launch.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
     /// Show conductor tubes only.
     Filament,
-    /// Also show the as-built filled Type KK winding packs.
+    /// Also show the as-built winding packs.
     #[default]
     AsBuilt,
 }

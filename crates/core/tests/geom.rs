@@ -111,6 +111,41 @@ fn all_finite(m: &Mesh) -> bool {
     m.positions.iter().all(|p| p.iter().all(|c| c.is_finite()))
 }
 
+fn connected_component_count(m: &Mesh) -> usize {
+    fn root(parent: &mut [usize], index: usize) -> usize {
+        if parent[index] != index {
+            parent[index] = root(parent, parent[index]);
+        }
+        parent[index]
+    }
+
+    fn union(parent: &mut [usize], a: u32, b: u32) {
+        let ra = root(parent, a as usize);
+        let rb = root(parent, b as usize);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+
+    let mut parent: Vec<usize> = (0..m.positions.len()).collect();
+    for f in m.indices.chunks_exact(3) {
+        union(&mut parent, f[0], f[1]);
+        union(&mut parent, f[1], f[2]);
+        union(&mut parent, f[2], f[0]);
+    }
+
+    let mut seen = vec![false; m.positions.len()];
+    let mut count = 0usize;
+    for i in 0..m.positions.len() {
+        let r = root(&mut parent, i);
+        if !seen[r] {
+            seen[r] = true;
+            count += 1;
+        }
+    }
+    count
+}
+
 #[test]
 fn wrapped_grid_mesh_builds_closed_torus_topology() {
     let mesh = wrapped_grid_mesh(12, 8, |u, v| {
@@ -360,20 +395,30 @@ fn umbilic_unit_frame_coil() -> Coil {
     }
 }
 
+/// Inches -> metres for drawing-derived umbilic figures in this test.
+const INCH_M: f64 = 0.0254;
 /// The umbilic jacket outer half-width, m — 1.086 in / 2. Mirrors the private
 /// `geom` constant so the test pins the drawing figure independently of the code.
-const UMBILIC_JACKET_HALF_WIDTH_M: f64 = 1.086 * 0.0254 / 2.0;
+const UMBILIC_JACKET_HALF_WIDTH_M: f64 = 1.086 * INCH_M / 2.0;
+/// The umbilic jacket outer half-depth, m — 0.640 in / 2.
+const UMBILIC_JACKET_HALF_DEPTH_M: f64 = 0.640 * INCH_M / 2.0;
+/// Number of conductor filaments shown by the as-built umbilic cross-section.
+const UMBILIC_FILAMENT_COUNT: usize = 7;
 
-/// Largest absolute tangential (x) coordinate over a mesh's vertices.
-fn max_abs_x(m: &Mesh) -> f64 {
+fn max_abs_axis(m: &Mesh, axis: usize) -> f64 {
     m.positions
         .iter()
-        .map(|p| p[0].abs() as f64)
+        .map(|p| p[axis].abs() as f64)
         .fold(0.0, f64::max)
 }
 
+/// Largest absolute tangential (x) coordinate over a mesh's vertices.
+fn max_abs_x(m: &Mesh) -> f64 {
+    max_abs_axis(m, 0)
+}
+
 #[test]
-fn umbilic_winding_pack_uses_jacket_width_and_carries_filaments() {
+fn umbilic_winding_pack_matches_jacket_envelope_and_seven_filaments() {
     let coil = umbilic_unit_frame_coil();
     let params = Params::default();
 
@@ -388,8 +433,18 @@ fn umbilic_winding_pack_uses_jacket_width_and_carries_filaments() {
          not the wider banana bracket"
     );
     assert!(
+        (max_abs_axis(&umbilic, 1) - UMBILIC_JACKET_HALF_DEPTH_M).abs() < 1e-6,
+        "umbilic pack radial extent must equal the 0.640 in jacket depth"
+    );
+    assert_eq!(
+        connected_component_count(&umbilic),
+        2 + UMBILIC_FILAMENT_COUNT,
+        "umbilic as-built pack should contain the outer jacket, cavity wall, and \
+         seven independent filament tubes"
+    );
+    assert!(
         umbilic.positions.len() > bare_rect.positions.len(),
-        "umbilic pack adds a trapezoidal cavity wall and six filament tubes beyond \
+        "umbilic pack adds a trapezoidal cavity wall and seven filament tubes beyond \
          the bare rectangle ring"
     );
 }

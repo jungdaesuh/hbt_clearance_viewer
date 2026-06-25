@@ -22,15 +22,19 @@
 //! Frame mapping (one [`Frame`] per point, see [`Coil::frames`]):
 //! - `tangent`    ← supplied `tangent`, unit-normalised;
 //! - `radial`     ← supplied `normal`, re-orthogonalised against the tangent (the
-//!   thin 16 mm pack dimension points along the surface normal / toward the axis);
-//! - `tangential` ← `tangent × radial` (the wide 46 mm dimension; equals the
-//!   supplied `binormal` to ~1e-9 in practice, since the table satisfies
+//!   0.640 in / 16.256 mm umbilic jacket depth points along the surface normal /
+//!   toward the axis);
+//! - `tangential` ← `tangent × radial` (the 1.086 in umbilic jacket width; equals
+//!   the supplied `binormal` to ~1e-9 in practice, since the table satisfies
 //!   `binormal = tangent × normal`).
 //!
 //! The output is a viewer [`BoozerRenderArtifact`] with one frame-carrying coil, so
 //! umbilic coils ride the exact same ingest, accumulation, session-restore, and
-//! clearance paths as banana artifacts. Cross-section size is left unset, so the
-//! sweep uses the canonical Type KK pack from [`Params::default`].
+//! clearance paths as banana artifacts. The frame-carrying coil is the family tag:
+//! [`crate::geom::winding_pack_from_params_framed`] renders the umbilic jacket,
+//! trapezoid, and seven-filament pack, while
+//! [`crate::geom::u_channel_from_params_framed`] uses the matching umbilic jacket
+//! envelope for clearance.
 
 use crate::geom::Frame;
 use crate::render_artifact::{
