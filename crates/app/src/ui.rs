@@ -29,6 +29,10 @@ use crate::coil_pairs::{
     family_glyph, family_label, CoilPairKey, CoilPairRow, CoilPairView, FocusedCoilPair,
     HoveredCoilPair, SelectedCoils,
 };
+use crate::contact_status::{
+    row_status, target_row_order, target_status_text, target_status_text_with_count,
+    TargetRowStatus,
+};
 use crate::csv_load::{
     apply_visible_dataset, DropHover, OpenDesignDialogRequest, RemoveDesignRequest,
 };
@@ -1829,68 +1833,6 @@ fn add_selection_inspector(commands: &mut Commands, parent: Entity) {
         .insert(ChildOf(section));
 }
 
-/// Status of one static-hardware target relative to the selected coil. An
-/// unrecorded target is `Clear` by more than the near-miss band — the report only
-/// stores targets that overlap or sit within [`HARDWARE_NEAR_MISS_MM`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum TargetRowStatus {
-    /// Overlapping. `depth_mm` is the deepest penetration in mm when the report
-    /// extracted contact regions (`None` for a region-less hit record); `lower_bound`
-    /// is set when that depth is only a lower bound — a non-convex target, where a
-    /// concave wall can sit nearer than the surface the coil entered through (see
-    /// [`hbt_clearance_core::HardwareTargetContact::depth_is_lower_bound`]).
-    Hit {
-        depth_mm: Option<f32>,
-        lower_bound: bool,
-    },
-    Near(f32),
-    Clear,
-}
-
-/// The palette severity of an inspector row — [`Severity`]'s derived `Ord` is the
-/// one severity rank (worsening order), so the row sort never drifts from it.
-fn row_severity(status: TargetRowStatus) -> Severity {
-    match status {
-        TargetRowStatus::Hit { .. } => Severity::Hit,
-        TargetRowStatus::Near(_) => Severity::Near,
-        TargetRowStatus::Clear => Severity::Ok,
-    }
-}
-
-/// Inspector status for one recorded coil↔target contact, trusting the report's
-/// own severity (the same field the markers and tint are built from) rather than
-/// re-deriving it from the overlap flag.
-fn row_status(target: &HardwareTargetContact) -> TargetRowStatus {
-    match target.severity() {
-        HardwareSeverity::Hit => TargetRowStatus::Hit {
-            depth_mm: target.deepest_mm(),
-            lower_bound: target.depth_is_lower_bound(),
-        },
-        HardwareSeverity::Near => TargetRowStatus::Near(target.contact.gap_mm),
-        HardwareSeverity::Clear => TargetRowStatus::Clear,
-    }
-}
-
-/// Worst-first row ordering shared by both inspector views: by severity, then hits
-/// by descending penetration depth (a depth-less hit sorts last among hits), then
-/// near misses by ascending gap; a stable sort keeps the input order within ties.
-fn target_row_order(a: TargetRowStatus, b: TargetRowStatus) -> std::cmp::Ordering {
-    row_severity(b)
-        .cmp(&row_severity(a))
-        .then_with(|| match (a, b) {
-            (
-                TargetRowStatus::Hit {
-                    depth_mm: depth_a, ..
-                },
-                TargetRowStatus::Hit {
-                    depth_mm: depth_b, ..
-                },
-            ) => depth_b.unwrap_or(0.0).total_cmp(&depth_a.unwrap_or(0.0)),
-            (TargetRowStatus::Near(gap_a), TargetRowStatus::Near(gap_b)) => gap_a.total_cmp(&gap_b),
-            _ => std::cmp::Ordering::Equal,
-        })
-}
-
 /// Every static-hardware row for one coil, worst-first (hits, then near misses by
 /// ascending gap, then clear targets in inventory order) — so the inspector also
 /// answers "what is this coil *clear* of", which the violation rows alone cannot.
@@ -1938,37 +1880,6 @@ fn hardware_contact_rows(
         .collect();
     rows.sort_by(|a, b| target_row_order(a.1, b.1));
     rows
-}
-
-/// Badge text + colour for one inspector row, leading with the severity glyph so
-/// the status is legible without colour. A hit with extracted regions states its
-/// deepest penetration as a negative figure (`✕ -4.2 mm`) — the mirror of a near
-/// miss's positive gap; when that depth is only a lower bound (a non-convex target)
-/// the figure is prefixed `≤-` (`✕ ≤-4.2 mm`: the true gap is at most this, i.e. at
-/// least this deep). A region-less hit still carries a signed clearance bound
-/// (`✕ ≤0.0 mm`) so every failing row states millimetres. A clear row states the
-/// guarantee as the gap bound (`✓ >5 mm`).
-fn target_status_text(status: TargetRowStatus) -> (String, Color) {
-    match status {
-        TargetRowStatus::Hit {
-            depth_mm: Some(depth_mm),
-            lower_bound,
-        } => {
-            let sign = if lower_bound { "≤-" } else { "-" };
-            (
-                format!("{} {sign}{depth_mm:.1} mm", Severity::Hit.glyph()),
-                BAD,
-            )
-        }
-        TargetRowStatus::Hit { depth_mm: None, .. } => {
-            (format!("{} ≤0.0 mm", Severity::Hit.glyph()), BAD)
-        }
-        TargetRowStatus::Near(gap) => (format!("{} {gap:.1} mm", Severity::Near.glyph()), WARN),
-        TargetRowStatus::Clear => (
-            format!("{} >{HARDWARE_NEAR_MISS_MM:.0} mm", Severity::Ok.glyph()),
-            OK,
-        ),
-    }
 }
 
 /// UI label for a static-hardware target key (falls back to the raw key, which
@@ -4095,12 +4006,7 @@ fn design_coil_rows(
 /// vocabulary ([`target_status_text`]) with a `×N` coil-count multiplier when
 /// more than one of the design's coils is at that status.
 fn design_target_status_text(status: TargetRowStatus, coils: usize) -> (String, Color) {
-    let (text, color) = target_status_text(status);
-    if coils > 1 {
-        (format!("{text} ×{coils}"), color)
-    } else {
-        (text, color)
-    }
+    target_status_text_with_count(status, coils)
 }
 
 /// Width (px) of the per-design disclosure-triangle slot at the head of each

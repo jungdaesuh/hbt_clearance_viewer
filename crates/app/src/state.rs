@@ -588,7 +588,7 @@ pub fn design_violation_summary(
     })
 }
 
-/// Scene coil ids (`json{N}:…`) the latest report flags as overlapping hardware
+/// Scene coil ids (`json{N}:…`) the latest report flags as hitting hardware
 /// (`HardwareSeverity::Hit`). Empty while no report has run, or when the latest
 /// report is clear. Drives hit-isolation: only these coils stay visible when
 /// [`ViolationFilter::isolate_hits`] is set and this set is non-empty.
@@ -603,7 +603,7 @@ pub fn hit_coil_ids(hardware: &HardwareContacts) -> BTreeSet<String> {
         .collect()
 }
 
-/// Static-hardware `target_key`s with at least one overlapping coil in the latest
+/// Static-hardware `target_key`s with at least one hit coil in the latest
 /// report. Empty while no report has run. A hardware group stays visible under
 /// hit-isolation iff its [`Group::target_key`] is in this set.
 pub fn hit_target_keys(hardware: &HardwareContacts) -> BTreeSet<String> {
@@ -613,7 +613,7 @@ pub fn hit_target_keys(hardware: &HardwareContacts) -> BTreeSet<String> {
     contacts
         .iter()
         .flat_map(|contact| contact.targets.iter())
-        .filter(|target| target.contact.overlapping)
+        .filter(|target| target.severity() == HardwareSeverity::Hit)
         .map(|target| target.target_key.clone())
         .collect()
 }
@@ -1363,35 +1363,40 @@ mod tests {
     }
 
     #[test]
-    fn hit_helpers_select_only_overlapping_coils_and_keys() {
+    fn hit_helpers_select_only_report_hit_coils_and_keys() {
         use hbt_clearance_core::{Contact, HardwareTargetContact};
-        let target = |key: &str, overlapping: bool| HardwareTargetContact {
-            target_key: key.to_string(),
-            target_label: key.to_string(),
-            contact: Contact {
-                gap_mm: if overlapping { 0.0 } else { 3.0 },
-                witness: None,
-                overlapping,
-            },
-            severity: if overlapping {
-                HardwareSeverity::Hit
-            } else {
-                HardwareSeverity::Near
-            },
-            marker: None,
-            regions: Vec::new(),
-            target_convex: true,
-        };
-        // banana_003 overlaps sensors (and is near remc); banana_002 is near vessel
-        // only; banana_005 is clear.
+        let target =
+            |key: &str, severity: HardwareSeverity, overlapping: bool| HardwareTargetContact {
+                target_key: key.to_string(),
+                target_label: key.to_string(),
+                contact: Contact {
+                    gap_mm: if severity == HardwareSeverity::Hit {
+                        0.0
+                    } else {
+                        3.0
+                    },
+                    witness: None,
+                    overlapping,
+                },
+                severity,
+                marker: None,
+                regions: Vec::new(),
+                target_convex: true,
+            };
+        // banana_003 hits sensors (and is near remc); banana_002 is near vessel only;
+        // banana_005 is clear. The overlap flags are deliberately inverted on the
+        // non-clear rows so this pins the report severity as the single authority.
         let report = HardwareContacts(Some(vec![
             HardwareViolation {
                 coil: "json1:banana_003".to_string(),
-                targets: vec![target("sensors", true), target("remc", false)],
+                targets: vec![
+                    target("sensors", HardwareSeverity::Hit, false),
+                    target("remc", HardwareSeverity::Near, true),
+                ],
             },
             HardwareViolation {
                 coil: "json1:banana_002".to_string(),
-                targets: vec![target("vessel", false)],
+                targets: vec![target("vessel", HardwareSeverity::Near, false)],
             },
             HardwareViolation {
                 coil: "json1:banana_005".to_string(),
@@ -1403,7 +1408,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!(hits.contains("json1:banana_003"));
 
-        // Only the overlapping target key is returned; near-only keys are excluded.
+        // Only the hit target key is returned; near-only keys are excluded.
         let keys = hit_target_keys(&report);
         assert_eq!(keys.len(), 1);
         assert!(keys.contains("sensors"));

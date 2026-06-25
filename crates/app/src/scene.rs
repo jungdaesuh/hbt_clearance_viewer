@@ -444,12 +444,12 @@ fn drain_report_worker(report: &mut ReportCtx) {
             let targets = contact
                 .targets
                 .iter()
-                .map(|target| {
-                    if target.contact.overlapping {
-                        format!("{} hit", target.target_label)
-                    } else {
+                .map(|target| match target.severity() {
+                    HardwareSeverity::Hit => format!("{} hit", target.target_label),
+                    HardwareSeverity::Near => {
                         format!("{} {:.1} mm", target.target_label, target.contact.gap_mm)
                     }
+                    HardwareSeverity::Clear => format!("{} clear", target.target_label),
                 })
                 .collect::<Vec<_>>();
             info!(
@@ -627,10 +627,11 @@ fn target_severity(
         .flat_map(|violation| violation.targets.iter())
         .filter(|target| target.target_key == target_key)
     {
-        if target.contact.overlapping {
-            return HardwareSeverity::Hit;
+        match target.severity() {
+            HardwareSeverity::Hit => return HardwareSeverity::Hit,
+            HardwareSeverity::Near => severity = HardwareSeverity::Near,
+            HardwareSeverity::Clear => {}
         }
-        severity = HardwareSeverity::Near;
     }
     severity
 }
@@ -1859,6 +1860,52 @@ mod tests {
         assert_eq!(
             target_severity(&hardware, &visible, "vessel"),
             HardwareSeverity::Hit
+        );
+    }
+
+    #[test]
+    fn target_tint_uses_report_severity_field() {
+        let target = |severity: HardwareSeverity, overlapping: bool| {
+            hbt_clearance_core::HardwareTargetContact {
+                target_key: "vessel".to_string(),
+                target_label: "Vacuum vessel".to_string(),
+                contact: hbt_clearance_core::Contact {
+                    gap_mm: if severity == HardwareSeverity::Hit {
+                        0.0
+                    } else {
+                        2.0
+                    },
+                    witness: None,
+                    overlapping,
+                },
+                severity,
+                marker: None,
+                regions: Vec::new(),
+                target_convex: true,
+            }
+        };
+        let visible = Coils(CoilSet::from_coils(vec![Coil {
+            id: "json1:banana_001".to_string(),
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            frames: None,
+        }]));
+
+        let hit = HardwareContacts(Some(vec![HardwareViolation {
+            coil: "json1:banana_001".to_string(),
+            targets: vec![target(HardwareSeverity::Hit, false)],
+        }]));
+        assert_eq!(
+            target_severity(&hit, &visible, "vessel"),
+            HardwareSeverity::Hit
+        );
+
+        let near = HardwareContacts(Some(vec![HardwareViolation {
+            coil: "json1:banana_001".to_string(),
+            targets: vec![target(HardwareSeverity::Near, true)],
+        }]));
+        assert_eq!(
+            target_severity(&near, &visible, "vessel"),
+            HardwareSeverity::Near
         );
     }
 
