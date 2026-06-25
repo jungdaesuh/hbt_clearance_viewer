@@ -9,6 +9,7 @@
 pub mod camera;
 pub mod coil_pairs;
 pub mod coils;
+mod contact_status;
 pub mod csv_load;
 pub mod cutaway;
 pub mod materials;

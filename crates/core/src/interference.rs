@@ -291,28 +291,34 @@ pub struct HardwareViolation {
 }
 
 impl HardwareViolation {
-    /// Whether this coil intersects any static hardware target.
+    /// Whether this coil's report contains any hit against a static hardware target.
     pub fn overlapping(&self) -> bool {
-        self.targets.iter().any(|target| target.contact.overlapping)
+        self.targets
+            .iter()
+            .any(|target| target.severity() == HardwareSeverity::Hit)
     }
 
     /// Highest severity over this coil's target records.
     pub fn severity(&self) -> HardwareSeverity {
         if self.overlapping() {
             HardwareSeverity::Hit
-        } else if self.targets.is_empty() {
-            HardwareSeverity::Clear
-        } else {
+        } else if self
+            .targets
+            .iter()
+            .any(|target| target.severity() == HardwareSeverity::Near)
+        {
             HardwareSeverity::Near
+        } else {
+            HardwareSeverity::Clear
         }
     }
 
-    /// Labels of overlapping hardware targets only; used by legacy callers that
-    /// intentionally ignore near misses.
+    /// Labels of hit hardware targets only; used by legacy callers that intentionally
+    /// ignore near misses.
     pub fn touching_labels(&self) -> Vec<String> {
         self.targets
             .iter()
-            .filter(|target| target.contact.overlapping)
+            .filter(|target| target.severity() == HardwareSeverity::Hit)
             .map(|target| target.target_label.clone())
             .collect()
     }
@@ -1881,5 +1887,43 @@ mod convexity_tests {
         assert!(!record(false, vec![region(None)]).depth_is_lower_bound());
         // convex target, no region/depth → false
         assert!(!record(true, Vec::new()).depth_is_lower_bound());
+    }
+
+    #[test]
+    fn hardware_violation_rollup_uses_target_severity_field() {
+        let target =
+            |label: &str, severity: HardwareSeverity, overlapping: bool| HardwareTargetContact {
+                target_key: label.to_string(),
+                target_label: label.to_string(),
+                contact: Contact {
+                    gap_mm: if severity == HardwareSeverity::Hit {
+                        0.0
+                    } else {
+                        2.0
+                    },
+                    witness: None,
+                    overlapping,
+                },
+                severity,
+                marker: None,
+                regions: Vec::new(),
+                target_convex: true,
+            };
+
+        let hit = HardwareViolation {
+            coil: "coil".to_string(),
+            targets: vec![target("sensors", HardwareSeverity::Hit, false)],
+        };
+        assert!(hit.overlapping());
+        assert_eq!(hit.severity(), HardwareSeverity::Hit);
+        assert_eq!(hit.touching_labels(), vec!["sensors".to_string()]);
+
+        let near = HardwareViolation {
+            coil: "coil".to_string(),
+            targets: vec![target("vessel", HardwareSeverity::Near, true)],
+        };
+        assert!(!near.overlapping());
+        assert_eq!(near.severity(), HardwareSeverity::Near);
+        assert!(near.touching_labels().is_empty());
     }
 }

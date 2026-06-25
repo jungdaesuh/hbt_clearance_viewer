@@ -10,9 +10,14 @@ use bevy::picking::mesh_picking::MeshPickingPlugin;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use hbt_clearance_core::{CoilPairSeverity, HardwareSeverity};
+use hbt_clearance_core::CoilPairSeverity;
 
 use crate::coil_pairs::{CoilPairRow, CoilPairView};
+use crate::contact_status::{
+    marker_count_for_target, row_severity, row_status, status_label, status_measure_text,
+    target_row_order, TargetRowStatus,
+};
+use crate::palette::Severity;
 use crate::state::{
     AppParams, Clearance, CoilTag, Coils, FluxSurfaceTag, GroupTag, HardwareContacts, PartLabel,
 };
@@ -156,19 +161,20 @@ fn part_tooltip(
     }
 }
 
-/// Clearance summary line for one static-hardware target: its worst severity and the
-/// visible coils contacting it, each with its gap (`hit` for an overlap, `N.N mm`
-/// otherwise). `None` when no report exists yet or no visible coil contacts the
-/// target. Only coils in the current `Coils` set count, so a hidden design never
-/// shows a stale contact (mirrors `scene::target_severity`).
+/// Clearance summary line for one static-hardware target. The headline names the
+/// same severity/count the report row would show, while each coil uses the shared
+/// signed-clearance text (`≤0.0 mm`, `-N.N mm`, or `N.N mm`). Region hits can spawn
+/// more 3D balls than coils, so the headline adds a marker count when it differs.
+/// `None` when no report exists yet or no visible coil contacts the target. Only
+/// coils in the current `Coils` set count, so a hidden design never shows a stale
+/// contact (mirrors `scene::target_severity`).
 fn hardware_clearance_line(
     hardware: &HardwareContacts,
     coils: &Coils,
     target_key: &str,
 ) -> Option<String> {
     let violations = hardware.0.as_ref()?;
-    let mut worst = HardwareSeverity::Clear;
-    let mut offenders: Vec<String> = Vec::new();
+    let mut offenders: Vec<HardwareTooltipContact> = Vec::new();
     for violation in violations
         .iter()
         .filter(|violation| coils.0.iter().any(|coil| coil.id == violation.coil))
@@ -178,29 +184,84 @@ fn hardware_clearance_line(
             .iter()
             .filter(|target| target.target_key == target_key)
         {
-            if target.contact.overlapping {
-                worst = HardwareSeverity::Hit;
-                offenders.push(format!("{} hit", violation.coil));
-            } else {
-                if worst == HardwareSeverity::Clear {
-                    worst = HardwareSeverity::Near;
-                }
-                offenders.push(format!(
-                    "{} {:.1} mm",
-                    violation.coil, target.contact.gap_mm
-                ));
-            }
+            offenders.push(HardwareTooltipContact {
+                coil: violation.coil.clone(),
+                status: row_status(target),
+                marker_count: marker_count_for_target(target),
+            });
         }
     }
     if offenders.is_empty() {
         return None;
     }
-    let label = match worst {
-        HardwareSeverity::Hit => "HIT",
-        HardwareSeverity::Near => "near",
-        HardwareSeverity::Clear => "clear",
+    offenders
+        .sort_by(|a, b| target_row_order(a.status, b.status).then_with(|| a.coil.cmp(&b.coil)));
+    Some(format!(
+        "{}: {}",
+        hardware_tooltip_headline(&offenders),
+        offenders
+            .iter()
+            .map(HardwareTooltipContact::detail_text)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+struct HardwareTooltipContact {
+    coil: String,
+    status: TargetRowStatus,
+    marker_count: usize,
+}
+
+impl HardwareTooltipContact {
+    fn detail_text(&self) -> String {
+        format!("{} {}", self.coil, status_measure_text(self.status))
+    }
+}
+
+fn hardware_tooltip_headline(offenders: &[HardwareTooltipContact]) -> String {
+    [Severity::Hit, Severity::Near]
+        .into_iter()
+        .filter_map(|severity| hardware_tooltip_group(offenders, severity))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn hardware_tooltip_group(
+    offenders: &[HardwareTooltipContact],
+    severity: Severity,
+) -> Option<String> {
+    let matching: Vec<&HardwareTooltipContact> = offenders
+        .iter()
+        .filter(|offender| row_severity(offender.status) == severity)
+        .collect();
+    let count = matching.len();
+    if count == 0 {
+        return None;
+    }
+    let marker_count: usize = matching.iter().map(|offender| offender.marker_count).sum();
+    let marker_suffix = if severity == Severity::Hit && marker_count > count {
+        format!(" · {marker_count} markers")
+    } else {
+        String::new()
     };
-    Some(format!("{label}: {}", offenders.join(", ")))
+    let status = matching[0].status;
+    Some(format!(
+        "{} {} {}{}{}",
+        severity.glyph(),
+        status_label(status),
+        count,
+        plural("coil", count),
+        marker_suffix
+    ))
+}
+
+fn plural(noun: &str, count: usize) -> String {
+    if count == 1 {
+        format!(" {noun}")
+    } else {
+        format!(" {noun}s")
+    }
 }
 
 /// `On<Pointer<Out>>`: hide the tooltip when the pointer leaves any pickable mesh,
@@ -317,7 +378,10 @@ mod tests {
     use super::*;
     use crate::coil_pairs::build_coil_pair_view;
     use crate::state::CoilKind;
-    use hbt_clearance_core::{Coil, CoilFamily, CoilSet, Contact, Frame, PairContact};
+    use hbt_clearance_core::{
+        Coil, CoilFamily, CoilSet, Contact, ContactRegion, Frame, HardwareSeverity,
+        HardwareTargetContact, HardwareViolation, PairContact, Witness,
+    };
 
     fn coil(id: &str, family: CoilFamily) -> Coil {
         let points = vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]];
@@ -347,6 +411,40 @@ mod tests {
                 witness: None,
                 overlapping,
             },
+        }
+    }
+
+    fn target_contact(
+        target_key: &str,
+        overlapping: bool,
+        gap_mm: f32,
+        depths: &[f32],
+    ) -> HardwareTargetContact {
+        HardwareTargetContact {
+            target_key: target_key.to_string(),
+            target_label: "Conducting shells".to_string(),
+            contact: Contact {
+                gap_mm,
+                witness: None,
+                overlapping,
+            },
+            severity: if overlapping {
+                HardwareSeverity::Hit
+            } else {
+                HardwareSeverity::Near
+            },
+            marker: Some(Witness {
+                on_a: [0.0, 0.0, 0.0],
+                on_b: [0.0, 0.0, 0.0],
+            }),
+            regions: depths
+                .iter()
+                .map(|&deepest_mm| ContactRegion {
+                    representative: [0.0, 0.0, 0.0],
+                    deepest_mm: Some(deepest_mm),
+                })
+                .collect(),
+            target_convex: true,
         }
     }
 
@@ -396,5 +494,31 @@ mod tests {
         .expect("loaded cross-family rows should produce a swept status line");
 
         assert!(tooltip.contains("swept banana↔umbilic: no hit for this coil"));
+    }
+
+    #[test]
+    fn hardware_tooltip_uses_report_status_text_and_marker_count() {
+        let hardware = HardwareContacts(Some(vec![
+            HardwareViolation {
+                coil: "json3:coil1".to_string(),
+                targets: vec![target_contact("shells", true, 0.0, &[])],
+            },
+            HardwareViolation {
+                coil: "json4:coil2".to_string(),
+                targets: vec![target_contact("shells", true, 0.0, &[6.5, 1.0])],
+            },
+        ]));
+        let coils = Coils(CoilSet::from_coils(vec![
+            coil("json3:coil1", CoilFamily::Umbilic),
+            coil("json4:coil2", CoilFamily::Umbilic),
+        ]));
+
+        let line = hardware_clearance_line(&hardware, &coils, "shells")
+            .expect("visible shell hits should produce tooltip text");
+
+        assert_eq!(
+            line,
+            "✕ HIT 2 coils · 3 markers: json4:coil2 -6.5 mm, json3:coil1 ≤0.0 mm"
+        );
     }
 }
