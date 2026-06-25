@@ -6,7 +6,8 @@
 //! cutaway clips them and per-coil colour can be mutated in place. Tubes are always
 //! shown; packs only in `ViewMode::AsBuilt`. Colour follows `ColorMode` (±pair
 //! grouping by circular-mean φ, or red/amber/green clearance status). The
-//! worst-pair callout is drawn each frame from `Clearance.cc_loc`.
+//! pair callout is drawn each frame from a focused pair, the closest failing
+//! banana↔umbilic pair, or the clearance report's `cc_loc`.
 //!
 //! Lengths are in metres (the core/geom contract). Colours are sRGB hex, matching
 //! the HTML palette byte-for-byte.
@@ -16,9 +17,9 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use hbt_clearance_core::geom;
-use hbt_clearance_core::{Coil, CoilFamily, CoilSet, Status};
+use hbt_clearance_core::{Coil, CoilFamily, CoilPairSeverity, CoilSet, Status};
 
-use crate::coil_pairs::{CoilPairKey, CoilPairView, FocusedCoilPair, HoveredCoilPair};
+use crate::coil_pairs::{CoilPairKey, CoilPairRow, CoilPairView, FocusedCoilPair, HoveredCoilPair};
 use crate::materials::{clip_material, ClipMaterial};
 use crate::orient::AidGizmos;
 use crate::palette::Severity;
@@ -73,6 +74,8 @@ const CALLOUT_MARKER_RADIUS_M: f32 = 0.008;
 const ACCENT_BLUE: Color = Color::srgb_u8(0x5b, 0x9d, 0xff);
 const BRIDGE_WIDTH_OFFSET_M: f32 = 0.0025;
 const FAMILY_GLYPH_CAP_HALF_M: f32 = 0.011;
+const OVERLAP_BEACON_RADIUS_M: f32 = 0.035;
+const OVERLAP_BEACON_LIFT_M: f32 = 0.050;
 
 // --- Run conditions ---------------------------------------------------------
 //
@@ -458,41 +461,37 @@ fn srgb_hex(hex: u32) -> Color {
 
 // --- callout ----------------------------------------------------------------
 
-/// Draw the worst-pair callout (HTML `drawCallout`): a white line between the two
-/// nearest centerline points plus a small white sphere at each end. The HTML
-/// callout lives under the Z-up→Y-up `MachineRoot`; gizmos render in world space,
-/// so we apply that same −π/2 X rotation to put the line in the rendered frame.
-/// Drawn in the `AidGizmos` group so the callout reads THROUGH the translucent
-/// vessel (the Phase-4 negative `depth_bias` layer).
+/// Draw the active pair callout. Pair-specific rows use their surface witness when
+/// present, and overlapping hit rows fall back to that pair's nearest centerline
+/// points because the core contact contract has no overlap witness. The legacy
+/// clearance callout uses the report's global `cc_loc`.
+///
+/// The HTML callout lives under the Z-up→Y-up `MachineRoot`; gizmos render in world
+/// space, so we apply that same −π/2 X rotation to put the line in the rendered
+/// frame. Drawn in the `AidGizmos` group so the callout reads THROUGH the
+/// translucent vessel (the Phase-4 negative `depth_bias` layer).
 fn draw_callout(
     clearance: Res<Clearance>,
+    coils: Res<Coils>,
     pair_view: Res<CoilPairView>,
     focused_pair: Res<FocusedCoilPair>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     mut gizmos: Gizmos<AidGizmos>,
 ) {
     if let Some(row) = pair_view.focused_row(&focused_pair) {
-        if let Some(witness) = row.witness {
-            let rot = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-            let a = rot * point_to_vec3_f32(witness.on_a);
-            let b = rot * point_to_vec3_f32(witness.on_b);
-            let camera = cameras.single().ok();
-            draw_pair_bridge(&mut gizmos, row.cross_type, row.gap_mm, a, b, camera);
-            if let Some(camera) = camera {
-                draw_family_glyph_cap(&mut gizmos, a, row.family_a, camera);
-                draw_family_glyph_cap(&mut gizmos, b, row.family_b, camera);
-            } else {
-                gizmos.sphere(
-                    a,
-                    CALLOUT_MARKER_RADIUS_M,
-                    coil_family_marker_color(row.family_a),
-                );
-                gizmos.sphere(
-                    b,
-                    CALLOUT_MARKER_RADIUS_M * 1.25,
-                    coil_family_marker_color(row.family_b),
-                );
-            }
+        if draw_pair_callout(row, &coils.0, cameras.single().ok(), &mut gizmos) {
+            return;
+        }
+    }
+    if let Some(summary) = pair_view.cross_summary() {
+        if summary.closest.severity != CoilPairSeverity::Clear
+            && draw_pair_callout(
+                &summary.closest,
+                &coils.0,
+                cameras.single().ok(),
+                &mut gizmos,
+            )
+        {
             return;
         }
     }
@@ -508,6 +507,102 @@ fn draw_callout(
     gizmos.line(a, b, Color::WHITE);
     gizmos.sphere(a, CALLOUT_MARKER_RADIUS_M, Color::WHITE);
     gizmos.sphere(b, CALLOUT_MARKER_RADIUS_M, Color::WHITE);
+}
+
+fn draw_pair_callout(
+    row: &CoilPairRow,
+    coils: &CoilSet,
+    camera: Option<&GlobalTransform>,
+    gizmos: &mut Gizmos<AidGizmos>,
+) -> bool {
+    let Some([a, b]) = pair_callout_points(row, coils) else {
+        return false;
+    };
+    let rot = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    let a = rot * a;
+    let b = rot * b;
+    draw_pair_bridge(gizmos, row.cross_type, row.gap_mm, a, b, camera);
+    if row.severity == CoilPairSeverity::Hit && row.witness.is_none() {
+        draw_overlap_beacon(gizmos, (a + b) * 0.5, camera, gap_ramp_color(row.gap_mm));
+    }
+    if let Some(camera) = camera {
+        draw_family_glyph_cap(gizmos, a, row.family_a, camera);
+        draw_family_glyph_cap(gizmos, b, row.family_b, camera);
+    } else {
+        gizmos.sphere(
+            a,
+            CALLOUT_MARKER_RADIUS_M,
+            coil_family_marker_color(row.family_a),
+        );
+        gizmos.sphere(
+            b,
+            CALLOUT_MARKER_RADIUS_M * 1.25,
+            coil_family_marker_color(row.family_b),
+        );
+    }
+    true
+}
+
+fn draw_overlap_beacon(
+    gizmos: &mut Gizmos<AidGizmos>,
+    center: Vec3,
+    camera: Option<&GlobalTransform>,
+    color: Color,
+) {
+    if let Some(camera) = camera {
+        let center = overlap_beacon_center(center, camera.translation());
+        let right = camera.right().as_vec3() * OVERLAP_BEACON_RADIUS_M;
+        let up = camera.up().as_vec3() * OVERLAP_BEACON_RADIUS_M;
+        let corners = [center + up, center + right, center - up, center - right];
+        for index in 0..corners.len() {
+            gizmos.line(corners[index], corners[(index + 1) % corners.len()], color);
+        }
+        gizmos.line(center - right, center + right, color);
+        gizmos.line(center - up, center + up, color);
+    } else {
+        gizmos.sphere(center, OVERLAP_BEACON_RADIUS_M, color);
+    }
+}
+
+fn overlap_beacon_center(center: Vec3, camera_translation: Vec3) -> Vec3 {
+    center + (camera_translation - center).normalize_or_zero() * OVERLAP_BEACON_LIFT_M
+}
+
+fn pair_callout_points(row: &CoilPairRow, coils: &CoilSet) -> Option<[Vec3; 2]> {
+    if let Some(witness) = row.witness {
+        return Some([
+            point_to_vec3_f32(witness.on_a),
+            point_to_vec3_f32(witness.on_b),
+        ]);
+    }
+    if row.severity == CoilPairSeverity::Clear {
+        return None;
+    }
+    let a = coils.get(&row.a)?;
+    let b = coils.get(&row.b)?;
+    nearest_centerline_points(a, b).map(|[a, b]| [point_to_vec3(a), point_to_vec3(b)])
+}
+
+fn nearest_centerline_points(a: &Coil, b: &Coil) -> Option<[[f64; 3]; 2]> {
+    let mut best = None;
+    let mut best_d2 = f64::INFINITY;
+    for &pa in &a.points {
+        for &pb in &b.points {
+            let d2 = point_dist2(pa, pb);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = Some([pa, pb]);
+            }
+        }
+    }
+    best
+}
+
+fn point_dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
 }
 
 fn coil_family_marker_color(family: CoilFamily) -> Color {
@@ -721,6 +816,53 @@ mod tests {
         assert!(cross_offsets.contains(&Vec3::ZERO));
         assert!(cross_offsets.contains(&(Vec3::X * BRIDGE_WIDTH_OFFSET_M)));
         assert!(cross_offsets.contains(&(-Vec3::X * BRIDGE_WIDTH_OFFSET_M)));
+    }
+
+    #[test]
+    fn overlapping_pair_without_witness_uses_pair_specific_centerline_points() {
+        let coils = CoilSet::from_coils(vec![
+            Coil::new(
+                "banana".to_string(),
+                vec![[0.0, 0.0, 0.0], [0.20, 0.0, 0.0]],
+            ),
+            Coil::new(
+                "umbilic".to_string(),
+                vec![[1.0, 0.0, 0.0], [0.21, 0.0, 0.0]],
+            ),
+        ]);
+        let row = CoilPairRow {
+            a: "banana".to_string(),
+            b: "umbilic".to_string(),
+            family_a: CoilFamily::Banana,
+            family_b: CoilFamily::Umbilic,
+            pair_family: hbt_clearance_core::CoilPairFamily::CrossType,
+            cross_type: true,
+            severity: CoilPairSeverity::Hit,
+            gap_mm: 0.0,
+            overlapping: true,
+            witness: None,
+        };
+
+        let [a, b] = pair_callout_points(&row, &coils).expect("hit pair should draw");
+
+        assert!(
+            a.distance(Vec3::new(0.20, 0.0, 0.0)) < 1e-6,
+            "banana endpoint should be the nearest point on that pair"
+        );
+        assert!(
+            b.distance(Vec3::new(0.21, 0.0, 0.0)) < 1e-6,
+            "umbilic endpoint should be the nearest point on that pair"
+        );
+    }
+
+    #[test]
+    fn overlap_beacon_lifts_toward_camera() {
+        let center = Vec3::new(1.0, 2.0, 3.0);
+        let camera = Vec3::new(1.0, 2.0, 4.0);
+
+        let lifted = overlap_beacon_center(center, camera);
+
+        assert_eq!(lifted, Vec3::new(1.0, 2.0, 3.0 + OVERLAP_BEACON_LIFT_M));
     }
 
     #[test]

@@ -17,6 +17,7 @@
 //! job shares them by `Arc`. A PreUpdate system then keeps [`Clearance`] +
 //! [`Interference`] in sync with the coils.
 
+use crate::coil_pairs::{build_coil_pair_view, CrossFamilySummary};
 use crate::materials::{clip_material, ClipMaterial};
 use crate::orient::AidGizmos;
 use crate::palette::Severity;
@@ -30,9 +31,9 @@ use bevy::gltf::{Gltf, GltfMesh, GltfNode};
 use bevy::prelude::*;
 use bevy::tasks::{block_on, futures_lite::future, AsyncComputeTaskPool, Task};
 use hbt_clearance_core::{
-    cad_surface_deviation, compute, geom, CadDeviationError, CadDeviationReport, HardwareGroup,
-    HardwareSeverity, HardwareTarget, HardwareViolation, InterferenceReport, MachineShapes,
-    HARDWARE_NEAR_MISS_MM,
+    cad_surface_deviation, compute, geom, CadDeviationError, CadDeviationReport, CoilPairSeverity,
+    CoilSet, HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation,
+    InterferenceReport, MachineShapes, HARDWARE_NEAR_MISS_MM,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -73,6 +74,7 @@ struct ReportComputeResult {
     job_id: u64,
     elapsed: Duration,
     interference: InterferenceReport,
+    coil_pair_summary: CoilPairContactSummary,
     cad_deviation: Option<Result<CadDeviationReport, CadDeviationError>>,
     /// Per-coil coil↔hardware violations; always computed, since the shapes the
     /// job runs against are required to carry every static-hardware target.
@@ -424,6 +426,7 @@ fn drain_report_worker(report: &mut ReportCtx) {
         result.job_id,
         result.elapsed.as_secs_f64()
     );
+    log_coil_pair_contacts(&result.coil_pair_summary);
     if let Some(contacts) = &report.hardware.0 {
         let hits = contacts.iter().filter(|c| c.overlapping()).count();
         let near = contacts
@@ -467,6 +470,68 @@ fn severity_name(severity: HardwareSeverity) -> &'static str {
     }
 }
 
+fn log_coil_pair_contacts(summary: &CoilPairContactSummary) {
+    info!(
+        "coil-coil contacts: {}/{} pairs hit; {} near misses; cross-family {}/{} hit; {} near",
+        summary.hit_pairs,
+        summary.total_pairs,
+        summary.near_pairs,
+        summary.cross.as_ref().map_or(0, |cross| cross.touching),
+        summary.cross.as_ref().map_or(0, |cross| cross.total),
+        summary.cross.as_ref().map_or(0, |cross| cross.near),
+    );
+    if let Some(cross) = &summary.cross {
+        let closest = &cross.closest;
+        info!(
+            "  closest cross-family {} ({}) ⇄ {} ({}) {} {:.1} mm",
+            closest.a,
+            crate::coil_pairs::family_label(closest.family_a),
+            closest.b,
+            crate::coil_pairs::family_label(closest.family_b),
+            coil_pair_severity_name(closest.severity),
+            closest.gap_mm,
+        );
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CoilPairContactSummary {
+    total_pairs: usize,
+    hit_pairs: usize,
+    near_pairs: usize,
+    cross: Option<CrossFamilySummary>,
+}
+
+fn summarize_coil_pair_contacts(
+    coils: &CoilSet,
+    interference: &InterferenceReport,
+) -> CoilPairContactSummary {
+    let view = build_coil_pair_view(coils, interference.coil_coil.clone());
+    let mut hit_pairs = 0;
+    let mut near_pairs = 0;
+    for row in view.rows() {
+        match row.severity {
+            CoilPairSeverity::Hit => hit_pairs += 1,
+            CoilPairSeverity::Near => near_pairs += 1,
+            CoilPairSeverity::Clear => {}
+        }
+    }
+    CoilPairContactSummary {
+        total_pairs: view.rows().len(),
+        hit_pairs,
+        near_pairs,
+        cross: view.cross_summary(),
+    }
+}
+
+fn coil_pair_severity_name(severity: CoilPairSeverity) -> &'static str {
+    match severity {
+        CoilPairSeverity::Clear => "clear",
+        CoilPairSeverity::Near => "near",
+        CoilPairSeverity::Hit => "hit",
+    }
+}
+
 fn start_report_job(
     report_worker: &mut ReportComputeWorker,
     report_status: &mut ReportComputeStatus,
@@ -491,6 +556,7 @@ fn start_report_job(
     report_worker.pending_task = Some(AsyncComputeTaskPool::get().spawn(async move {
         let started_at = Instant::now();
         let report = shapes.machine_report(&coils, &params, HARDWARE_NEAR_MISS_MM);
+        let coil_pair_summary = summarize_coil_pair_contacts(&coils, &report.interference);
         let cad_deviation = if cad_coils.is_empty() {
             None
         } else {
@@ -500,6 +566,7 @@ fn start_report_job(
             job_id,
             elapsed: started_at.elapsed(),
             interference: report.interference,
+            coil_pair_summary,
             cad_deviation,
             hardware_contacts: Some(report.hardware),
         }
@@ -1093,6 +1160,80 @@ mod tests {
             effective_severity(HardwareSeverity::Hit, true),
             HardwareSeverity::Hit
         );
+    }
+
+    #[test]
+    fn coil_pair_summary_counts_cross_family_hits_and_near_misses() {
+        use hbt_clearance_core::{Contact, Frame, PairContact};
+
+        let report = InterferenceReport {
+            coil_coil: vec![
+                PairContact {
+                    a: "banana_a".to_string(),
+                    b: "banana_b".to_string(),
+                    contact: Contact {
+                        gap_mm: 12.0,
+                        witness: None,
+                        overlapping: false,
+                    },
+                },
+                PairContact {
+                    a: "banana_a".to_string(),
+                    b: "umbilic_a".to_string(),
+                    contact: Contact {
+                        gap_mm: 3.0,
+                        witness: None,
+                        overlapping: false,
+                    },
+                },
+                PairContact {
+                    a: "banana_b".to_string(),
+                    b: "umbilic_a".to_string(),
+                    contact: Contact {
+                        gap_mm: 0.0,
+                        witness: None,
+                        overlapping: true,
+                    },
+                },
+            ],
+            coil_vessel: Vec::new(),
+            coil_shell: Vec::new(),
+            cc_min_mm: 0.0,
+            cc_min_pair: ["banana_b".to_string(), "umbilic_a".to_string()],
+            vessel_min_mm: f32::INFINITY,
+            shell_min_mm: f32::INFINITY,
+        };
+        let points = vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.0, 0.0]];
+        let frame = Frame {
+            tangent: [1.0, 0.0, 0.0],
+            radial: [0.0, 1.0, 0.0],
+            tangential: [0.0, 0.0, 1.0],
+        };
+        let coils = CoilSet::from_coils(vec![
+            Coil::new("banana_a".to_string(), points.clone()),
+            Coil::new("banana_b".to_string(), points.clone()),
+            Coil {
+                id: "umbilic_a".to_string(),
+                points,
+                frames: Some(vec![frame; 3]),
+            },
+        ]);
+
+        let summary = summarize_coil_pair_contacts(&coils, &report);
+
+        assert_eq!(summary.total_pairs, 3);
+        assert_eq!(summary.hit_pairs, 1);
+        assert_eq!(summary.near_pairs, 1);
+        let cross = summary
+            .cross
+            .expect("cross-family pairs should be summarized");
+        assert_eq!(cross.total, 2);
+        assert_eq!(cross.touching, 1);
+        assert_eq!(cross.near, 1);
+        assert_eq!(cross.closest.a, "banana_b");
+        assert_eq!(cross.closest.b, "umbilic_a");
+        assert_eq!(cross.closest.severity, CoilPairSeverity::Hit);
+        assert_eq!(cross.closest.gap_mm, 0.0);
     }
 
     #[test]
