@@ -24,8 +24,7 @@ fn main() {
     let path = repo_root.join(STATIC_HARDWARE_KEYS_MANIFEST_PATH);
 
     let json = static_hardware_keys_manifest_json();
-    std::fs::write(&path, &json)
-        .unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
+    std::fs::write(&path, &json).unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
 
     println!("wrote {}", path.display());
     print!("{json}");

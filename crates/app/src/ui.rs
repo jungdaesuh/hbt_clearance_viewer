@@ -25,6 +25,10 @@ use bevy::prelude::*;
 use bevy::ui::{ComputedNode, OverflowAxis, RelativeCursorPosition, ScrollPosition};
 
 use crate::camera::{CameraCommand, CameraMode};
+use crate::coil_pairs::{
+    family_glyph, family_label, CoilPairKey, CoilPairRow, CoilPairView, FocusedCoilPair,
+    HoveredCoilPair, SelectedCoils,
+};
 use crate::csv_load::{
     apply_visible_dataset, DropHover, OpenDesignDialogRequest, RemoveDesignRequest,
 };
@@ -41,8 +45,8 @@ use crate::state::{
     ReportComputeStatus, ViewMode, ViolationFilter,
 };
 use hbt_clearance_core::{
-    HardwareGroup, HardwareSeverity, HardwareTargetContact, HardwareViolation, Params,
-    HARDWARE_NEAR_MISS_MM,
+    CoilFamily, CoilPairSeverity, HardwareGroup, HardwareSeverity, HardwareTargetContact,
+    HardwareViolation, Params, HARDWARE_NEAR_MISS_MM,
 };
 
 /// Installs the UI: one startup spawn of the whole tree, plus the per-frame
@@ -98,7 +102,15 @@ impl Plugin for UiPlugin {
                     update_design_load_target,
                     sync_violation_toggles,
                     sync_aids_checkbox,
+                ),
+            )
+            .add_systems(
+                Update,
+                (
                     sync_loaded_design_list,
+                    sync_coil_pair_matrix,
+                    sync_coil_pair_hover_text,
+                    sync_hud_cross_pair_button,
                     sync_selection_inspector,
                     sync_controls_overlay,
                     sync_fly_badge,
@@ -415,6 +427,13 @@ enum Action {
     FocusContactPoint {
         point: [f32; 3],
         line: String,
+    },
+    SelectCoilFamily(CoilFamily),
+    SelectAllCoils,
+    ClearSelectedCoils,
+    FocusCoilPair {
+        a: String,
+        b: String,
     },
 }
 
@@ -1025,6 +1044,8 @@ fn spawn_hud(commands: &mut Commands, parent: Entity, params: &Params) {
         ))
         .insert(ChildOf(panel));
 
+    add_hud_cross_pair_button(commands, panel);
+
     // The limits are read from the live `Params` so the methodology note always agrees
     // with the status dots (which threshold against the same fields). `cc_limit_mm` /
     // `coil_plasma_limit_mm` are not overridden by `apply_meta`, so formatting them once
@@ -1051,6 +1072,30 @@ fn spawn_hud(commands: &mut Commands, parent: Entity, params: &Params) {
         .insert(ChildOf(panel));
 
     spawn_provenance_subpanel(commands, panel);
+}
+
+#[derive(Component)]
+struct HudCrossPairButtonSection;
+
+#[derive(Component)]
+struct HudCrossPairButtonList;
+
+fn add_hud_cross_pair_button(commands: &mut Commands, parent: Entity) {
+    let section = commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                display: Display::None,
+                margin: UiRect::top(px(4.0)),
+                ..default()
+            },
+            HudCrossPairButtonSection,
+        ))
+        .insert(ChildOf(parent))
+        .id();
+    commands
+        .spawn((Node::default(), HudCrossPairButtonList))
+        .insert(ChildOf(section));
 }
 
 /// The collapsible "Loaded design" provenance sub-panel: a clickable header row
@@ -1164,6 +1209,8 @@ fn spawn_tools(commands: &mut Commands, parent: Entity) {
     add_violation_toggle(commands, scroll, ViolationToggle::WorstViolationFirst);
     add_violation_toggle(commands, scroll, ViolationToggle::NewestLoadedFirst);
     add_loaded_design_list(commands, scroll);
+    add_coil_selection_controls(commands, scroll);
+    add_coil_pair_matrix(commands, scroll);
     add_selection_inspector(commands, scroll);
 
     // Pinned action bar: a flex sibling below the scroll region (`flex_shrink: 0`),
@@ -1938,6 +1985,9 @@ fn hardware_label_for_key(key: &'static str) -> &'static str {
 struct SelectionInspectorInputs<'w> {
     selected: Res<'w, Selected>,
     focused: Res<'w, FocusedViolation>,
+    selected_coils: Res<'w, SelectedCoils>,
+    focused_pair: Res<'w, FocusedCoilPair>,
+    pair_view: Res<'w, CoilPairView>,
     hardware: Res<'w, HardwareContacts>,
     loaded_jsons: Res<'w, LoadedJsonDesigns>,
     status: Res<'w, ReportComputeStatus>,
@@ -1961,6 +2011,9 @@ fn sync_selection_inspector(
 ) {
     if !inputs.selected.is_changed()
         && !inputs.focused.is_changed()
+        && !inputs.selected_coils.is_changed()
+        && !inputs.focused_pair.is_changed()
+        && !inputs.pair_view.is_changed()
         && !inputs.hardware.is_changed()
         && !inputs.loaded_jsons.is_changed()
         && !inputs.status.is_changed()
@@ -2021,7 +2074,7 @@ fn sync_selection_inspector(
                             group.label(),
                             status,
                             focused_region.is_some(),
-                            InspectorRowAction::SelectHardware(group.key()),
+                            InspectorRowAction::Hardware(group.key()),
                         );
                         // The focused row unrolls its individual contact points —
                         // one clickable machine-coordinate line per extracted
@@ -2040,6 +2093,13 @@ fn sync_selection_inspector(
                 }
                 None => add_inspector_note(&mut commands, list, pending_note),
             }
+            add_coil_pair_contact_rows(
+                &mut commands,
+                list,
+                coil_id,
+                &inputs.pair_view,
+                &inputs.focused_pair,
+            );
         }
         Selected::Hardware(key) => {
             add_inspector_header(&mut commands, list, hardware_label_for_key(key));
@@ -2068,7 +2128,7 @@ fn sync_selection_inspector(
                             &label,
                             status,
                             is_focused,
-                            InspectorRowAction::SelectCoil {
+                            InspectorRowAction::Coil {
                                 coil: coil.clone(),
                                 target_key: key,
                                 region,
@@ -2127,6 +2187,153 @@ fn add_inspector_header(commands: &mut Commands, parent: Entity, title: &str) {
         .insert(ChildOf(parent));
 }
 
+fn add_coil_pair_contact_rows(
+    commands: &mut Commands,
+    parent: Entity,
+    coil_id: &str,
+    pair_view: &CoilPairView,
+    focused_pair: &FocusedCoilPair,
+) {
+    let rows = pair_view.contacts_of(coil_id);
+    if rows.is_empty() {
+        return;
+    }
+    add_inspector_note(commands, parent, "touches other coils");
+    for row in rows {
+        let Some(other) = row.other(coil_id) else {
+            continue;
+        };
+        let other_family = row.family_of(other).unwrap_or(CoilFamily::Banana);
+        let label = coil_pair_inspector_label(row, other, other_family);
+        let focused = pair_focused(focused_pair, &row.a, &row.b);
+        add_coil_pair_inspector_row(
+            commands,
+            parent,
+            &label,
+            row,
+            focused,
+            InspectorRowAction::CoilPair {
+                a: row.a.clone(),
+                b: row.b.clone(),
+                selected: other.to_string(),
+            },
+        );
+    }
+}
+
+fn coil_pair_inspector_label(row: &CoilPairRow, other: &str, other_family: CoilFamily) -> String {
+    let bridge = if row.cross_type { "⇄" } else { "-" };
+    format!(
+        "{bridge} {} {}",
+        family_glyph(other_family),
+        middle_ellipsize(other, 20)
+    )
+}
+
+fn add_coil_pair_inspector_row(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    row_data: &CoilPairRow,
+    is_focused: bool,
+    action: InspectorRowAction,
+) {
+    let row = commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: px(7.0),
+                padding: UiRect::axes(px(3.0), px(1.0)),
+                border_radius: BorderRadius::all(px(4.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+            action,
+        ))
+        .insert(ChildOf(parent))
+        .observe(on_inspector_row_click)
+        .observe(on_inspector_row_hover_enter)
+        .observe(on_inspector_row_hover_leave)
+        .id();
+    let label_text = if is_focused {
+        format!("▶ {label}")
+    } else {
+        label.to_string()
+    };
+    commands
+        .spawn((
+            Text::new(label_text),
+            TextFont {
+                font_size: 10.5,
+                ..default()
+            },
+            TextColor(if is_focused {
+                ACCENT
+            } else if row_data.cross_type {
+                TXT
+            } else {
+                DIM
+            }),
+        ))
+        .insert(ChildOf(row));
+    let (status_text, status_color) = coil_pair_status_text(row_data);
+    commands
+        .spawn((
+            Text::new(status_text),
+            TextFont {
+                font_size: 10.5,
+                ..default()
+            },
+            TextColor(if row_data.cross_type {
+                status_color
+            } else {
+                DIM
+            }),
+            Node {
+                flex_shrink: 0.0,
+                ..default()
+            },
+        ))
+        .insert(ChildOf(row));
+}
+
+fn coil_pair_status_text(row: &CoilPairRow) -> (String, Color) {
+    let severity = coil_pair_severity(row.severity);
+    let prefix = severity.glyph();
+    let body = match row.severity {
+        CoilPairSeverity::Hit => {
+            if row.overlapping {
+                "≤0.0 mm".to_string()
+            } else {
+                format!("{:.1} mm", row.gap_mm)
+            }
+        }
+        CoilPairSeverity::Near | CoilPairSeverity::Clear => format!("{:.1} mm", row.gap_mm),
+    };
+    (format!("{prefix} {body}"), severity.color())
+}
+
+fn coil_pair_severity(severity: CoilPairSeverity) -> Severity {
+    match severity {
+        CoilPairSeverity::Hit => Severity::Hit,
+        CoilPairSeverity::Near => Severity::Near,
+        CoilPairSeverity::Clear => Severity::Ok,
+    }
+}
+
+fn coil_pair_focus_point(row: &CoilPairRow) -> Option<Vec3> {
+    row.witness.map(|witness| {
+        zup_to_render([
+            (witness.on_a[0] + witness.on_b[0]) * 0.5,
+            (witness.on_a[1] + witness.on_b[1]) * 0.5,
+            (witness.on_a[2] + witness.on_b[2]) * 0.5,
+        ])
+    })
+}
+
 /// What clicking an inspector row selects — the other side of the displayed
 /// contact, so the inspector doubles as drill-around navigation: a coil row
 /// selects that coil and focuses its contact with the inspected hardware
@@ -2134,7 +2341,7 @@ fn add_inspector_header(commands: &mut Commands, parent: Entity, title: &str) {
 /// Owned data, because rows are rebuilt from the report on every change.
 #[derive(Component, Clone)]
 enum InspectorRowAction {
-    SelectCoil {
+    Coil {
         coil: String,
         target_key: &'static str,
         /// Which contact region the row-level focus lands on — the deepest one
@@ -2142,7 +2349,24 @@ enum InspectorRowAction {
         /// time so the click handler stays report-free.
         region: usize,
     },
-    SelectHardware(&'static str),
+    Hardware(&'static str),
+    CoilPair {
+        a: String,
+        b: String,
+        selected: String,
+    },
+}
+
+#[derive(SystemParam)]
+struct InspectorRowClickCtx<'w, 's> {
+    rows: Query<'w, 's, &'static InspectorRowAction>,
+    markers: Query<'w, 's, (&'static ViolationMarker, &'static GlobalTransform)>,
+    pair_view: Res<'w, CoilPairView>,
+    selected: ResMut<'w, Selected>,
+    focused: ResMut<'w, FocusedViolation>,
+    selected_coils: ResMut<'w, SelectedCoils>,
+    focused_pair: ResMut<'w, FocusedCoilPair>,
+    camera_cmd: MessageWriter<'w, CameraCommand>,
 }
 
 /// Apply a clicked row's [`InspectorRowAction`]. A coil row also flies the camera
@@ -2151,36 +2375,47 @@ enum InspectorRowAction {
 /// A hardware selection leaves the old violation focus to
 /// `selection::clear_stale_violation_focus` (the janitor reacting to the
 /// `Selected` change), keeping the focus writers minimal.
-fn on_inspector_row_click(
-    mut click: On<Pointer<Click>>,
-    rows: Query<&InspectorRowAction>,
-    markers: Query<(&ViolationMarker, &GlobalTransform)>,
-    mut selected: ResMut<Selected>,
-    mut focused: ResMut<FocusedViolation>,
-    mut camera_cmd: MessageWriter<CameraCommand>,
-) {
-    let Ok(action) = rows.get(click.entity) else {
+fn on_inspector_row_click(mut click: On<Pointer<Click>>, mut ctx: InspectorRowClickCtx) {
+    let Ok(action) = ctx.rows.get(click.entity) else {
         return;
     };
     click.propagate(false);
     match action {
-        InspectorRowAction::SelectCoil {
+        InspectorRowAction::Coil {
             coil,
             target_key,
             region,
         } => {
-            *selected = Selected::Coil(coil.clone());
-            focused.0 = Some((coil.clone(), target_key, *region));
+            *ctx.selected = Selected::Coil(coil.clone());
+            ctx.selected_coils.set_single(coil.clone());
+            ctx.focused.0 = Some((coil.clone(), target_key, *region));
+            ctx.focused_pair.clear();
             // No marker spawned (e.g. a near-miss while the overlay hides them):
             // select + focus still land, the camera just stays put.
-            if let Some((_, transform)) = markers.iter().find(|(marker, _)| {
+            if let Some((_, transform)) = ctx.markers.iter().find(|(marker, _)| {
                 marker.coil == *coil && marker.target_key == *target_key && marker.region == *region
             }) {
-                camera_cmd.write(CameraCommand::Focus(transform.translation()));
+                ctx.camera_cmd
+                    .write(CameraCommand::Focus(transform.translation()));
             }
         }
-        InspectorRowAction::SelectHardware(key) => {
-            *selected = Selected::Hardware(key);
+        InspectorRowAction::Hardware(key) => {
+            *ctx.selected = Selected::Hardware(key);
+            ctx.selected_coils.clear();
+            ctx.focused_pair.clear();
+        }
+        InspectorRowAction::CoilPair { a, b, selected: id } => {
+            *ctx.selected = Selected::Coil(id.clone());
+            ctx.selected_coils.set_many([a.clone(), b.clone()]);
+            ctx.focused.0 = None;
+            ctx.focused_pair.set(a.clone(), b.clone());
+            if let Some(point) = ctx
+                .pair_view
+                .pair_between(a, b)
+                .and_then(coil_pair_focus_point)
+            {
+                ctx.camera_cmd.write(CameraCommand::Focus(point));
+            }
         }
     }
 }
@@ -2357,6 +2592,453 @@ fn add_contact_point_line(
         .observe(on_action_click(Action::FocusContactPoint { point, line }));
 }
 
+// --- Coil-pair matrix --------------------------------------------------------
+
+#[derive(Component)]
+struct CoilPairMatrixSection;
+
+#[derive(Component)]
+struct CoilPairMatrixList;
+
+#[derive(Component)]
+struct CoilPairMatrixHoverText;
+
+#[derive(Component, Clone)]
+struct MatrixPairCell {
+    key: CoilPairKey,
+}
+
+fn add_coil_selection_controls(commands: &mut Commands, parent: Entity) {
+    add_caption(commands, parent, "Coil selection");
+    let row = commands
+        .spawn(Node {
+            width: percent(100.0),
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            column_gap: px(5.0),
+            row_gap: px(5.0),
+            margin: UiRect::bottom(px(4.0)),
+            ..default()
+        })
+        .insert(ChildOf(parent))
+        .id();
+    add_compact_action_button(
+        commands,
+        row,
+        "Bananas",
+        Action::SelectCoilFamily(CoilFamily::Banana),
+    );
+    add_compact_action_button(
+        commands,
+        row,
+        "Umbilics",
+        Action::SelectCoilFamily(CoilFamily::Umbilic),
+    );
+    add_compact_action_button(commands, row, "Both", Action::SelectAllCoils);
+    add_compact_action_button(commands, row, "Clear", Action::ClearSelectedCoils);
+}
+
+fn add_compact_action_button(commands: &mut Commands, parent: Entity, label: &str, action: Action) {
+    commands
+        .spawn((
+            Button,
+            Node {
+                padding: UiRect::axes(px(6.0), px(4.0)),
+                border: UiRect::all(px(1.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border_radius: BorderRadius::all(px(6.0)),
+                ..default()
+            },
+            BackgroundColor(CONTROL_BG),
+            BorderColor::all(LINE),
+            children![(
+                Text::new(label.to_string()),
+                TextFont {
+                    font_size: 10.5,
+                    ..default()
+                },
+                TextColor(TXT),
+            )],
+            HoverFill,
+        ))
+        .insert(ChildOf(parent))
+        .observe(on_action_click(action))
+        .observe(on_hover_enter)
+        .observe(on_hover_leave);
+}
+
+fn add_coil_pair_matrix(commands: &mut Commands, parent: Entity) {
+    let section = commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Column,
+                display: Display::None,
+                margin: UiRect::bottom(px(5.0)),
+                ..default()
+            },
+            CoilPairMatrixSection,
+        ))
+        .insert(ChildOf(parent))
+        .id();
+    add_caption(commands, section, "Coil-pair matrix");
+    commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(3.0),
+                ..default()
+            },
+            CoilPairMatrixList,
+        ))
+        .insert(ChildOf(section));
+    commands
+        .spawn((
+            Text::new(""),
+            TextFont {
+                font_size: 10.5,
+                ..default()
+            },
+            TextColor(DIM),
+            Node {
+                margin: UiRect::top(px(3.0)),
+                ..default()
+            },
+            CoilPairMatrixHoverText,
+        ))
+        .insert(ChildOf(section));
+}
+
+#[derive(SystemParam)]
+struct CoilPairMatrixInputs<'w> {
+    selected_coils: Res<'w, SelectedCoils>,
+    focused_pair: Res<'w, FocusedCoilPair>,
+    hovered_pair: ResMut<'w, HoveredCoilPair>,
+    pair_view: Res<'w, CoilPairView>,
+    coils: Res<'w, Coils>,
+}
+
+#[derive(SystemParam)]
+struct CoilPairMatrixNodes<'w, 's> {
+    sections: Query<'w, 's, &'static mut Node, With<CoilPairMatrixSection>>,
+    lists: Query<'w, 's, Entity, With<CoilPairMatrixList>>,
+}
+
+fn sync_coil_pair_matrix(
+    mut commands: Commands,
+    mut inputs: CoilPairMatrixInputs,
+    mut nodes: CoilPairMatrixNodes,
+) {
+    if !inputs.selected_coils.is_changed()
+        && !inputs.focused_pair.is_changed()
+        && !inputs.pair_view.is_changed()
+        && !inputs.coils.is_changed()
+    {
+        return;
+    }
+    let Ok(mut section) = nodes.sections.single_mut() else {
+        return;
+    };
+    let Ok(list) = nodes.lists.single() else {
+        return;
+    };
+    let ids = ordered_selected_coil_ids(&inputs.selected_coils, &inputs.coils);
+    let desired = if ids.len() >= 2 {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    let display_changed = section.display != desired;
+    if display_changed {
+        section.display = desired;
+    }
+    if ids.len() < 2 {
+        if inputs.hovered_pair.0.is_some() {
+            inputs.hovered_pair.clear();
+        }
+        if display_changed {
+            commands.entity(list).despawn_related::<Children>();
+        }
+        return;
+    }
+    if inputs
+        .hovered_pair
+        .0
+        .as_ref()
+        .is_some_and(|key| !hover_key_available_for_matrix(key, &ids, &inputs.pair_view))
+    {
+        inputs.hovered_pair.clear();
+    }
+
+    commands.entity(list).despawn_related::<Children>();
+    add_matrix_header_row(&mut commands, list, &ids, &inputs.coils);
+    for row_id in &ids {
+        add_matrix_body_row(
+            &mut commands,
+            list,
+            row_id,
+            &ids,
+            &inputs.coils,
+            &inputs.pair_view,
+            &inputs.focused_pair,
+        );
+    }
+}
+
+fn ordered_selected_coil_ids(selected: &SelectedCoils, coils: &Coils) -> Vec<String> {
+    let mut ids: Vec<String> = selected
+        .ids()
+        .iter()
+        .filter(|id| coils.0.get(id).is_some())
+        .cloned()
+        .collect();
+    ids.sort_by(|a, b| {
+        coil_family_rank(coil_family(coils, a))
+            .cmp(&coil_family_rank(coil_family(coils, b)))
+            .then_with(|| selected_order(selected, a).cmp(&selected_order(selected, b)))
+            .then_with(|| a.cmp(b))
+    });
+    ids
+}
+
+fn selected_order(selected: &SelectedCoils, id: &str) -> usize {
+    selected
+        .ids()
+        .iter()
+        .position(|selected_id| selected_id == id)
+        .unwrap_or(usize::MAX)
+}
+
+fn hover_key_available_for_matrix(
+    key: &CoilPairKey,
+    ids: &[String],
+    pair_view: &CoilPairView,
+) -> bool {
+    ids.iter().any(|id| id == &key.a)
+        && ids.iter().any(|id| id == &key.b)
+        && pair_view.pair_between(&key.a, &key.b).is_some()
+}
+
+fn coil_family(coils: &Coils, id: &str) -> Option<CoilFamily> {
+    coils.0.get(id).map(|coil| coil.family())
+}
+
+fn coil_family_rank(family: Option<CoilFamily>) -> u8 {
+    match family {
+        Some(CoilFamily::Banana) => 0,
+        Some(CoilFamily::Umbilic) => 1,
+        None => 2,
+    }
+}
+
+fn add_matrix_header_row(commands: &mut Commands, parent: Entity, ids: &[String], coils: &Coils) {
+    let row = matrix_row(commands, parent);
+    matrix_label_cell(commands, row, "");
+    for id in ids {
+        let family = coil_family(coils, id).unwrap_or(CoilFamily::Banana);
+        matrix_label_cell(
+            commands,
+            row,
+            &format!("{} {}", family_glyph(family), middle_ellipsize(id, 4)),
+        );
+    }
+}
+
+fn add_matrix_body_row(
+    commands: &mut Commands,
+    parent: Entity,
+    row_id: &str,
+    ids: &[String],
+    coils: &Coils,
+    pair_view: &CoilPairView,
+    focused_pair: &FocusedCoilPair,
+) {
+    let row = matrix_row(commands, parent);
+    let family = coil_family(coils, row_id).unwrap_or(CoilFamily::Banana);
+    matrix_label_cell(
+        commands,
+        row,
+        &format!("{} {}", family_glyph(family), middle_ellipsize(row_id, 4)),
+    );
+    for col_id in ids {
+        if col_id == row_id {
+            matrix_static_cell(commands, row, "·", DIM);
+            continue;
+        }
+        let Some(pair) = pair_view.pair_between(row_id, col_id) else {
+            matrix_static_cell(commands, row, "?", DIM);
+            continue;
+        };
+        let focused = pair_focused(focused_pair, row_id, col_id);
+        matrix_pair_cell(commands, row, pair, focused);
+    }
+}
+
+fn matrix_row(commands: &mut Commands, parent: Entity) -> Entity {
+    commands
+        .spawn(Node {
+            width: percent(100.0),
+            flex_direction: FlexDirection::Row,
+            column_gap: px(2.0),
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .insert(ChildOf(parent))
+        .id()
+}
+
+fn matrix_label_cell(commands: &mut Commands, parent: Entity, label: &str) {
+    commands
+        .spawn((
+            Node {
+                width: px(35.0),
+                height: px(22.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                flex_shrink: 0.0,
+                ..default()
+            },
+            children![(
+                Text::new(label.to_string()),
+                TextFont {
+                    font_size: 9.0,
+                    ..default()
+                },
+                TextColor(DIM),
+            )],
+        ))
+        .insert(ChildOf(parent));
+}
+
+fn matrix_static_cell(commands: &mut Commands, parent: Entity, label: &str, color: Color) {
+    commands
+        .spawn((
+            Node {
+                width: px(22.0),
+                height: px(22.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                flex_shrink: 0.0,
+                ..default()
+            },
+            children![(
+                Text::new(label.to_string()),
+                TextFont {
+                    font_size: 10.0,
+                    ..default()
+                },
+                TextColor(color),
+            )],
+        ))
+        .insert(ChildOf(parent));
+}
+
+fn matrix_pair_cell(commands: &mut Commands, parent: Entity, pair: &CoilPairRow, focused: bool) {
+    let severity = coil_pair_severity(pair.severity);
+    let status_color = if pair.cross_type {
+        severity.color()
+    } else {
+        DIM
+    };
+    commands
+        .spawn((
+            Button,
+            Node {
+                width: px(22.0),
+                height: px(22.0),
+                border: UiRect::all(px(1.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                flex_shrink: 0.0,
+                border_radius: BorderRadius::all(px(4.0)),
+                ..default()
+            },
+            BackgroundColor(if focused { CONTROL_HOVER } else { CONTROL_BG }),
+            BorderColor::all(if focused { ACCENT } else { LINE }),
+            children![(
+                Text::new(severity.glyph()),
+                TextFont {
+                    font_size: 10.0,
+                    ..default()
+                },
+                TextColor(status_color),
+            )],
+            HoverFill,
+            MatrixPairCell { key: pair.key() },
+        ))
+        .insert(ChildOf(parent))
+        .observe(on_action_click(Action::FocusCoilPair {
+            a: pair.a.clone(),
+            b: pair.b.clone(),
+        }))
+        .observe(on_matrix_pair_hover_enter)
+        .observe(on_matrix_pair_hover_leave)
+        .observe(on_hover_enter)
+        .observe(on_hover_leave);
+}
+
+fn pair_focused(focused_pair: &FocusedCoilPair, a: &str, b: &str) -> bool {
+    focused_pair.0.as_ref().is_some_and(|key| key.matches(a, b))
+}
+
+fn on_matrix_pair_hover_enter(
+    ev: On<Pointer<Over>>,
+    cells: Query<&MatrixPairCell>,
+    mut hovered_pair: ResMut<HoveredCoilPair>,
+) {
+    if let Ok(cell) = cells.get(ev.entity) {
+        hovered_pair.0 = Some(cell.key.clone());
+    }
+}
+
+fn on_matrix_pair_hover_leave(
+    ev: On<Pointer<Out>>,
+    cells: Query<&MatrixPairCell>,
+    mut hovered_pair: ResMut<HoveredCoilPair>,
+) {
+    if let Ok(cell) = cells.get(ev.entity) {
+        if hovered_pair.0.as_ref() == Some(&cell.key) {
+            hovered_pair.clear();
+        }
+    }
+}
+
+fn sync_coil_pair_hover_text(
+    hovered_pair: Res<HoveredCoilPair>,
+    pair_view: Res<CoilPairView>,
+    mut texts: Query<&mut Text, With<CoilPairMatrixHoverText>>,
+) {
+    if !hovered_pair.is_changed() && !pair_view.is_changed() {
+        return;
+    }
+    let Ok(mut text) = texts.single_mut() else {
+        return;
+    };
+    let Some(key) = hovered_pair.0.as_ref() else {
+        if !text.0.is_empty() {
+            text.0.clear();
+        }
+        return;
+    };
+    let Some(row) = pair_view.pair_between(&key.a, &key.b) else {
+        if !text.0.is_empty() {
+            text.0.clear();
+        }
+        return;
+    };
+    let (status, _) = coil_pair_status_text(row);
+    let label = format!(
+        "{} ⇄ {}  {status}",
+        middle_ellipsize(&row.a, 10),
+        middle_ellipsize(&row.b, 10),
+    );
+    if text.0 != label {
+        text.0 = label;
+    }
+}
+
 /// `Display::Flex` when the check glyph should be shown, `Display::None` otherwise.
 fn glyph_display(checked: bool) -> Display {
     if checked {
@@ -2387,6 +3069,12 @@ struct ClickCtx<'w, 's> {
     camera_cmd: MessageWriter<'w, CameraCommand>,
     app_params: ResMut<'w, AppParams>,
     coils: ResMut<'w, Coils>,
+    selected: ResMut<'w, Selected>,
+    focused_violation: ResMut<'w, FocusedViolation>,
+    selected_coils: ResMut<'w, SelectedCoils>,
+    focused_pair: ResMut<'w, FocusedCoilPair>,
+    hovered_pair: ResMut<'w, HoveredCoilPair>,
+    pair_view: Res<'w, CoilPairView>,
     loaded_jsons: ResMut<'w, LoadedJsonDesigns>,
     violation_filter: ResMut<'w, ViolationFilter>,
     orientation_aids: ResMut<'w, OrientationAids>,
@@ -2458,6 +3146,35 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
                 .write(CameraCommand::Focus(zup_to_render(point)));
             bevy::log::info!("{line}");
         }
+        Action::SelectCoilFamily(family) => {
+            let ids = coil_ids_matching(&ctx.coils, |coil_family| coil_family == family);
+            select_coil_ids(ctx, ids);
+        }
+        Action::SelectAllCoils => {
+            let ids = coil_ids_matching(&ctx.coils, |_| true);
+            select_coil_ids(ctx, ids);
+        }
+        Action::ClearSelectedCoils => {
+            ctx.selected_coils.clear();
+            ctx.focused_pair.clear();
+            ctx.hovered_pair.clear();
+            ctx.focused_violation.0 = None;
+            *ctx.selected = Selected::None;
+        }
+        Action::FocusCoilPair { a, b } => {
+            ctx.selected_coils.set_many([a.clone(), b.clone()]);
+            ctx.focused_pair.set(a.clone(), b.clone());
+            ctx.hovered_pair.clear();
+            ctx.focused_violation.0 = None;
+            *ctx.selected = Selected::Coil(a.clone());
+            if let Some(point) = ctx
+                .pair_view
+                .pair_between(&a, &b)
+                .and_then(coil_pair_focus_point)
+            {
+                ctx.camera_cmd.write(CameraCommand::Focus(point));
+            }
+        }
         Action::FocusDesignViolation(id) => {
             if let Some(target) = focus_point_for_design(&ctx.hardware, id) {
                 ctx.camera_cmd.write(CameraCommand::Focus(target));
@@ -2489,6 +3206,28 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
             ctx.remove_design.write(RemoveDesignRequest(id));
         }
     }
+}
+
+fn coil_ids_matching(coils: &Coils, keep: impl Fn(CoilFamily) -> bool) -> Vec<String> {
+    coils
+        .0
+        .iter()
+        .filter(|coil| keep(coil.family()))
+        .map(|coil| coil.id.clone())
+        .collect()
+}
+
+fn select_coil_ids(ctx: &mut ClickCtx, ids: Vec<String>) {
+    ctx.selected_coils.set_many(ids);
+    ctx.focused_pair.clear();
+    ctx.hovered_pair.clear();
+    ctx.focused_violation.0 = None;
+    *ctx.selected = ctx
+        .selected_coils
+        .ids()
+        .first()
+        .map(|id| Selected::Coil(id.clone()))
+        .unwrap_or_default();
 }
 
 fn focus_point_for_design(hardware: &HardwareContacts, design_id: LoadedDesignId) -> Option<Vec3> {
@@ -3835,7 +4574,7 @@ fn add_design_coil_child_rows(
             &label,
             status,
             false,
-            InspectorRowAction::SelectCoil {
+            InspectorRowAction::Coil {
                 coil,
                 target_key: static_key,
                 region,
@@ -4092,6 +4831,7 @@ fn progress_dots(elapsed_secs: f32) -> &'static str {
 struct HudParams<'w, 's> {
     clearance: Res<'w, Clearance>,
     interference: Res<'w, Interference>,
+    pair_view: Res<'w, CoilPairView>,
     cad_deviation: Res<'w, CadDeviation>,
     cad_info: Res<'w, CadOverlayInfo>,
     coils: Res<'w, Coils>,
@@ -4217,6 +4957,7 @@ fn update_hud(mut hud_params: HudParams) {
     if hud_params.report_status.pending
         || hud_params.report_status.is_changed()
         || hud_params.interference.is_changed()
+        || hud_params.pair_view.is_changed()
         || hud_params.cad_deviation.is_changed()
         || headline_changed
     {
@@ -4311,8 +5052,11 @@ fn write_interference_block(hud_params: &mut HudParams) {
 
     let mut body = String::new();
     let mut color = DIM;
+    let mut block_severity: Option<Severity> = None;
     if let Some(itf) = &hud_params.interference.0 {
-        color = interference_severity(itf, &hud_params.params.0).color();
+        let severity = interference_severity(itf, &hud_params.params.0);
+        color = severity.color();
+        block_severity = Some(severity);
         body.push_str(&format!(
             "TRUE interference (swept solid)\n\
              coil-coil   {} mm\n\
@@ -4346,7 +5090,80 @@ fn write_interference_block(hud_params: &mut HudParams) {
             )),
         }
     }
+    if let Some(summary) = hud_params.pair_view.cross_summary() {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        let severity = coil_pair_severity(summary.closest.severity);
+        if block_severity.is_none_or(|current| severity > current) {
+            color = severity.color();
+        }
+        append_cross_family_summary(&mut body, &summary.closest, summary.touching, summary.near);
+    }
     set_interference_text(&mut hud_params.interference_text, body, color);
+}
+
+fn append_cross_family_summary(
+    body: &mut String,
+    closest: &CoilPairRow,
+    touching: usize,
+    near: usize,
+) {
+    let (status, _) = coil_pair_status_text(closest);
+    body.push_str(&format!(
+        "{} {} ⇄ {} {}\n\
+         closest  {} {} ⇄ {} {}  {status}  ▶\n\
+         failing  {touching} hit · {near} near",
+        family_glyph(CoilFamily::Banana),
+        family_label(CoilFamily::Banana),
+        family_glyph(CoilFamily::Umbilic),
+        family_label(CoilFamily::Umbilic),
+        family_glyph(closest.family_a),
+        middle_ellipsize(&closest.a, 10),
+        family_glyph(closest.family_b),
+        middle_ellipsize(&closest.b, 10),
+    ));
+}
+
+fn sync_hud_cross_pair_button(
+    mut commands: Commands,
+    pair_view: Res<CoilPairView>,
+    mut sections: Query<&mut Node, With<HudCrossPairButtonSection>>,
+    lists: Query<Entity, With<HudCrossPairButtonList>>,
+) {
+    if !pair_view.is_changed() {
+        return;
+    }
+    let Ok(mut section) = sections.single_mut() else {
+        return;
+    };
+    let Ok(list) = lists.single() else {
+        return;
+    };
+    let Some(summary) = pair_view.cross_summary() else {
+        if section.display != Display::None {
+            section.display = Display::None;
+        }
+        commands.entity(list).despawn_related::<Children>();
+        return;
+    };
+    if section.display != Display::Flex {
+        section.display = Display::Flex;
+    }
+    commands.entity(list).despawn_related::<Children>();
+    add_compact_action_button(
+        &mut commands,
+        list,
+        &format!(
+            "▶ Focus {} ⇄ {}",
+            middle_ellipsize(&summary.closest.a, 8),
+            middle_ellipsize(&summary.closest.b, 8),
+        ),
+        Action::FocusCoilPair {
+            a: summary.closest.a,
+            b: summary.closest.b,
+        },
+    );
 }
 
 /// Build + write the collapsible provenance block from the loaded-design info.
@@ -4488,10 +5305,11 @@ fn pass_fail(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coil_pairs::build_coil_pair_view;
     use bevy::ecs::system::SystemState;
     use hbt_clearance_core::{
-        ClearanceReport, CoilSet, Contact, HardwareTargetContact, HardwareViolation,
-        InterferenceReport, Params, Witness,
+        ClearanceReport, Coil, CoilSet, Contact, HardwareTargetContact, HardwareViolation,
+        InterferenceReport, PairContact, Params, Witness,
     };
 
     /// A design with a given id whose single coil id maps it to `json{id+1}:` in the
@@ -4550,6 +5368,44 @@ mod tests {
             .iter()
             .map(|d| d.info.source_name.as_str())
             .collect()
+    }
+
+    #[test]
+    fn matrix_hover_key_must_belong_to_visible_selection_and_view() {
+        let coils = CoilSet::from_coils(vec![
+            Coil::new("a".to_string(), Vec::new()),
+            Coil::new("b".to_string(), Vec::new()),
+            Coil::new("c".to_string(), Vec::new()),
+        ]);
+        let view = build_coil_pair_view(
+            &coils,
+            vec![PairContact {
+                a: "a".to_string(),
+                b: "b".to_string(),
+                contact: Contact {
+                    gap_mm: 1.0,
+                    witness: None,
+                    overlapping: false,
+                },
+            }],
+        );
+        let selected = vec!["a".to_string(), "b".to_string()];
+
+        assert!(hover_key_available_for_matrix(
+            &CoilPairKey::new("a", "b"),
+            &selected,
+            &view
+        ));
+        assert!(!hover_key_available_for_matrix(
+            &CoilPairKey::new("a", "c"),
+            &selected,
+            &view
+        ));
+        assert!(!hover_key_available_for_matrix(
+            &CoilPairKey::new("a", "b"),
+            &["a".to_string()],
+            &view
+        ));
     }
 
     #[test]
@@ -5489,6 +6345,7 @@ mod tests {
             })
             .insert_resource(LoadedDesignInfo::none())
             .init_resource::<Interference>()
+            .init_resource::<CoilPairView>()
             .init_resource::<CadDeviation>()
             .init_resource::<DesignLoadStatus>()
             .init_resource::<ReportComputeStatus>()
@@ -5513,6 +6370,7 @@ mod tests {
             hbt_clearance_core::CoilSet::from_coils(vec![hbt_clearance_core::Coil {
                 id: "PF1".to_string(),
                 points: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                frames: None,
             }]);
         app.update();
 

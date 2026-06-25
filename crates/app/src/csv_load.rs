@@ -44,9 +44,9 @@ use bevy::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::tasks::IoTaskPool;
 use hbt_clearance_core::{
-    decode_boozer_surface_json, decode_flux_surface_render_artifact, parse_boozer_render_artifact,
-    parse_coil_csv, BoozerDecodeError, BoozerRenderArtifact, CsvParseError, FluxSurfaceMesh,
-    RenderArtifactError,
+    decode_boozer_surface_json, decode_flux_surface_render_artifact, decode_umbilic_coil_txt,
+    parse_boozer_render_artifact, parse_coil_csv, BoozerDecodeError, BoozerRenderArtifact,
+    CsvParseError, FluxSurfaceMesh, RenderArtifactError,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use hbt_clearance_core::{decode_flux_surface_set_render_artifact, FluxSurfaceInput};
@@ -205,6 +205,10 @@ enum DesignFileKind {
     /// `<stem>.viewer.json` sidecar; web builds reject it with an explicit
     /// preconversion-required message rather than falling through to the CSV parser.
     Eqdsk,
+    /// An umbilic coil frame table (whitespace columns `pos · tan · norm · binorm`),
+    /// decoded in-process by [`decode_umbilic_coil_txt`] into a frame-carrying
+    /// artifact. Detected by [`is_umbilic_frame_table`], not extension alone.
+    UmbilicTxt,
 }
 
 /// `L` opens the load dialog, mirroring the HTML viewer's keyboard shortcut.
@@ -443,9 +447,10 @@ async fn load_file_from_dialog(
 
 fn design_file_dialog() -> rfd::AsyncFileDialog {
     rfd::AsyncFileDialog::new()
-        .add_filter("Design files", &["csv", "json", "eqdsk"])
+        .add_filter("Design files", &["csv", "json", "txt", "eqdsk"])
         .add_filter("Coil CSV", &["csv"])
         .add_filter("Viewer artifact JSON", &["json"])
+        .add_filter("Umbilic coil TXT", &["txt"])
         .add_filter("EQDSK equilibrium", &["eqdsk"])
 }
 
@@ -511,6 +516,32 @@ fn load_design_text(
             load_render_artifact(source_name, source_path, text, load)
         }
         DesignFileKind::Eqdsk => load_eqdsk_lcfs(source_name, source_path, load),
+        DesignFileKind::UmbilicTxt => load_umbilic_txt(source_name, source_path, text, load),
+    }
+}
+
+/// Decode an umbilic coil frame table in-process and apply it through the shared
+/// artifact path, so umbilic coils accumulate, persist, and feed clearance exactly
+/// like banana artifacts. A malformed table is rejected loudly and the current
+/// dataset is preserved, mirroring [`load_render_artifact`].
+fn load_umbilic_txt(
+    source_name: &str,
+    source_path: Option<&Path>,
+    text: &str,
+    load: &mut DesignLoadParams,
+) {
+    match decode_umbilic_coil_txt(text, source_name) {
+        Ok(artifact) => {
+            if let Err(message) = apply_render_artifact(source_name, artifact, load, source_path) {
+                reject_load(&message, &mut load.load_status);
+            }
+        }
+        Err(err) => reject_load(
+            &format!(
+                "umbilic coil load rejected for '{source_name}': {err}; keeping current coils"
+            ),
+            &mut load.load_status,
+        ),
     }
 }
 
@@ -915,7 +946,6 @@ const DEFAULT_CONVERTER_REPO: &str = "/Users/suhjungdae/code/columbia/simsopt-su
 /// pathologically hung interpreter so the UI never blocks indefinitely.
 #[cfg(not(target_arch = "wasm32"))]
 const CONVERTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-
 /// The resolved `viewer_export` invocation: program, args, working directory, and
 /// `PYTHONPATH`. Split out as a pure function so the command construction is
 /// unit-tested without spawning a process and stays a faithful mirror of the
@@ -970,7 +1000,7 @@ fn run_viewer_export_converter(raw_path: &Path, sidecar_path: &Path) -> Result<(
         ));
     }
 
-    let mut child = std::process::Command::new(&command.program)
+    let child = std::process::Command::new(&command.program)
         .args(&command.args)
         .current_dir(&command.cwd)
         .env("PYTHONPATH", &command.pythonpath)
@@ -989,7 +1019,16 @@ fn run_viewer_export_converter(raw_path: &Path, sidecar_path: &Path) -> Result<(
             )
         })?;
 
-    let deadline = std::time::Instant::now() + CONVERTER_TIMEOUT;
+    wait_for_converter(child, "viewer_export", CONVERTER_TIMEOUT)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_for_converter(
+    mut child: std::process::Child,
+    label: &str,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1005,23 +1044,17 @@ fn run_viewer_export_converter(raw_path: &Path, sidecar_path: &Path) -> Result<(
                         pipe.read_to_string(&mut buf).ok().map(|_| buf)
                     })
                     .unwrap_or_default();
-                return Err(format!(
-                    "viewer_export exited with {status}: {}",
-                    stderr.trim()
-                ));
+                return Err(format!("{label} exited with {status}: {}", stderr.trim()));
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!(
-                        "viewer_export timed out after {}s",
-                        CONVERTER_TIMEOUT.as_secs()
-                    ));
+                    return Err(format!("{label} timed out after {}s", timeout.as_secs()));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(err) => return Err(format!("waiting on converter failed: {err}")),
+            Err(err) => return Err(format!("waiting on {label} failed: {err}")),
         }
     }
 }
@@ -1488,6 +1521,9 @@ fn source_name_for_path(path: &std::path::Path) -> String {
 }
 
 fn infer_file_kind(source_name: &str, text: &str) -> DesignFileKind {
+    if is_umbilic_frame_table(source_name, text) {
+        return DesignFileKind::UmbilicTxt;
+    }
     let lower = source_name.to_ascii_lowercase();
     if lower.ends_with(".eqdsk") {
         return DesignFileKind::Eqdsk;
@@ -1497,6 +1533,35 @@ fn infer_file_kind(source_name: &str, text: &str) -> DesignFileKind {
     } else {
         DesignFileKind::Csv
     }
+}
+
+/// Whether `text` is an umbilic coil frame table. Matches on the column-naming
+/// comment header (`# posx … binormz`), or, as a headerless fallback, a `.txt`
+/// whose first data row is twelve whitespace-separated finite numbers. Both gates
+/// avoid CSV coil files, which are comma-delimited and never name those columns, so
+/// the existing CSV/JSON routing is untouched.
+fn is_umbilic_frame_table(source_name: &str, text: &str) -> bool {
+    let header_names_frame_columns = text.lines().take(8).any(|line| {
+        let line = line.trim();
+        line.starts_with('#') && line.contains("posx") && line.contains("binorm")
+    });
+    if header_names_frame_columns {
+        return true;
+    }
+
+    if !source_name.to_ascii_lowercase().ends_with(".txt") {
+        return false;
+    }
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .is_some_and(|first_data_row| {
+            let cells: Vec<&str> = first_data_row.split_whitespace().collect();
+            cells.len() >= 12
+                && cells[..12]
+                    .iter()
+                    .all(|cell| cell.parse::<f64>().is_ok_and(f64::is_finite))
+        })
 }
 
 fn mark_loaded(message: &str, load_status: &mut DesignLoadStatus) {
@@ -1639,6 +1704,48 @@ mod tests {
 
         std::fs::remove_file(first_path).expect("first temporary fixture should be removable");
         std::fs::remove_file(second_path).expect("second temporary fixture should be removable");
+    }
+
+    /// A dropped umbilic coil frame table loads through the shared artifact path as a
+    /// single frame-carrying coil — the supplied design frame survives into the
+    /// `Coils` resource so the As-built pack and the clearance engine sweep it.
+    #[test]
+    fn dropped_umbilic_txt_loads_one_frame_carrying_coil() {
+        const UMBILIC_TXT: &str = "\
+# posx posy posz tanx tany tanz normx normy normz binormx binormy binormz
+1.0 0.0 0.0  0.0 1.0 0.0  1.0 0.0 0.0  0.0 0.0 1.0
+0.0 1.0 0.0  -1.0 0.0 0.0  0.0 1.0 0.0  0.0 0.0 1.0
+-1.0 0.0 0.0  0.0 -1.0 0.0  -1.0 0.0 0.0  0.0 0.0 1.0
+0.0 -1.0 0.0  1.0 0.0 0.0  0.0 -1.0 0.0  0.0 0.0 1.0
+";
+        let txt_path = write_temp_umbilic_txt(UMBILIC_TXT);
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: txt_path.clone(),
+        });
+        app.update();
+
+        assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 1);
+        let coils = &app.world().resource::<Coils>().0;
+        assert_eq!(coils.len(), 1);
+        let coil = coils.iter().next().expect("one umbilic coil loaded");
+        let frames = coil
+            .frames
+            .as_ref()
+            .expect("umbilic coil retains its supplied frame through ingest");
+        assert_eq!(
+            frames.len(),
+            coil.points.len(),
+            "one frame per centerline point"
+        );
+
+        let load_status = app.world().resource::<DesignLoadStatus>();
+        assert_eq!(load_status.severity, DesignLoadSeverity::Info);
+
+        std::fs::remove_file(txt_path).expect("temporary umbilic fixture should be removable");
     }
 
     #[test]
@@ -2579,6 +2686,17 @@ mod tests {
             unique_id
         ));
         std::fs::write(&path, text).expect("temporary drop fixture should be writable");
+        path
+    }
+
+    fn write_temp_umbilic_txt(text: &str) -> PathBuf {
+        let unique_id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "coil1-data-fixture_{}_{}.txt",
+            std::process::id(),
+            unique_id
+        ));
+        std::fs::write(&path, text).expect("temporary umbilic fixture should be writable");
         path
     }
 

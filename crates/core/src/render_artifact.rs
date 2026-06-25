@@ -8,7 +8,7 @@
 //! metre-frame centerlines, optional display meshes, optional flux-surface
 //! meshes, and source provenance.
 
-use crate::{Coil, CoilSet, Mesh, Params, Point};
+use crate::{Coil, CoilSet, Frame, Mesh, Params, Point};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -56,6 +56,7 @@ impl BoozerRenderArtifact {
                 .map(|coil| Coil {
                     id: coil.id.clone(),
                     points: coil.points.clone(),
+                    frames: coil.frames.clone(),
                 })
                 .collect(),
         )
@@ -137,12 +138,21 @@ pub struct RenderHardwareContract {
 }
 
 /// One rendered coil centerline.
+///
+/// `frames` carries an optional per-point design frame (umbilic coils ship one;
+/// banana Boozer coils do not). It is in-memory only — `#[serde(skip)]` — because
+/// the viewer JSON artifact never encodes frames: banana artifacts have none, and
+/// umbilic artifacts are decoded in-process from the source `.txt` (and on session
+/// restore re-decoded from that same source), so a frame never needs to round-trip
+/// through this struct's JSON form.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RenderedCoil {
     pub id: String,
     #[serde(rename = "current_A", default)]
     pub current_a: Option<f64>,
     pub points: Vec<Point>,
+    #[serde(skip)]
+    pub frames: Option<Vec<Frame>>,
 }
 
 /// Optional precomputed display mesh, already in the viewer frame/units.

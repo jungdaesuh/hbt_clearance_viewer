@@ -14,9 +14,10 @@
 //!    values are printed with `eprintln!` (visible under `--nocapture`).
 
 use hbt_clearance_core::{
-    hardware_contacts, hardware_violations, interference, parse_boozer_render_artifact,
-    trimesh_from_mesh, CadDeviationError, Coil, CoilSet, HardwareGroup, HardwareTarget, Mesh,
-    Params,
+    coil_pair_contacts, hardware_contacts, hardware_violations, interference,
+    parse_boozer_render_artifact, trimesh_from_mesh, CadDeviationError, Coil, CoilFamily,
+    CoilPairFamily, CoilPairSeverity, CoilSet, Contact, Frame, HardwareGroup, HardwareTarget, Mesh,
+    Params, COIL_COIL_NEAR_MISS_MM,
 };
 
 // ---------------------------------------------------------------------------
@@ -55,6 +56,120 @@ fn cuboid(origin: [f32; 3], size: [f32; 3]) -> Mesh {
         1, 2, 6, 1, 6, 5, // +x (right)
     ];
     Mesh { positions, indices }
+}
+
+fn unit_frames(count: usize) -> Vec<Frame> {
+    vec![
+        Frame {
+            tangent: [1.0, 0.0, 0.0],
+            radial: [0.0, 1.0, 0.0],
+            tangential: [0.0, 0.0, 1.0],
+        };
+        count
+    ]
+}
+
+#[test]
+fn coil_family_uses_supplied_frames_as_the_ssot() {
+    let banana = Coil::new(
+        "json1:banana_001".to_string(),
+        vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.0, 0.0]],
+    );
+    let umbilic = Coil {
+        id: "txt1:coil1".to_string(),
+        points: banana.points.clone(),
+        frames: Some(unit_frames(banana.points.len())),
+    };
+
+    assert!(!banana.is_umbilic());
+    assert_eq!(banana.family(), CoilFamily::Banana);
+    assert!(umbilic.is_umbilic());
+    assert_eq!(umbilic.family(), CoilFamily::Umbilic);
+    assert_eq!(
+        CoilPairFamily::from_families(banana.family(), umbilic.family()),
+        CoilPairFamily::CrossType
+    );
+    assert_eq!(
+        CoilPairFamily::from_families(banana.family(), CoilFamily::Banana),
+        CoilPairFamily::SameType(CoilFamily::Banana)
+    );
+}
+
+#[test]
+fn coil_pair_severity_buckets_contact_edges() {
+    let hit = Contact {
+        gap_mm: 0.0,
+        witness: None,
+        overlapping: false,
+    };
+    assert_eq!(CoilPairSeverity::from_contact(&hit), CoilPairSeverity::Hit);
+
+    let overlap = Contact {
+        gap_mm: 3.0,
+        witness: None,
+        overlapping: true,
+    };
+    assert_eq!(
+        CoilPairSeverity::from_contact(&overlap),
+        CoilPairSeverity::Hit
+    );
+
+    let near = Contact {
+        gap_mm: COIL_COIL_NEAR_MISS_MM,
+        witness: None,
+        overlapping: false,
+    };
+    assert_eq!(
+        CoilPairSeverity::from_contact(&near),
+        CoilPairSeverity::Near
+    );
+
+    let clear = Contact {
+        gap_mm: COIL_COIL_NEAR_MISS_MM + 0.1,
+        witness: None,
+        overlapping: false,
+    };
+    assert_eq!(
+        CoilPairSeverity::from_contact(&clear),
+        CoilPairSeverity::Clear
+    );
+}
+
+#[test]
+fn coil_pair_contacts_matches_interference_coil_coil_branch() {
+    let coils = CoilSet::from_coils(vec![
+        Coil::new(
+            "json1:banana_001".to_string(),
+            vec![[0.9, 0.4, 0.5], [1.0, 0.4, 0.5], [1.1, 0.4, 0.5]],
+        ),
+        Coil::new(
+            "json1:banana_002".to_string(),
+            vec![[0.9, 0.7, 0.5], [1.0, 0.7, 0.5], [1.1, 0.7, 0.5]],
+        ),
+        Coil {
+            id: "txt1:coil1".to_string(),
+            points: vec![[1.3, 0.4, 0.5], [1.4, 0.4, 0.5], [1.5, 0.4, 0.5]],
+            frames: Some(unit_frames(3)),
+        },
+    ]);
+    let params = Params::default();
+    let vessel = cube([4.0, 0.0, 0.0], 1.0);
+    let shell = cube([6.0, 0.0, 0.0], 1.0);
+
+    let pairs = coil_pair_contacts(&coils, &params);
+    let report = interference(&coils, &params, &vessel, &shell);
+
+    assert_eq!(
+        pairs, report.coil_coil,
+        "machine-independent pair API must preserve interference().coil_coil exactly"
+    );
+    assert_eq!(pairs.len(), 3, "three coils produce C(3, 2) pair contacts");
+    assert!(
+        pairs
+            .iter()
+            .any(|pair| pair.a == "json1:banana_001" && pair.b == "txt1:coil1"),
+        "mixed banana/umbilic fixture should include its cross-family pair"
+    );
 }
 
 /// Asset-free proof of the gap/overlap/witness contract: the engine's coil
@@ -163,10 +278,10 @@ mod hardware_contact_probe {
 
     /// A short straight coil centerline along x, centered at `cx` (y = z = 0.5).
     fn coil_along_x(id: &str, cx: f64) -> Coil {
-        Coil {
-            id: id.to_string(),
-            points: vec![[cx - 0.1, 0.5, 0.5], [cx, 0.5, 0.5], [cx + 0.1, 0.5, 0.5]],
-        }
+        Coil::new(
+            id.to_string(),
+            vec![[cx - 0.1, 0.5, 0.5], [cx, 0.5, 0.5], [cx + 0.1, 0.5, 0.5]],
+        )
     }
 
     #[test]
@@ -505,6 +620,7 @@ mod contact_region_probe {
         let coils = CoilSet::from_coils(vec![Coil {
             id: "json1:near".to_string(),
             points: vec![[1.4, 0.5, 0.5], [1.5, 0.5, 0.5], [1.6, 0.5, 0.5]],
+            frames: None,
         }]);
         let hardware = vec![HardwareTarget::new(
             "cube",
@@ -770,14 +886,14 @@ mod machine_report_probe {
     /// near the shells cube (near/clear depends on threshold).
     fn fixture_coils() -> CoilSet {
         CoilSet::from_coils(vec![
-            super::Coil {
-                id: "json1:binder".to_string(),
-                points: vec![[0.9, 0.5, 0.5], [1.0, 0.5, 0.5], [1.1, 0.5, 0.5]],
-            },
-            super::Coil {
-                id: "json1:near".to_string(),
-                points: vec![[2.9, 0.5, 0.5], [3.0, 0.5, 0.5], [3.1, 0.5, 0.5]],
-            },
+            super::Coil::new(
+                "json1:binder".to_string(),
+                vec![[0.9, 0.5, 0.5], [1.0, 0.5, 0.5], [1.1, 0.5, 0.5]],
+            ),
+            super::Coil::new(
+                "json1:near".to_string(),
+                vec![[2.9, 0.5, 0.5], [3.0, 0.5, 0.5], [3.1, 0.5, 0.5]],
+            ),
         ])
     }
 
@@ -863,6 +979,7 @@ mod machine_report_probe {
         let coils = CoilSet::from_coils(vec![super::Coil {
             id: "json1:lonely".to_string(),
             points: vec![[0.9, 0.5, 0.5], [1.0, 0.5, 0.5], [1.1, 0.5, 0.5]],
+            frames: None,
         }]);
         // Vessel ~14 m out on +x (beyond the margin); shell adjacent (within).
         let vessel = cube([15.0, 0.0, 0.0], 1.0);
@@ -1415,6 +1532,7 @@ fn cad_deviation_fails_closed_on_missing_assigned_surface() {
     let coils = CoilSet::from_coils(vec![Coil {
         id: "2".to_string(),
         points: vec![[0.5, 0.5, 0.5]],
+        frames: None,
     }]);
     let cad = vec![("banana_coil_1".to_string(), cube([0.0, 0.0, 0.0], 1.0))];
 
@@ -1433,6 +1551,7 @@ fn cad_deviation_accepts_boozer_sidecar_banana_ids() {
     let coils = CoilSet::from_coils(vec![Coil {
         id: "banana_001".to_string(),
         points: vec![[0.5, 0.5, 0.0]],
+        frames: None,
     }]);
     let cad = vec![("banana_coil_1".to_string(), cube([0.0, 0.0, 0.0], 1.0))];
 
@@ -1450,6 +1569,7 @@ fn cad_deviation_accepts_prefixed_viewer_banana_ids() {
     let coils = CoilSet::from_coils(vec![Coil {
         id: "json1:banana_001".to_string(),
         points: vec![[0.5, 0.5, 0.0]],
+        frames: None,
     }]);
     let cad = vec![("banana_coil_1".to_string(), cube([0.0, 0.0, 0.0], 1.0))];
 

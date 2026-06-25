@@ -6,9 +6,14 @@
 //! envelope that Phase 5 feeds to parry3d for signed penetration; [`tube`] is a
 //! display-only conductor sweep (never used by clearances or interference).
 
-use crate::coils::Point;
+use crate::coils::{Coil, Point};
 use crate::params::Params;
 use glam::DVec3;
+
+/// As-built U-channel wall thickness (m): the Type KK 3 mm channel wall. The
+/// single source of truth shared by [`u_channel_from_params`] and its frame-aware
+/// sibling [`u_channel_from_params_framed`].
+const U_CHANNEL_WALL_M: f64 = 0.003;
 
 /// Per-point centerline frame, an orthonormal right-handed basis `(tangent,
 /// radial, tangential)` with `tangential = tangent × radial`. Field naming
@@ -106,6 +111,19 @@ pub fn frames(points: &[Point], r0: f64) -> Vec<Frame> {
             }
         })
         .collect()
+}
+
+/// The per-point sweep frames for `coil`: its supplied design frame when it
+/// carries one (umbilic coils), else the winding-axis [`frames`] computed from the
+/// centerline and `r0`. The single decision point for "which basis sweeps this
+/// coil's cross-section", consulted by every frame-aware sweep so display and
+/// clearance never disagree. For a frame-less coil the result is bit-identical to
+/// `frames(&coil.points, r0)`, so banana-coil geometry is unchanged.
+pub fn coil_frames(coil: &Coil, r0: f64) -> Vec<Frame> {
+    match &coil.frames {
+        Some(supplied) => supplied.clone(),
+        None => frames(&coil.points, r0),
+    }
 }
 
 /// The 8-vertex U-channel cross-section ring `(u, v)` in (tangential, radial)
@@ -214,9 +232,21 @@ fn sweep_closed_profile(coil: &[Point], fr: &[Frame], prof: &[(f64, f64)]) -> Me
 /// radius, `half_w`/`half_d` the profile half-extents, `wall` the channel wall
 /// thickness.
 pub fn u_channel(coil: &[Point], r0: f64, half_w: f64, half_d: f64, wall: f64) -> Mesh {
-    let fr = frames(coil, r0);
-    let prof = profile(half_w, half_d, wall);
-    sweep_closed_profile(coil, &fr, &prof)
+    u_channel_with_frames(coil, &frames(coil, r0), half_w, half_d, wall)
+}
+
+/// [`u_channel`] swept with explicit per-point `fr` frames instead of the
+/// winding-axis frames [`u_channel`] derives from `r0`. The frame-agnostic core
+/// both share; lets a coil's supplied design frame drive the envelope (see
+/// [`u_channel_from_params_framed`]). `fr.len()` must equal `coil.len()`.
+pub fn u_channel_with_frames(
+    coil: &[Point],
+    fr: &[Frame],
+    half_w: f64,
+    half_d: f64,
+    wall: f64,
+) -> Mesh {
+    sweep_closed_profile(coil, fr, &profile(half_w, half_d, wall))
 }
 
 /// As-built **filled rectangular winding pack** for one closed coil: the solid Type
@@ -228,9 +258,15 @@ pub fn u_channel(coil: &[Point], r0: f64, half_w: f64, half_d: f64, wall: f64) -
 /// [`u_channel`], not this, but the two share the same outer envelope so the
 /// rendered pack matches the worst-case bracket the clearance model subtracts.
 pub fn winding_pack(coil: &[Point], r0: f64, half_w: f64, half_d: f64) -> Mesh {
-    let fr = frames(coil, r0);
-    let prof = rect_profile(half_w, half_d);
-    sweep_closed_profile(coil, &fr, &prof)
+    winding_pack_with_frames(coil, &frames(coil, r0), half_w, half_d)
+}
+
+/// [`winding_pack`] swept with explicit per-point `fr` frames instead of the
+/// winding-axis frames [`winding_pack`] derives from `r0`. The frame-agnostic core
+/// both share; lets a coil's supplied design frame drive the pack orientation (see
+/// [`winding_pack_from_params_framed`]). `fr.len()` must equal `coil.len()`.
+pub fn winding_pack_with_frames(coil: &[Point], fr: &[Frame], half_w: f64, half_d: f64) -> Mesh {
+    sweep_closed_profile(coil, fr, &rect_profile(half_w, half_d))
 }
 
 /// As-built U-channel with selected inboard rings shortened to
@@ -314,7 +350,23 @@ pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
         params.winding_r0,
         params.bracket_w_mm / 2000.0,
         params.bracket_d_mm / 2000.0,
-        0.003,
+        U_CHANNEL_WALL_M,
+    )
+}
+
+/// [`u_channel_from_params`] resolving the frame through [`coil_frames`]: a coil
+/// that ships its own design frame (umbilic) is swept with that frame; a frame-less
+/// coil (banana, CSV) gets the winding-axis frame at `params.winding_r0`, identical
+/// to [`u_channel_from_params`]. The clearance/interference engine builds every
+/// coil envelope through this, so a coil's true cross-section orientation flows into
+/// signed penetration without the engine knowing the coil's provenance.
+pub fn u_channel_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
+    u_channel_with_frames(
+        &coil.points,
+        &coil_frames(coil, params.winding_r0),
+        params.bracket_w_mm / 2000.0,
+        params.bracket_d_mm / 2000.0,
+        U_CHANNEL_WALL_M,
     )
 }
 
@@ -326,6 +378,20 @@ pub fn winding_pack_from_params(coil: &[Point], params: &Params) -> Mesh {
     winding_pack(
         coil,
         params.winding_r0,
+        params.bracket_w_mm / 2000.0,
+        params.bracket_d_mm / 2000.0,
+    )
+}
+
+/// [`winding_pack_from_params`] resolving the frame through [`coil_frames`]: an
+/// umbilic coil's supplied design frame orients its rendered pack; a frame-less coil
+/// gets the winding-axis frame, identical to [`winding_pack_from_params`]. The
+/// As-built display sweep for every coil, so umbilic packs render in their true
+/// orientation while banana packs are unchanged.
+pub fn winding_pack_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
+    winding_pack_with_frames(
+        &coil.points,
+        &coil_frames(coil, params.winding_r0),
         params.bracket_w_mm / 2000.0,
         params.bracket_d_mm / 2000.0,
     )

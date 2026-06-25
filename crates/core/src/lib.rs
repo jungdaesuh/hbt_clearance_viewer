@@ -22,25 +22,27 @@ mod simson_graph;
 mod source_hash;
 pub mod surface_fourier;
 mod tri_geom;
+pub mod umbilic;
 
 pub use boozer_decode::{decode_boozer_surface_json, BoozerDecodeError};
 pub use clearance::{compute, ClearanceReport, PerCoil, Status};
-pub use coils::{Coil, CoilSet, Point};
+pub use coils::{Coil, CoilFamily, CoilPairFamily, CoilSet, Point};
 pub use csv::{parse_coil_csv, CsvParseError, ParsedCsv};
 pub use geom::{
-    frames, tube, u_channel, u_channel_from_params, u_channel_inboard_relief,
-    u_channel_inboard_relief_from_params, winding_pack, winding_pack_from_params,
-    wrapped_grid_mesh, Frame, Mesh,
+    coil_frames, frames, tube, u_channel, u_channel_from_params, u_channel_from_params_framed,
+    u_channel_inboard_relief, u_channel_inboard_relief_from_params, u_channel_with_frames,
+    winding_pack, winding_pack_from_params, winding_pack_from_params_framed,
+    winding_pack_with_frames, wrapped_grid_mesh, Frame, Mesh,
 };
 pub use hardware_targets::HardwareGroup;
 pub use interference::{
-    cad_surface_deviation, hardware_contacts, hardware_violations,
+    cad_surface_deviation, coil_pair_contacts, hardware_contacts, hardware_violations,
     hardware_violations_with_coil_meshes, hardware_violations_with_threshold, interference,
-    trimesh_from_mesh, CadCoilDeviation, CadDeviationError, CadDeviationReport, Contact,
-    ContactRegion, DeviationWitness, HardwareContact, HardwareSeverity, HardwareTarget,
+    trimesh_from_mesh, CadCoilDeviation, CadDeviationError, CadDeviationReport, CoilPairSeverity,
+    Contact, ContactRegion, DeviationWitness, HardwareContact, HardwareSeverity, HardwareTarget,
     HardwareTargetContact, HardwareViolation, InterferenceReport, MachineReport, MachineShapes,
     MachineShapesError, MeshToTriMeshError, PairContact, StructureContact, Witness,
-    HARDWARE_NEAR_MISS_MM,
+    COIL_COIL_NEAR_MISS_MM, HARDWARE_NEAR_MISS_MM,
 };
 pub use params::Params;
 pub use render_artifact::{
@@ -53,3 +55,4 @@ pub use surface_fourier::{
     decode_flux_surface_set_render_artifact, FluxSurface, FluxSurfaceInput,
     SurfaceXYZTensorFourier,
 };
+pub use umbilic::{decode_umbilic_coil_txt, UmbilicDecodeError};
