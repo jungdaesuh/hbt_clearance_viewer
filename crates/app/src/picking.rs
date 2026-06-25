@@ -5,12 +5,14 @@
 //! and the coil meshes alike — both of which the scene/coils plugins spawn only
 //! after startup.
 
+use bevy::ecs::system::SystemParam;
 use bevy::picking::mesh_picking::MeshPickingPlugin;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use hbt_clearance_core::HardwareSeverity;
+use hbt_clearance_core::{CoilPairSeverity, HardwareSeverity};
 
+use crate::coil_pairs::{CoilPairRow, CoilPairView};
 use crate::state::{
     AppParams, Clearance, CoilTag, Coils, FluxSurfaceTag, GroupTag, HardwareContacts, PartLabel,
 };
@@ -84,10 +86,7 @@ type HoveredTargets<'w, 's> = Query<
 fn on_over(
     mut over: On<Pointer<Over>>,
     hovered: HoveredTargets,
-    clearance: Res<Clearance>,
-    params: Res<AppParams>,
-    hardware: Res<HardwareContacts>,
-    coils: Res<Coils>,
+    inputs: HoverTooltipInputs,
     mut tooltip: Query<(&mut Text, &mut Node), With<Tooltip>>,
 ) {
     over.propagate(false);
@@ -95,9 +94,16 @@ fn on_over(
         return;
     };
     let text = match (coil, surface, label) {
-        (Some(coil), _, _) => coil_tooltip(coil, &clearance, params.0.bracket_w_mm),
+        (Some(coil), _, _) => coil_tooltip(
+            coil,
+            &inputs.clearance,
+            inputs.params.0.bracket_w_mm,
+            &inputs.pair_view,
+        ),
         (None, Some(surface), _) => Some(surface_tooltip(surface)),
-        (None, None, Some(label)) => Some(part_tooltip(label, group, &hardware, &coils)),
+        (None, None, Some(label)) => {
+            Some(part_tooltip(label, group, &inputs.hardware, &inputs.coils))
+        }
         (None, None, None) => None,
     };
     let (Some(text), Ok((mut tip_text, mut tip_node))) = (text, tooltip.single_mut()) else {
@@ -105,6 +111,17 @@ fn on_over(
     };
     tip_text.0 = text;
     tip_node.display = Display::Flex;
+}
+
+/// Read-only resources used to resolve hover text. Kept together so the observer's
+/// signature stays under Bevy/clippy's argument-count budget as tooltip sources grow.
+#[derive(SystemParam)]
+struct HoverTooltipInputs<'w> {
+    clearance: Res<'w, Clearance>,
+    params: Res<'w, AppParams>,
+    hardware: Res<'w, HardwareContacts>,
+    coils: Res<'w, Coils>,
+    pair_view: Res<'w, CoilPairView>,
 }
 
 fn surface_tooltip(surface: &FluxSurfaceTag) -> String {
@@ -195,11 +212,31 @@ fn on_out(mut out: On<Pointer<Out>>, mut tooltip: Query<&mut Node, With<Tooltip>
     }
 }
 
-/// Build the per-coil tooltip line `Coil {id} · cc {cc}mm (as-built {cc-w}mm)`
-/// from the analytic report and the as-built bracket width. `None` when no report
-/// exists yet (the bundled boot scene) or the id has no entry in it (geometry
-/// without a clearance row should show nothing).
-fn coil_tooltip(coil: &CoilTag, clearance: &Clearance, bracket_w_mm: f64) -> Option<String> {
+/// Build the per-coil tooltip from the legacy analytic clearance and, when
+/// available, the swept-solid banana↔umbilic pair rows. These are distinct
+/// measurements, so the swept pair line is shown explicitly instead of folding it
+/// into the older `cc`/as-built line.
+fn coil_tooltip(
+    coil: &CoilTag,
+    clearance: &Clearance,
+    bracket_w_mm: f64,
+    pair_view: &CoilPairView,
+) -> Option<String> {
+    let analytic = analytic_coil_tooltip(coil, clearance, bracket_w_mm);
+    let swept = swept_pair_tooltip_line(&coil.id, pair_view);
+    match (analytic, swept) {
+        (Some(analytic), Some(swept)) => Some(format!("{analytic}\n{swept}")),
+        (Some(analytic), None) => Some(analytic),
+        (None, Some(swept)) => Some(format!("Coil {}\n{swept}", coil.id)),
+        (None, None) => None,
+    }
+}
+
+fn analytic_coil_tooltip(
+    coil: &CoilTag,
+    clearance: &Clearance,
+    bracket_w_mm: f64,
+) -> Option<String> {
     clearance
         .0
         .as_ref()?
@@ -216,6 +253,49 @@ fn coil_tooltip(coil: &CoilTag, clearance: &Clearance, bracket_w_mm: f64) -> Opt
         })
 }
 
+fn swept_pair_tooltip_line(coil_id: &str, pair_view: &CoilPairView) -> Option<String> {
+    if !pair_view.both_families_loaded() {
+        return None;
+    }
+    let rows = pair_view.contacts_of(coil_id);
+    let mut failing_rows = rows
+        .into_iter()
+        .filter(|row| row.cross_type && row.severity != CoilPairSeverity::Clear);
+    let Some(row) = failing_rows.next() else {
+        return Some("swept banana↔umbilic: no hit for this coil".to_string());
+    };
+    let other_coil = row.other(coil_id)?;
+    let extra_count = failing_rows.count();
+    let extra = if extra_count == 0 {
+        String::new()
+    } else {
+        format!(" (+{extra_count} more)")
+    };
+    Some(format!(
+        "swept banana↔umbilic {}: {} {}{}",
+        pair_severity_text(row.severity),
+        other_coil,
+        pair_gap_text(row),
+        extra
+    ))
+}
+
+fn pair_severity_text(severity: CoilPairSeverity) -> &'static str {
+    match severity {
+        CoilPairSeverity::Hit => "HIT",
+        CoilPairSeverity::Near => "near",
+        CoilPairSeverity::Clear => "clear",
+    }
+}
+
+fn pair_gap_text(row: &CoilPairRow) -> String {
+    if row.severity == CoilPairSeverity::Hit && row.overlapping {
+        "≤0.0 mm".to_string()
+    } else {
+        format!("{:.1} mm", row.gap_mm)
+    }
+}
+
 /// Keep the tooltip's top-left a fixed offset below-right of the cursor each frame
 /// (HTML `tip.style.left/top = clientX/Y + 12`). `cursor_position` is logical px,
 /// top-left origin — the same frame `Node` `left`/`top` use.
@@ -229,5 +309,92 @@ fn follow_cursor(
     if let Some(cursor) = window.cursor_position() {
         node.left = px(cursor.x + CURSOR_OFFSET_PX);
         node.top = px(cursor.y + CURSOR_OFFSET_PX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coil_pairs::build_coil_pair_view;
+    use crate::state::CoilKind;
+    use hbt_clearance_core::{Coil, CoilFamily, CoilSet, Contact, Frame, PairContact};
+
+    fn coil(id: &str, family: CoilFamily) -> Coil {
+        let points = vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]];
+        match family {
+            CoilFamily::Banana => Coil::new(id.to_string(), points),
+            CoilFamily::Umbilic => Coil {
+                id: id.to_string(),
+                frames: Some(vec![
+                    Frame {
+                        tangent: [1.0, 0.0, 0.0],
+                        radial: [0.0, 1.0, 0.0],
+                        tangential: [0.0, 0.0, 1.0],
+                    };
+                    points.len()
+                ]),
+                points,
+            },
+        }
+    }
+
+    fn pair(a: &str, b: &str, gap_mm: f32, overlapping: bool) -> PairContact {
+        PairContact {
+            a: a.to_string(),
+            b: b.to_string(),
+            contact: Contact {
+                gap_mm,
+                witness: None,
+                overlapping,
+            },
+        }
+    }
+
+    #[test]
+    fn coil_tooltip_reports_swept_cross_family_hit() {
+        let coils = CoilSet::from_coils(vec![
+            coil("json15:banana_007", CoilFamily::Banana),
+            coil("json17:coil1", CoilFamily::Umbilic),
+        ]);
+        let pair_view = build_coil_pair_view(
+            &coils,
+            vec![pair("json15:banana_007", "json17:coil1", 0.0, true)],
+        );
+        let tooltip = coil_tooltip(
+            &CoilTag {
+                id: "json15:banana_007".to_string(),
+                kind: CoilKind::Tube,
+            },
+            &Clearance(None),
+            46.0,
+            &pair_view,
+        )
+        .expect("swept pair row should produce a tooltip without analytic clearance");
+
+        assert!(tooltip.contains("swept banana↔umbilic HIT: json17:coil1 ≤0.0 mm"));
+    }
+
+    #[test]
+    fn coil_tooltip_marks_cross_family_clear_for_hovered_coil() {
+        let coils = CoilSet::from_coils(vec![
+            coil("json15:banana_007", CoilFamily::Banana),
+            coil("json17:coil1", CoilFamily::Umbilic),
+        ]);
+        let pair_view = build_coil_pair_view(
+            &coils,
+            vec![pair("json15:banana_007", "json17:coil1", 59.0, false)],
+        );
+        let tooltip = coil_tooltip(
+            &CoilTag {
+                id: "json15:banana_007".to_string(),
+                kind: CoilKind::Tube,
+            },
+            &Clearance(None),
+            46.0,
+            &pair_view,
+        )
+        .expect("loaded cross-family rows should produce a swept status line");
+
+        assert!(tooltip.contains("swept banana↔umbilic: no hit for this coil"));
     }
 }
