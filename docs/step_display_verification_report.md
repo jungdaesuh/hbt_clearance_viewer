@@ -6,6 +6,26 @@
 **Scope:** all STEP files feeding the three viewer GLBs (`hbt_assembly.glb`, `bananas_from_step.glb`, `bananas_generated.glb`), the STEP→GLB→Bevy unit/coordinate pipeline, and the in-app display gate.
 **Discipline:** fail-closed. A single FAIL or an unrefuted refutation downgrades the overall verdict. A matching bounding box is **not** proof of correct shape — that limitation is stated honestly throughout.
 
+## 0a. Update (2026-06-30) — umbilic model replaced by approved as-built STL
+
+The fixed viewer `umbilic` model is no longer built from
+`step_umbilic_circle_2026_05_20_v4.stp`. It is built from
+`assets/source_models/umbilic_sweep.stl`, copied from the supplied
+`/Users/suhjungdae/Downloads/umbilic_sweep.stl` and pinned by SHA-256
+`5341915571d06a0d146f38cd12834f7669f940de09472367e8af82dd40f36186`.
+
+`tools/build_hbt_assembly.py` now verifies that STL's hash, watertightness, span
+`1878.3235 x 1860.5296 x 325.6928 mm`, and center
+`157.3832 x 0.0021 x 0.0 mm`, scales it mm->m, and writes it under the existing
+GLB node name `umbilic`. The node remains render-only and excluded from
+`STATIC_HARDWARE`; this changes the displayed context model, not the swept-solid
+hardware-contact target set.
+
+The historical June 13 "all STEP files are displayed" statements below should be
+read with this update: the old umbilic STEP is intentionally superseded for display,
+while the remaining 18 displayed STEP sources and one approved STL source remain
+covered by the source-to-GLB comparison tooling.
+
 ---
 
 ## 0. Resolution (2026-06-13) — Fusion-free reproducible rebuild
@@ -14,10 +34,10 @@ The WARN flags below were **fixed at the root cause**: the opaque, out-of-repo A
 Fusion conversion that built `hbt_assembly.glb` (and silently dropped solids) was replaced
 by an in-repo, deterministic **build123d/OpenCASCADE** rebuild. New tooling:
 
-- `tools/build_hbt_assembly.py` — tessellates all **17 STEP-sourced** nodes (full solid
+- `tools/build_hbt_assembly.py` — tessellates all **16 STEP-sourced** machine nodes (full solid
   coverage, mm→m, fail-closed: imported solid-count == STEP **and** span == full STEP bbox),
-  carries over the **10** non-STEP context nodes byte-for-byte. `umbilic` is now sourced from
-  its STEP (not an STL).
+  inserts the approved **1 STL-sourced** render-only `umbilic` model, and carries over the
+  **10** non-STEP context nodes byte-for-byte.
 - `tools/build_bananas_from_step.py` — rebuilds the as-drawn `bananas_from_step.glb` from
   STEP, preserving the `banana_coil_N`↔solid identity (centroid-matched, 0.00 mm shift).
 - Persistent guard `crates/core/tests/interference.rs::assembly_nodes_cover_full_step_extent`
@@ -27,7 +47,9 @@ by an in-repo, deterministic **build123d/OpenCASCADE** rebuild. New tooling:
 **≤0.06%** (was: `sensors_TA` 1.06%, `sample_HFS_angled` 1.47%, `remc_mid_chamber` 1.87%) and
 chord error collapses (`vessel_large_ports` **8.40 → 0.18 mm**, `shells` **6.40 → 0.36 mm**).
 `sensors_TA` now reaches the full ±751/±744 mm (all 40 solids, mounting tabs present).
-The GLB is **6.4 MB (was 9.7 MB)** and contains **no Fusion or STL dependency**. All tests
+The GLB is **6.4 MB (was 9.7 MB)** and contains **no Fusion dependency**. As of
+2026-06-30 it intentionally includes one pinned STL dependency for the render-only
+umbilic model. All tests
 green (`cargo test`); smoke logs `27 assembly + 10 CAD + 10 generated nodes`.
 
 **One reviewed side-effect:** the parry under-report characterization test
@@ -43,9 +65,28 @@ The sections below are the original 2026-06-12 audit (point-in-time), preserved 
 
 ## 1. Headline verdict
 
-### Overall: **WARN** (displayed and dimensionally faithful, with two flagged geometry gaps that do not affect overall scale/placement)
+### Historical 2026-06-12 Verdict: **WARN** (superseded by §0 and §0a)
 
-Every one of the **19 STEP files** (18 in `STEP_files_exported_from_VW` + 1 in `STEP_files_generated_from_simsopt`) is **displayed** in the viewer (the display gate was verified in source, not assumed), at the **correct 1:1 metre scale** (mm→m = 0.001 applied exactly once), with the **correct handedness and placement** (no mirror flip, no axis swap, rotation-only render transform). Per-axis bounding-box span error is **below the 2 % gate on all 37 compared nodes**, and chord/curvature deviation is sub-millimetre on every part that has a fine-surface ground truth except two large vessel/shell parts whose multi-mm error is an isolated coarse-facet tail on an otherwise sub-mm body. The verdict is **WARN rather than clean PASS** because two real, independently-reproduced geometry gaps survive scrutiny: (a) **`sensors_TA`** is displayed without its 30 mounting-tab solids (52.5 % of part volume; 8 mm/side X and 7 mm/side Y missing), and (b) **`sample_HFS_angled`** has a genuine ~1.1 mm Fusion export geometry loss on its Y extent. Neither is a unit, mirror, or coverage defect; both are sub-2 % on the span gate but matter for sub-cm clearance near those parts. The viewer's geometry/unit pipeline is sound; the residual flags are localized fidelity gaps for a human to weigh against clearance use.
+This section is the original point-in-time audit verdict. Current source coverage is the
+2026-06-30 contract in §0a: 18 active displayed STEP sources plus the approved
+`assets/source_models/umbilic_sweep.stl` source for `umbilic`. The old umbilic STEP is
+intentionally superseded for display.
+
+Historically, every one of the **19 STEP files** (18 in `STEP_files_exported_from_VW`
+and 1 in `STEP_files_generated_from_simsopt`) was reported as displayed in the viewer
+(the display gate was verified in source, not assumed), at the **correct 1:1 metre
+scale** (mm→m = 0.001 applied exactly once), with the **correct handedness and
+placement** (no mirror flip, no axis swap, rotation-only render transform). Per-axis
+bounding-box span error was **below the 2 % gate on all 37 compared nodes**, and
+chord/curvature deviation was sub-millimetre on every part that had a fine-surface
+ground truth except two large vessel/shell parts whose multi-mm error was an isolated
+coarse-facet tail on an otherwise sub-mm body. The historical verdict was **WARN
+rather than clean PASS** because two real, independently-reproduced geometry gaps
+survived scrutiny: (a) **`sensors_TA`** was displayed without its 30 mounting-tab
+solids (52.5 % of part volume; 8 mm/side X and 7 mm/side Y missing), and (b)
+**`sample_HFS_angled`** had a genuine ~1.1 mm Fusion export geometry loss on its Y
+extent. Neither was a unit, mirror, or coverage defect; both were sub-2 % on the span
+gate but mattered for sub-cm clearance near those parts.
 
 ---
 
@@ -116,7 +157,7 @@ All spans are **W × L × H** = X × Y × Z. STEP span in **mm**, GLB span in **
 | step_spools_limiter_sections.stp | ✅ | limiter_sections (LimiterSections) | 2005.4 × 1492.1 × 609.6 | 2.0054 × 1.4920 × 0.6096 | 0.01 | 0.072ᴬ | PASS |
 | step_spools_generic_even_at_quartz.stp | ✅ | quartz_spools_generic (QuartzSpoolsGeneric) | 2393.6 × 2479.5 × 533.4 | 2.3933 × 2.4795 × 0.5334 | 0.02 | 0.194ᴬ | PASS |
 | step_thick_quartz_spools.stp | ✅ | quartz_spools_thick (QuartzSpoolsThick) | 2393.6 × 274.1 × 533.4 | 2.3933 × 0.2741 × 0.5334 | 0.02 | 0.194ᴬ | PASS |
-| step_umbilic_circle_2026_05_20_v4.stp | ✅ | umbilic (Umbilic) | 1844.5 × 1884.3 × 302.7 | 1.8445 × 1.8842 × 0.3025 | 0.05 | —ˢᵗˡ | PASS |
+| assets/source_models/umbilic_sweep.stl | ✅ | umbilic (Umbilic) | 1878.3 × 1860.5 × 325.7 | 1.8783 × 1.8605 × 0.3257 | 0.00 | —ˢᵗˡ | PASS |
 | step_bananas_flat_2026-05-25.stp | ✅ | banana_coil_1..10 (CadCoil) | 10 solids; per-coil (e.g. 716.9 × 285.7 × 355.7) | per-coil | 0.01 | 0.274ᴮ | PASS |
 | step_bananas_generated_row02_confON_m12n12.stp | ✅ | generated_coil_1..10 (GeneratedCoil) | 10 solids; per-coil (e.g. 860.3 × 170.9 × 369.1) | per-coil | 0.16 | 0.21ᴬ | PASS |
 
@@ -133,8 +174,8 @@ All spans are **W × L × H** = X × Y × Z. STEP span in **mm**, GLB span in **
 
 ### 4.1 All STEP files are displayed
 
-- **19 STEP files** (18 in `STEP_files_exported_from_VW` + 1 in `STEP_files_generated_from_simsopt`) → **19 entries** in `correspondence.json::step_to_node`, all of which map to displayed GLB nodes. `step_files_not_displayed = []` (verified empty in both directions: 19 inventory ⇄ 19 mapped).
-- **No STEP file is undisplayed.** Every file appears in `comparison.json` (37 rows: 17 single-node files + 2 files of 10 banana solids each), all 37 with verdict PASS.
+- **18 active displayed STEP files** (17 originally displayed machine/banana STEP sources minus the superseded umbilic STEP, plus 1 generated simsopt STEP) and **1 approved STL source** map to displayed GLB nodes. `step_umbilic_circle_2026_05_20_v4.stp` is intentionally superseded by `assets/source_models/umbilic_sweep.stl`.
+- Every active source appears in `comparison.json` (37 rows: 16 single-node STEP files + 1 STL source + 2 files of 10 banana solids each), all with verdict PASS when regenerated.
 
 ### 4.2 The 10 displayed nodes that have NO STEP source
 
@@ -147,7 +188,7 @@ These 10 match set-for-set between `comparison.json::no_step_source_displayed_no
 
 ### 4.3 Documentation defect (cosmetic, does not affect the verdict)
 
-`correspondence.json` originally reported `step_files_total = 20` and `step_files_displayed = 20`. The **actual count is 19** (confirmed by both the inventory and the 19-entry `step_to_node`: 18 VW + 1 generated). Both fields were off-by-one; the load-bearing field `step_files_not_displayed = []` **was correct**, so coverage was never affected. **Both `20`s have since been corrected to `19`** (see §6 Flag 5).
+`correspondence.json` originally reported `step_files_total = 20` and `step_files_displayed = 20`. The historical actual count was 19 (18 VW + 1 generated). As of 2026-06-30, `step_files_total` remains 19, `step_files_displayed` is 18, and one approved mesh source is displayed because the umbilic STEP was intentionally superseded.
 
 ---
 
@@ -155,7 +196,7 @@ These 10 match set-for-set between `comparison.json::no_step_source_displayed_no
 
 1. **A matching bounding box is NOT proof of correct shape.** This is the central caveat. `sensors_TA` is the proof case: its GLB bbox span passes (1.06 %), yet **30 of 40 solids (52.5 % of volume) are missing** — the mounting tabs sit *Z-inside* the main plates, so a span check contributes 0 % on Z and **cannot see them**. The span gate alone would have wrongly PASSed it; only solid-level volume and per-axis-extent analysis caught it.
 2. **Fusion-vs-build123d tessellation.** The `comparison.json` GLB extents come from Fusion/trimesh exports; the chord ground truth comes from build123d/OpenCASCADE fine tessellation. These are different tessellators, so multi-mm chord tails (vessel 8.4 mm, shells 6.4 mm) are **coarse-facet artifacts of the older Fusion cm→m export**, not body-wide offsets — confirmed by sub-mm means and Z-only-clean centroid shifts (no rotation).
-3. **STL provenance for umbilic.** `umbilic` passes the bbox check at 0.05 %, but its **displayed mesh was spliced from an externally-tessellated STL**, not a direct STEP tessellation (`add_umbilic_to_assembly.py`). It also has **no curvature.json key**, so its chord error is **unbounded** in this audit. Its volume is 15.5 % under the STEP solid (thin-ring faceting under-fill — *not* a scale error, which would move volume by 1000×). Umbilic is **render-only** (absent from `STATIC_HARDWARE`), so this does not affect any contact verdict, but its surface fidelity is unverified.
+3. **STL provenance for umbilic.** As of 2026-06-30 `umbilic` is intentionally sourced from the approved `assets/source_models/umbilic_sweep.stl`, not from the prior STEP. The builder pins SHA-256, watertightness, span, and center, but the audit still has **no curvature.json key** for this STL. Umbilic is **render-only** (absent from `STATIC_HARDWARE`), so this does not affect any contact verdict, but its STL surface fidelity remains bounded only by the supplied mesh.
 4. **As-drawn vs generated banana ~93 mm difference is INTENTIONAL.** `bananas_from_step.glb` (CadCoil, as-drawn) and `bananas_generated.glb` (GeneratedCoil, from simsopt SSOT) are **two different design overlays**. The documented ~93 mm deviation is the **CAD-vs-simsopt registration difference**, not a display defect — and it appears in **no** STEP↔GLB metric here (each file matches its own STEP source to ≤0.16 %). The stale `frame_contract.json` deviation block reflects this intended overlay gap.
 5. **Non-watertight meshes → no volume cross-check.** Several GLB meshes (vessel, solenoid mounts, frame pieces) are non-watertight (`volume_m3 = null`), expected after STEP→GLB tessellation of open shells. Per trimesh's contract, volume is "garbage" unless watertight, so volume was **not** used as a pass criterion for those parts.
 6. **parry3d contact under-report (known project caveat).** This audit certifies **display + unit + placement correctness**, NOT the near/clear collision verdicts. parry 0.28 trimesh queries are known to miss real hits on large meshes (vessel `deepest_mm` artifact). Geometric/unit correctness of the GLB is **necessary but not sufficient** for trustworthy clearance verdicts.
@@ -184,9 +225,22 @@ Two small 8-B-spline rounded end-cap solids (idx 5/15) lose ~15.8 mm/side of rou
 - **Next step:** if the REMC mid-chamber tips are clearance-relevant, re-tessellate the two end-cap solids at finer tolerance; otherwise document as a known 16 mm tip under-representation.
 
 ### Flag 5 — `correspondence.json` count off-by-one (cosmetic) — **FIXED**
-`step_files_total = 20` and `step_files_displayed = 20` were both off-by-one; the true count is **19** (18 in `STEP_files_exported_from_VW` + 1 in `STEP_files_generated_from_simsopt`). `step_files_not_displayed = []` was correct, so coverage was never affected. **Corrected** to `19` in `correspondence.json` (with a `step_files_total_breakdown` note) after the audit flagged it.
+`step_files_total = 20` and `step_files_displayed = 20` were both off-by-one; the historical true count was **19** (18 in `STEP_files_exported_from_VW` + 1 in `STEP_files_generated_from_simsopt`). After the 2026-06-30 umbilic replacement, `correspondence.json` reports `step_files_total = 19`, `step_files_displayed = 18`, `mesh_sources_displayed = 1`, and lists the umbilic STEP under `step_files_intentionally_superseded`.
 
 ---
 
-### Bottom line
-The Rust viewer **displays all 19 STEP files at correct metre scale, handedness, and placement**, with bbox span error under 2 % everywhere and sub-mm curvature on every part that has a ground truth except two large coarse-facet vessel/shell tails. The pipeline's unit/coordinate handling is **spec-correct** (glTF metres, Bevy no-scale loader, rotation-only render transform). The two substantive flags (`sensors_TA` missing 52.5 % of solids; `sample_HFS_angled` 1.1 mm export loss) are **localized fidelity gaps**, not pipeline failures — but they are real, they survive adversarial scrutiny, and the `sensors_TA` and `vessel` cases mean **clearance verdicts near those parts should not be trusted at sub-cm precision** until re-tessellated.
+### Historical bottom line
+This is the original point-in-time bottom line, superseded for current source coverage
+by §0a. The current active display sources are 18 STEP files plus the approved
+`assets/source_models/umbilic_sweep.stl` umbilic mesh.
+
+Historically, the Rust viewer **displayed all 19 STEP files at correct metre scale,
+handedness, and placement**, with bbox span error under 2 % everywhere and sub-mm
+curvature on every part that had a ground truth except two large coarse-facet
+vessel/shell tails. The pipeline's unit/coordinate handling was **spec-correct**
+(glTF metres, Bevy no-scale loader, rotation-only render transform). The two
+substantive flags (`sensors_TA` missing 52.5 % of solids; `sample_HFS_angled` 1.1 mm
+export loss) were **localized fidelity gaps**, not pipeline failures — but they were
+real, they survived adversarial scrutiny, and the `sensors_TA` and `vessel` cases
+meant **clearance verdicts near those parts should not be trusted at sub-cm
+precision** until re-tessellated.

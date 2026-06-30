@@ -1264,17 +1264,17 @@ fn generated_coil_overlay_asset_has_registered_nodes() {
 
 /// Coverage regression guard — the persistent half of the structural fix for the
 /// Fusion dropped-solid bug class (the as-shipped `sensors_TA` carried only 10 of its
-/// 40 solids, silently missing every sensor mounting tab). For every STEP-sourced
-/// assembly node, the *displayed* GLB AABB span must equal the full STEP B-rep span
-/// (build123d ground truth, metres = `step_inventory.json` bbox / 1000) within
-/// tolerance. A dropped perimeter solid (the `sensors_TA` case was 1.06 % short on X/Y)
-/// or any mm→m unit error trips this. An internal-only dropped solid that does not move
-/// the envelope is caught at *build* time instead, where `tools/build_hbt_assembly.py`
-/// asserts the imported solid count equals the expected count — defense in depth.
+/// 40 solids, silently missing every sensor mounting tab). For each assembly node with
+/// a pinned source geometry, the *displayed* GLB AABB span must equal that source's
+/// span in metres within tolerance. A dropped perimeter solid (the `sensors_TA` case
+/// was 1.06 % short on X/Y), a wrong umbilic STL, or any mm→m unit error trips this.
+/// Internal-only dropped solids that do not move the envelope are caught at *build*
+/// time instead, where `tools/build_hbt_assembly.py` asserts the imported STEP solid
+/// count equals the expected count — defense in depth.
 #[test]
 fn assembly_nodes_cover_full_step_extent() {
-    // node -> full STEP span (metres). SSOT: tools/build_hbt_assembly.py PARTS table
-    // (build123d-measured STEP bbox / 1000). Keep in lockstep with that table.
+    // node -> source span (metres). SSOT: tools/build_hbt_assembly.py STEP_PARTS table
+    // plus UMBILIC_SWEEP_SPAN_MM. Keep in lockstep with those constants.
     const EXPECTED_SPAN_M: &[(&str, [f32; 3])] = &[
         ("vessel_large_ports", [2.4500, 2.2341, 0.6350]),
         ("vessel_small_ports", [2.4500, 2.5297, 0.5899]),
@@ -1292,7 +1292,7 @@ fn assembly_nodes_cover_full_step_extent() {
         ("limiter_sections", [2.0054, 1.4921, 0.6096]),
         ("quartz_spools_generic", [2.3936, 2.4795, 0.5334]),
         ("quartz_spools_thick", [2.3936, 0.2741, 0.5334]),
-        ("umbilic", [1.8445, 1.8843, 0.3027]),
+        ("umbilic", [1.8783235, 1.8605296, 0.3256928]),
     ];
     let (document, buffers, _images) = gltf::import(GLB_PATH).expect("import hbt_assembly.glb");
     for (node, expected) in EXPECTED_SPAN_M {
@@ -1306,8 +1306,8 @@ fn assembly_nodes_cover_full_step_extent() {
             let tol = (expected[axis] * 0.005).max(0.002);
             assert!(
                 (span - expected[axis]).abs() <= tol,
-                "{node} axis {axis} GLB span {span:.4} m != full STEP {:.4} m (tol {tol:.4}) \
-                 — a STEP solid may have been dropped (the Fusion sensors_TA regression class)",
+                "{node} axis {axis} GLB span {span:.4} m != source span {:.4} m (tol {tol:.4}) \
+                 — the source geometry may have been under-covered",
                 expected[axis]
             );
         }

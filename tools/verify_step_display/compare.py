@@ -1,16 +1,18 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["numpy"]
+# dependencies = ["trimesh>=4", "numpy"]
 # ///
-"""Join the raw GLB + STEP inventories via the SSOT correspondence map and compute
-decisive dimensional comparisons. Pure arithmetic over the measured facts in
-out/{glb_inventory,step_inventory}.json — no new measurement, so the result is the
-canonical comparison the downstream auditors challenge.
+"""Join the raw GLB + source inventories via the SSOT correspondence map and compute
+decisive dimensional comparisons.
+
+Most rows are pure arithmetic over the measured facts in
+out/{glb_inventory,step_inventory}.json. The render-only ``umbilic`` row is compared
+against the approved as-built STL source because that node is no longer STEP-sourced.
 
 Correspondence SSOT:
   - crates/core/src/hardware_targets.rs  (node name -> group)
   - tools/add_spools_to_assembly.py      (3 spliced spool/limiter STEPs, mm->m)
-  - tools/add_umbilic_to_assembly.py     (umbilic, STL-tessellated)
+  - tools/build_hbt_assembly.py          (machine GLB, including approved STL umbilic)
   - crates/app/assets/frame_contract.json (banana STEP -> GLB, raw_step_mm_to_viewer_m=0.001)
 
   uv run tools/verify_step_display/compare.py
@@ -22,8 +24,10 @@ import json
 from pathlib import Path
 
 import numpy as np
+import trimesh
 
 OUT = Path(__file__).resolve().parent / "out"
+REPO = Path(__file__).resolve().parents[2]
 MM_TO_M = 1.0e-3
 
 # STEP file -> (GLB label, single GLB node) for the one-node machine/sample parts.
@@ -45,7 +49,16 @@ SINGLE_NODE_MAP: dict[str, tuple[str, str]] = {
     "step_spools_limiter_sections.stp": ("assets/hbt_assembly.glb", "limiter_sections"),
     "step_spools_generic_even_at_quartz.stp": ("assets/hbt_assembly.glb", "quartz_spools_generic"),
     "step_thick_quartz_spools.stp": ("assets/hbt_assembly.glb", "quartz_spools_thick"),
-    "step_umbilic_circle_2026_05_20_v4.stp": ("assets/hbt_assembly.glb", "umbilic"),
+}
+
+# Source mesh -> (source path, GLB label, single GLB node) for approved non-STEP
+# source meshes.
+MESH_NODE_MAP: dict[str, tuple[Path, str, str]] = {
+    "assets/source_models/umbilic_sweep.stl": (
+        REPO / "assets/source_models/umbilic_sweep.stl",
+        "assets/hbt_assembly.glb",
+        "umbilic",
+    ),
 }
 
 # STEP file -> GLB label for the 10-solid banana sets (per-solid nearest-centroid match).
@@ -80,7 +93,7 @@ def main() -> None:
     step = json.load(open(OUT / "step_inventory.json"))
     rows = []
 
-    # --- one-node machine/sample/spool/umbilic parts: file-overall bbox vs node bbox
+    # --- one-node machine/sample/spool parts: file-overall bbox vs node bbox
     for stp, (label, node) in SINGLE_NODE_MAP.items():
         s = step[stp]
         n = glb[label]["nodes"][node]
@@ -96,6 +109,28 @@ def main() -> None:
             "max_err_pct": round(max(errs), 2),
             "glb_triangles": n["triangles"],
             "step_faces": sum(x["faces"] for x in s["solids"]),
+            "verdict": verdict(errs),
+        })
+
+    # --- approved non-STEP source meshes: source mesh bbox vs node bbox
+    for source, (path, label, node) in MESH_NODE_MAP.items():
+        source_mesh = trimesh.load(path, force="mesh")
+        n = glb[label]["nodes"][node]
+        source_m = [float(v) * MM_TO_M for v in source_mesh.extents]
+        glb_m = n["extents_m"]
+        errs = [pct_err(a, b) for a, b in zip(source_m, glb_m)]
+        rows.append({
+            "step_file": source,
+            "source_kind": "mesh",
+            "glb": label,
+            "node": node,
+            "solids": None,
+            "step_span_m": [round(v, 4) for v in source_m],
+            "glb_span_m": [round(v, 4) for v in glb_m],
+            "axis_err_pct": [round(e, 2) for e in errs],
+            "max_err_pct": round(max(errs), 2),
+            "glb_triangles": n["triangles"],
+            "step_faces": None,
             "verdict": verdict(errs),
         })
 
@@ -141,7 +176,7 @@ def main() -> None:
     result = {
         "criteria": {
             "mm_to_m": MM_TO_M, "pass_pct": PASS_PCT, "warn_pct": WARN_PCT,
-            "note": "span error vs STEP-bbox/1000; >warn_pct is a real flag",
+            "note": "span error vs source bbox/1000; >warn_pct is a real flag",
         },
         "no_step_source_displayed_nodes": NO_STEP_SOURCE_NODES,
         "rows": rows,
@@ -149,7 +184,7 @@ def main() -> None:
     (OUT / "comparison.json").write_text(json.dumps(result, indent=2) + "\n")
 
     # human table
-    print(f"\n{'STEP file':46s} {'node':22s} {'maxerr%':>8s}  verdict")
+    print(f"\n{'STEP/source file':46s} {'node':22s} {'maxerr%':>8s}  verdict")
     print("-" * 90)
     for r in rows:
         if "solid_index" in r and r["solid_index"] not in (0,):  # collapse banana rows

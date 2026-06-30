@@ -9,9 +9,12 @@ from pathlib import Path
 
 if (
     importlib.util.find_spec("build123d") is None
+    or importlib.util.find_spec("numpy") is None
     or importlib.util.find_spec("trimesh") is None
 ):
-    raise unittest.SkipTest("build123d and trimesh are required for builder tests")
+    raise unittest.SkipTest("build123d, numpy, and trimesh are required for builder tests")
+
+import numpy as np  # noqa: E402
 
 TOOLS_ROOT = Path(__file__).resolve().parents[1] / "tools"
 if str(TOOLS_ROOT) not in sys.path:
@@ -45,6 +48,25 @@ class BuildHbtAssemblyContractTests(unittest.TestCase):
     def test_split_node_solids_parser_rejects_unknown_node(self) -> None:
         with self.assertRaisesRegex(SystemExit, "unknown nodes"):
             builder.parse_split_node_solids(["missing_node"])
+
+    def test_umbilic_sweep_source_is_pinned_and_scaled_to_metres(self) -> None:
+        mesh = builder.load_umbilic_sweep_metres(builder.DEFAULT_UMBILIC_MESH)
+
+        self.assertEqual(len(mesh.faces), 5632)
+        self.assertTrue(mesh.is_watertight)
+        self.assertTrue(
+            np.allclose(
+                mesh.extents,
+                np.asarray(builder.UMBILIC_SWEEP_SPAN_MM) * builder.MM_TO_M,
+                atol=1e-6,
+            )
+        )
+
+    def test_step_only_options_reject_umbilic_mesh_node(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "unknown node"):
+            builder.parse_part_tolerance_overrides(["umbilic:0.2:0.1"])
+        with self.assertRaisesRegex(SystemExit, "unknown nodes"):
+            builder.parse_split_node_solids(["umbilic"])
 
 
 if __name__ == "__main__":
