@@ -2,12 +2,13 @@
 # requires-python = ">=3.10"
 # dependencies = ["build123d>=0.10", "trimesh>=4", "numpy"]
 # ///
-"""Reproducibly build ``hbt_assembly.glb`` from the source STEP files — **no Fusion**.
+"""Reproducibly build ``hbt_assembly.glb`` from source CAD/mesh files — **no Fusion**.
 
 This replaces the opaque, out-of-repo Autodesk Fusion conversion (which silently
 dropped solids — e.g. 30 of the 40 ``sensors_TA`` mounting-tab solids) with an
-in-repo, deterministic build123d/OpenCASCADE tessellation of every STEP-sourced node,
-plus a byte-for-byte carry-over of the few context nodes that have no STEP source.
+in-repo, deterministic build123d/OpenCASCADE tessellation of the STEP-sourced nodes,
+an approved as-built STL for ``umbilic``, plus a byte-for-byte carry-over of the few
+context nodes that have no STEP source.
 
 For each STEP-sourced node the whole B-rep shape is tessellated (``export_stl`` covers
 **all** solids/faces — it cannot selectively drop a solid the way the Fusion export did),
@@ -19,18 +20,21 @@ and expected-node coverage check.
 
 Fails closed: refuses to write unless, per STEP-sourced node, the imported solid count
 matches the expected count AND the tessellated world span matches the full STEP bbox
-span within tolerance; and every carried-over context node survives the round-trip with
-an unchanged world bounding box. This is the structural guard that makes a dropped-solid
-regression impossible.
+span within tolerance; the approved ``umbilic`` STL matches its pinned hash, span, and
+center; and every carried-over context node survives the round-trip with an unchanged
+world bounding box. This is the structural guard that makes a dropped-solid or wrong
+mesh-source regression impossible.
 
   uv run tools/build_hbt_assembly.py [--tol-mm 0.3] [--ang-rad 0.2] [--out <path>]
   uv run tools/build_hbt_assembly.py --part-tol remc_end_flange:0.2:0.1 --out <path>
   uv run tools/build_hbt_assembly.py --split-node-solids remc_end_flange --out <path>
+  uv run tools/build_hbt_assembly.py --umbilic-mesh assets/source_models/umbilic_sweep.stl
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 import tempfile
 from pathlib import Path
@@ -43,15 +47,24 @@ from build123d import export_stl, import_step
 REPO = Path(__file__).resolve().parent.parent           # hbt_clearance_viewer/
 BANANA = REPO.parent                                     # CAD/banana_coils/
 STEP_DIR = REPO.parent.parent / "CAD_files" / "STEP_files_exported_from_VW"
+SOURCE_MODELS = REPO / "assets" / "source_models"
 DEFAULT_OUT = BANANA / "hbt_assembly.glb"                # committed SSOT; build.rs restages
 MM_TO_M = 1.0e-3
 SPAN_REL_TOL = 0.02      # tessellation + re-export jitter on the full-bbox identity check
 SPAN_ABS_TOL_MM = 1.5
+CENTER_ABS_TOL_MM = 1.5
+
+UMBILIC_NODE = "umbilic"
+DEFAULT_UMBILIC_MESH = SOURCE_MODELS / "umbilic_sweep.stl"
+UMBILIC_SWEEP_SHA256 = "5341915571d06a0d146f38cd12834f7669f940de09472367e8af82dd40f36186"
+UMBILIC_SWEEP_SPAN_MM = (1878.3235, 1860.5296, 325.6928)
+UMBILIC_SWEEP_CENTER_MM = (157.3832, 0.0021, 0.0)
+UMBILIC_SWEEP_WATERTIGHT = True
 
 # node -> (STEP file, expected solid count, expected full-STEP span mm). Spans are the
 # build123d-measured ground truth (tools/verify_step_display/out/step_inventory.json).
 # Sheet bodies (the HFS attachment samples) have 0 solids -> span-only identity check.
-PARTS: dict[str, tuple[str, int, tuple[float, float, float]]] = {
+STEP_PARTS: dict[str, tuple[str, int, tuple[float, float, float]]] = {
     "vessel_large_ports": ("step_chamber_large_ports.stp", 5, (2450.0, 2234.1, 635.0)),
     "vessel_small_ports": ("step_chamber_small_ports.stp", 5, (2450.0, 2529.7, 589.9)),
     "shells": ("step_shells_inserted.stp", 20, (2169.4, 2168.8, 329.5)),
@@ -68,7 +81,6 @@ PARTS: dict[str, tuple[str, int, tuple[float, float, float]]] = {
     "limiter_sections": ("step_spools_limiter_sections.stp", 2, (2005.4, 1492.1, 609.6)),
     "quartz_spools_generic": ("step_spools_generic_even_at_quartz.stp", 8, (2393.6, 2479.5, 533.4)),
     "quartz_spools_thick": ("step_thick_quartz_spools.stp", 2, (2393.6, 274.1, 533.4)),
-    "umbilic": ("step_umbilic_circle_2026_05_20_v4.stp", 1, (1844.5, 1884.3, 302.7)),
 }
 
 # Per-part tolerance override (mm, rad) for detail-dense parts whose *internal* feature
@@ -100,6 +112,14 @@ def node_world_bounds(scene: trimesh.Scene) -> dict[str, np.ndarray]:
     return out
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def tessellate_step_metres(step_path: Path, n_solids: int,
                            expected_span_mm: tuple[float, float, float],
                            tol_mm: float, ang_rad: float, tmp: Path) -> trimesh.Trimesh:
@@ -122,6 +142,38 @@ def tessellate_step_metres(step_path: Path, n_solids: int,
             f"{step_path.name}: full-shape span {tuple(round(float(v),1) for v in span_mm)} mm "
             f"!= expected {expected_span_mm} mm (rtol {SPAN_REL_TOL}); a solid was dropped or "
             f"the unit is wrong"
+        )
+    mesh.apply_scale(MM_TO_M)
+    return mesh
+
+
+def load_umbilic_sweep_metres(mesh_path: Path) -> trimesh.Trimesh:
+    digest = sha256_file(mesh_path)
+    if digest != UMBILIC_SWEEP_SHA256:
+        raise SystemExit(
+            f"{mesh_path}: SHA-256 {digest} != approved umbilic_sweep.stl "
+            f"{UMBILIC_SWEEP_SHA256}; refusing to build with an unreviewed umbilic model"
+        )
+    mesh = trimesh.load(str(mesh_path), force="mesh")
+    if mesh.is_empty or len(mesh.faces) == 0:
+        raise SystemExit(f"{mesh_path}: umbilic mesh produced no triangles")
+    if bool(mesh.is_watertight) != UMBILIC_SWEEP_WATERTIGHT:
+        raise SystemExit(
+            f"{mesh_path}: watertight={mesh.is_watertight} != expected "
+            f"{UMBILIC_SWEEP_WATERTIGHT}"
+        )
+    _validate_span_mm(
+        step_name=mesh_path.name,
+        span_mm=mesh.extents,
+        expected_span_mm=UMBILIC_SWEEP_SPAN_MM,
+    )
+    center_mm = (mesh.bounds[0] + mesh.bounds[1]) * 0.5
+    expected_center = np.asarray(UMBILIC_SWEEP_CENTER_MM)
+    if not np.allclose(center_mm, expected_center, atol=CENTER_ABS_TOL_MM):
+        raise SystemExit(
+            f"{mesh_path.name}: center {tuple(round(float(v), 3) for v in center_mm)} mm "
+            f"!= expected {UMBILIC_SWEEP_CENTER_MM} mm (atol {CENTER_ABS_TOL_MM}); "
+            f"the mesh frame changed"
         )
     mesh.apply_scale(MM_TO_M)
     return mesh
@@ -187,7 +239,7 @@ def parse_part_tolerance_overrides(values: Sequence[str]) -> dict[str, tuple[flo
                 "--part-tol entries must be formatted as NODE:TOL_MM:ANG_RAD"
             )
         node, tol_text, ang_text = parts
-        if node not in PARTS:
+        if node not in STEP_PARTS:
             raise SystemExit(f"--part-tol references unknown node {node!r}")
         tol_mm = float(tol_text)
         ang_rad = float(ang_text)
@@ -203,7 +255,7 @@ def parse_part_tolerance_overrides(values: Sequence[str]) -> dict[str, tuple[flo
 
 def parse_split_node_solids(values: Sequence[str]) -> set[str]:
     nodes = set(values)
-    unknown = sorted(nodes - set(PARTS))
+    unknown = sorted(nodes - set(STEP_PARTS))
     if unknown:
         raise SystemExit(f"--split-node-solids references unknown nodes {unknown}")
     return nodes
@@ -236,6 +288,15 @@ def main() -> None:
             "Useful for SDF builds that need component-union signing."
         ),
     )
+    parser.add_argument(
+        "--umbilic-mesh",
+        type=Path,
+        default=DEFAULT_UMBILIC_MESH,
+        help=(
+            "Approved as-built umbilic STL. The builder verifies its pinned SHA-256, "
+            "span, center, and watertightness before scaling mm->m."
+        ),
+    )
     parser.add_argument("--src", type=Path, default=DEFAULT_OUT, help="existing GLB (carry-over source)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
@@ -256,7 +317,7 @@ def main() -> None:
     # STEP-sourced nodes: full build123d tessellation, fail-closed coverage.
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        for node, (step_name, n_solids, span_mm) in PARTS.items():
+        for node, (step_name, n_solids, span_mm) in STEP_PARTS.items():
             tol, ang = part_tol_override.get(node, (args.tol_mm, args.ang_rad))
             if node in split_node_solids:
                 solid_meshes = tessellate_step_solid_meshes_metres(
@@ -278,6 +339,13 @@ def main() -> None:
                       f"wt={mesh.is_watertight} tol={tol}/{ang}")
                 new.add_geometry(mesh, node_name=node, geom_name=node)
 
+        mesh = load_umbilic_sweep_metres(args.umbilic_mesh)
+        b = mesh.bounds
+        print(f"  [STL ] {UMBILIC_NODE:24s} tris={len(mesh.faces):>6d} "
+              f"span_m=({(b[1]-b[0])[0]:.3f},{(b[1]-b[0])[1]:.3f},{(b[1]-b[0])[2]:.3f}) "
+              f"wt={mesh.is_watertight} sha256={UMBILIC_SWEEP_SHA256[:12]}")
+        new.add_geometry(mesh, node_name=UMBILIC_NODE, geom_name=UMBILIC_NODE)
+
         # Context nodes with no STEP source: carry over verbatim (baked transform).
         for node in CARRY_OVER:
             transform, geom_name = old.graph[node]
@@ -290,13 +358,13 @@ def main() -> None:
 
     # Fail-closed re-verification on the written file.
     check = node_world_bounds(trimesh.load(args.out, force="scene"))
-    expected_step_nodes = set(PARTS) - split_node_solids
+    expected_step_nodes = set(STEP_PARTS) - split_node_solids
     for node in split_node_solids:
         expected_step_nodes.update(
             f"{node}__solid_{index:03d}"
-            for index in range(PARTS[node][1])
+            for index in range(STEP_PARTS[node][1])
         )
-    expected_nodes = expected_step_nodes | set(CARRY_OVER)
+    expected_nodes = expected_step_nodes | {UMBILIC_NODE} | set(CARRY_OVER)
     missing = expected_nodes - set(check)
     extra = set(check) - expected_nodes
     if missing or extra:
@@ -309,8 +377,8 @@ def main() -> None:
         raise SystemExit(f"carry-over nodes changed across rebuild: {drifted}")
 
     print(f"\nwrote {args.out}: {len(check)} nodes "
-          f"({len(PARTS)} STEP-sourced + {len(CARRY_OVER)} carried over), Fusion-free; "
-          f"carry-over nodes byte-stable.")
+          f"({len(STEP_PARTS)} STEP-sourced + 1 STL-sourced + "
+          f"{len(CARRY_OVER)} carried over), Fusion-free; carry-over nodes byte-stable.")
 
 
 if __name__ == "__main__":

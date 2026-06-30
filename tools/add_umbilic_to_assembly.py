@@ -2,13 +2,19 @@
 # requires-python = ">=3.10"
 # dependencies = ["trimesh>=4", "numpy"]
 # ///
-"""Add the umbilic-circle hardware node to ``hbt_assembly.glb``.
+"""Deprecated append-only umbilic splice tool.
+
+The canonical 2026-06-30 umbilic source path is ``tools/build_hbt_assembly.py``,
+which builds node ``umbilic`` from the approved, hash-pinned
+``assets/source_models/umbilic_sweep.stl``. Keep this script only for archaeology or
+one-off reconstruction of the pre-builder STL-splice workflow; it is not the viewer's
+current source of truth.
 
 The committed ``hbt_assembly.glb`` is a trimesh-built scene whose named nodes (in
 metres, machine Z-up frame) are harvested by the viewer per
-``crates/core/src/hardware_targets.rs``. This tool appends one node, ``umbilic``,
-from the Vectorworks STEP ``step_umbilic_circle_2026_05_20_v4.stp`` so the part
-renders for context. It is registered as a non-static-hardware group
+``crates/core/src/hardware_targets.rs``. This legacy tool appended one node,
+``umbilic``, from an externally tessellated mesh so the part rendered for context.
+It is registered as a non-static-hardware group
 (``HardwareGroup::Umbilic``), so it is drawn and toggleable but excluded from the
 swept-solid contact/keep-out scan.
 
