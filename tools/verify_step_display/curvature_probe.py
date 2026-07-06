@@ -39,7 +39,7 @@ MM_TO_M = 1.0e-3
 
 FINE_TOL_MM = 0.05            # near-exact reference surface
 FINE_ANG_RAD = 0.05
-COARSE_TOL_MM = 0.5          # the pipeline tolerance (add_spools_to_assembly.py)
+COARSE_TOL_MM = 0.5          # the pipeline default tolerance (build_hbt_assembly.py --tol-mm)
 COARSE_ANG_RAD = 0.3
 SAMPLE_VERTS = 4000          # cap proximity cost; deterministic stride
 

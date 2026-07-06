@@ -11,8 +11,8 @@ against the approved as-built STL source because that node is no longer STEP-sou
 
 Correspondence SSOT:
   - crates/core/src/hardware_targets.rs  (node name -> group)
-  - tools/add_spools_to_assembly.py      (3 spliced spool/limiter STEPs, mm->m)
-  - tools/build_hbt_assembly.py          (machine GLB, including approved STL umbilic)
+  - tools/build_hbt_assembly.py          (machine GLB: all STEP nodes incl. the
+                                          spool/limiter parts, mm->m, approved STL umbilic)
   - crates/app/assets/frame_contract.json (banana STEP -> GLB, raw_step_mm_to_viewer_m=0.001)
 
   uv run tools/verify_step_display/compare.py
