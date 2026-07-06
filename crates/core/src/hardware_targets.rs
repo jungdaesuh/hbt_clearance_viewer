@@ -46,7 +46,7 @@ impl HardwareGroup {
     /// frame/collar nodes, CAD/generated coil overlays, and the `Umbilic` part are
     /// rendered for context only and are intentionally excluded from this contact
     /// set. The limiter sections and the two quartz-spool rings are Vectorworks
-    /// STEP parts spliced in by `tools/add_spools_to_assembly.py`.
+    /// STEP parts tessellated directly by `tools/build_hbt_assembly.py`.
     pub const STATIC_HARDWARE: [HardwareGroup; 10] = [
         HardwareGroup::Vessel,
         HardwareGroup::Shells,
