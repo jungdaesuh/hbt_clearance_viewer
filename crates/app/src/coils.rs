@@ -1034,6 +1034,8 @@ mod tests {
             gap_mm: 0.0,
             overlapping: true,
             witness: None,
+            depth_mm: None,
+            lower_bound: false,
         };
 
         let [a, b] = pair_callout_points(&row, &coils).expect("hit pair should draw");
@@ -1075,6 +1077,8 @@ mod tests {
             },
             overlapping: severity == CoilPairSeverity::Hit,
             witness,
+            depth_mm: None,
+            lower_bound: false,
         };
 
         // The banana↔umbilic overlap is the only row that earns a beacon.
@@ -1205,6 +1209,7 @@ mod tests {
                     witness: None,
                     overlapping: true,
                 },
+                regions: Vec::new(),
             }],
         );
         let mut materials = Assets::<ClipMaterial>::default();

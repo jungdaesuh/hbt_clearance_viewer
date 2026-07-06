@@ -18,6 +18,7 @@
 //! [`Interference`] in sync with the coils.
 
 use crate::coil_pairs::{build_coil_pair_view, CrossFamilySummary};
+use crate::contact_status::{status_measure_text, TargetRowStatus};
 use crate::materials::{clip_material, ClipMaterial};
 use crate::orient::AidGizmos;
 use crate::palette::Severity;
@@ -482,14 +483,27 @@ fn log_coil_pair_contacts(summary: &CoilPairContactSummary) {
     );
     if let Some(cross) = &summary.cross {
         let closest = &cross.closest;
+        // An overlapping closest pair reports its penetration depth (the same signed
+        // measure the inspector row shows) instead of the flat 0.0 mm gap; disjoint
+        // pairs keep the positive gap.
+        let measure = match closest.depth_mm {
+            Some(_) => format!(
+                "{} deep",
+                status_measure_text(TargetRowStatus::Hit {
+                    depth_mm: closest.depth_mm,
+                    lower_bound: closest.lower_bound,
+                })
+            ),
+            None => format!("{:.1} mm", closest.gap_mm),
+        };
         info!(
-            "  closest cross-family {} ({}) ⇄ {} ({}) {} {:.1} mm",
+            "  closest cross-family {} ({}) ⇄ {} ({}) {} {}",
             closest.a,
             crate::coil_pairs::family_label(closest.family_a),
             closest.b,
             crate::coil_pairs::family_label(closest.family_b),
             coil_pair_severity_name(closest.severity),
-            closest.gap_mm,
+            measure,
         );
     }
 }
@@ -1177,6 +1191,7 @@ mod tests {
                         witness: None,
                         overlapping: false,
                     },
+                    regions: Vec::new(),
                 },
                 PairContact {
                     a: "banana_a".to_string(),
@@ -1186,6 +1201,7 @@ mod tests {
                         witness: None,
                         overlapping: false,
                     },
+                    regions: Vec::new(),
                 },
                 PairContact {
                     a: "banana_b".to_string(),
@@ -1195,6 +1211,7 @@ mod tests {
                         witness: None,
                         overlapping: true,
                     },
+                    regions: Vec::new(),
                 },
             ],
             coil_vessel: Vec::new(),

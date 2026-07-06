@@ -351,7 +351,10 @@ fn pair_severity_text(severity: CoilPairSeverity) -> &'static str {
 
 fn pair_gap_text(row: &CoilPairRow) -> String {
     if row.severity == CoilPairSeverity::Hit && row.overlapping {
-        "≤0.0 mm".to_string()
+        status_measure_text(TargetRowStatus::Hit {
+            depth_mm: row.depth_mm,
+            lower_bound: row.lower_bound,
+        })
     } else {
         format!("{:.1} mm", row.gap_mm)
     }
@@ -411,6 +414,25 @@ mod tests {
                 witness: None,
                 overlapping,
             },
+            regions: Vec::new(),
+        }
+    }
+
+    /// An overlapping pair carrying a single region of the given penetration depth,
+    /// so the swept-pair tooltip has a coil↔coil depth to render.
+    fn overlapping_pair(a: &str, b: &str, depth_mm: f32) -> PairContact {
+        PairContact {
+            a: a.to_string(),
+            b: b.to_string(),
+            contact: Contact {
+                gap_mm: 0.0,
+                witness: None,
+                overlapping: true,
+            },
+            regions: vec![ContactRegion {
+                representative: [0.0, 0.0, 0.0],
+                deepest_mm: Some(depth_mm),
+            }],
         }
     }
 
@@ -470,6 +492,33 @@ mod tests {
         .expect("swept pair row should produce a tooltip without analytic clearance");
 
         assert!(tooltip.contains("swept banana↔umbilic HIT: json17:coil1 ≤0.0 mm"));
+    }
+
+    /// Fails against the old tooltip: `pair_gap_text` printed the flat "≤0.0 mm" for
+    /// every overlapping pair; it now renders the coil↔coil penetration depth, the
+    /// same signed lower bound the inspector row shows.
+    #[test]
+    fn coil_tooltip_reports_swept_cross_family_penetration_depth() {
+        let coils = CoilSet::from_coils(vec![
+            coil("json15:banana_007", CoilFamily::Banana),
+            coil("json17:coil1", CoilFamily::Umbilic),
+        ]);
+        let pair_view = build_coil_pair_view(
+            &coils,
+            vec![overlapping_pair("json15:banana_007", "json17:coil1", 4.2)],
+        );
+        let tooltip = coil_tooltip(
+            &CoilTag {
+                id: "json15:banana_007".to_string(),
+                kind: CoilKind::Tube,
+            },
+            &Clearance(None),
+            46.0,
+            &pair_view,
+        )
+        .expect("swept pair row should produce a tooltip without analytic clearance");
+
+        assert!(tooltip.contains("swept banana↔umbilic HIT: json17:coil1 ≤-4.2 mm"));
     }
 
     #[test]

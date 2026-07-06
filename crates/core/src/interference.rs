@@ -123,6 +123,47 @@ pub struct PairContact {
     pub a: String,
     pub b: String,
     pub contact: Contact,
+    /// Connected overlap regions with per-region penetration depth, the
+    /// concatenation of both sweep directions (`a` into `b` then `b` into `a`);
+    /// always empty unless the pair overlaps. Populated exactly as the coil↔hardware
+    /// path populates [`HardwareTargetContact::regions`] — same [`contact_regions`]
+    /// clustering and [`region_depth_mm`] walk — with both coil envelopes as
+    /// containment targets because coil↔coil penetration is asymmetric (see
+    /// [`Self::deepest_mm`]).
+    pub regions: Vec<ContactRegion>,
+}
+
+impl PairContact {
+    /// Largest [`ContactRegion::deepest_mm`] across this pair's regions, in
+    /// **millimetres**; `None` when the pair is disjoint (no regions) or no region
+    /// carries a depth. Because [`regions`](Self::regions) concatenates both sweep
+    /// directions, this max is the honest symmetric penetration: one coil can bury
+    /// deeper into the other than the reverse, and the deeper direction is the one
+    /// that binds.
+    pub fn deepest_mm(&self) -> Option<f32> {
+        self.regions
+            .iter()
+            .filter_map(|region| region.deepest_mm)
+            .reduce(f32::max)
+    }
+
+    /// Whether [`Self::deepest_mm`] is a **lower bound** on the true penetration
+    /// rather than an exact figure: true whenever a depth is present. Unlike
+    /// [`HardwareTargetContact::depth_is_lower_bound`], which is only a lower bound on
+    /// a *non-convex* target, a coil↔coil depth is *unconditionally* a lower bound
+    /// when present. Each coil envelope is a closed toroidal sweep
+    /// ([`u_channel_from_params_framed`]) and so is never convex, and
+    /// [`region_depth_mm`]'s vertex-sampled distance to the nearest surface of a
+    /// non-convex target under-states the true intrusion (a concave wall can sit
+    /// nearer than the entered face). The regions already carry both sweep
+    /// directions, so [`Self::deepest_mm`] is the symmetric max and remains a floor on
+    /// the real penetration. (A convex caller-supplied envelope — an analytic test
+    /// cube — actually gets an exact figure; reporting it as a floor stays true,
+    /// just conservative.) `false` when there is no depth — a near miss carries
+    /// nothing to qualify.
+    pub fn depth_is_lower_bound(&self) -> bool {
+        self.deepest_mm().is_some()
+    }
 }
 
 /// Severity bucket for one as-built coil↔coil contact.
@@ -744,6 +785,13 @@ fn overlap_marker_by_projection(a: &TriMesh, b: &TriMesh) -> Option<Witness> {
 /// frame-less coil (banana) gets the winding-axis envelope unchanged — the single
 /// place a coil's provenance enters the clearance engine.
 ///
+/// Each U-channel is built [`ORIENTED`](oriented_target_trimesh) so it can double
+/// as a containment **target** in the coil↔coil penetration-depth walk
+/// ([`coil_pair_contacts_from_trimeshes`] measures each coil into the other via
+/// [`contact_regions`], which requires the target's pseudo-normals). The flag adds
+/// those pseudo-normals but changes no vertex/index data, so every gap, overlap,
+/// and witness result is identical to a plain build.
+///
 /// # Panics
 /// If a coil U-channel fails [`TriMesh`] construction. The U-channels come from the
 /// golden-pinned [`u_channel_from_params_framed`], which always emits a closed
@@ -752,18 +800,21 @@ fn coil_trimeshes(coils: &CoilSet, params: &Params) -> Vec<(String, TriMesh)> {
     coils
         .iter()
         .map(|c| {
-            let tm = trimesh_from_mesh(&u_channel_from_params_framed(c, params))
+            let tm = oriented_target_trimesh(&u_channel_from_params_framed(c, params))
                 .unwrap_or_else(|e| panic!("U-channel TriMesh for coil {}: {e:?}", c.id));
             (c.id.clone(), tm)
         })
         .collect()
 }
 
+/// [`coil_trimeshes`] for caller-supplied envelope meshes: likewise built
+/// [`ORIENTED`](oriented_target_trimesh) so a supplied coil serves both as the
+/// query surface and as a containment target for coil↔coil depth.
 fn coil_trimeshes_from_meshes(coil_meshes: &[(String, geom::Mesh)]) -> Vec<(String, TriMesh)> {
     coil_meshes
         .iter()
         .map(|(coil_id, mesh)| {
-            let tm = trimesh_from_mesh(mesh)
+            let tm = oriented_target_trimesh(mesh)
                 .unwrap_or_else(|e| panic!("coil envelope TriMesh for coil {coil_id}: {e:?}"));
             (coil_id.clone(), tm)
         })
@@ -804,6 +855,20 @@ pub fn interference(
 pub fn coil_pair_contacts(coils: &CoilSet, params: &Params) -> Vec<PairContact> {
     let coil_meshes = coil_trimeshes(coils, params);
     coil_pair_contacts_from_trimeshes(&coil_meshes)
+}
+
+/// Every coil↔coil pair over caller-supplied envelope meshes, in iteration order.
+/// Use this when the coil metal is not the canonical [`Params`] U-channel (analytic
+/// fixtures, or externally-built envelopes); all meshes must already share one metre
+/// frame. The machine-structure-free companion to
+/// [`hardware_violations_with_coil_meshes`], routed through the same
+/// [`coil_pair_contacts_from_trimeshes`] so an overlapping pair carries penetration
+/// depth ([`PairContact::deepest_mm`]) — but only against a watertight envelope: a
+/// hit on a non-closed-manifold mesh is still reported, with no depth claim.
+pub fn coil_pair_contacts_with_coil_meshes(
+    coil_meshes: &[(String, geom::Mesh)],
+) -> Vec<PairContact> {
+    coil_pair_contacts_from_trimeshes(&coil_trimeshes_from_meshes(coil_meshes))
 }
 
 /// [`interference`] over already-built coil and structure trimeshes. Shared by
@@ -847,18 +912,49 @@ fn interference_from_trimeshes(
 }
 
 /// Every unordered coil↔coil pair over prebuilt U-channel trimeshes, queried
-/// concurrently in `(i, j)` order.
+/// concurrently in `(i, j)` order. An overlapping pair also carries its connected
+/// [`ContactRegion`]s: the concatenation of both sweep directions —
+/// `contact_regions(a, b)` then `contact_regions(b, a)` — because penetration depth
+/// is asymmetric and the honest figure is the max over both (see
+/// [`PairContact::deepest_mm`]). Each direction's depth policy is derived from the
+/// target coil's measured watertightness — never assumed — the invariant the
+/// hardware path enforces at build time: the canonical U-channel sweep
+/// ([`coil_trimeshes`]) is a closed manifold and resolves to
+/// [`DepthPolicy::ClosedManifold`], while an open caller-supplied envelope keeps
+/// its hit but claims no depth ([`DepthPolicy::SuppressedOpenSurface`]), the rule
+/// that stops the pseudo-normal walk running away on a non-containment target.
+/// Disjoint pairs skip the walk entirely and carry no regions.
 fn coil_pair_contacts_from_trimeshes(coil_meshes: &[(String, TriMesh)]) -> Vec<PairContact> {
+    let depth_policies: Vec<DepthPolicy> = coil_meshes
+        .iter()
+        .map(|(_, tm)| {
+            if is_closed_manifold(tm) {
+                DepthPolicy::ClosedManifold
+            } else {
+                DepthPolicy::SuppressedOpenSurface
+            }
+        })
+        .collect();
     let pairs: Vec<[usize; 2]> = (0..coil_meshes.len())
         .flat_map(|i| ((i + 1)..coil_meshes.len()).map(move |j| [i, j]))
         .collect();
     par_map(&pairs, |&[i, j]| {
         let (ref a_id, ref a_tm) = coil_meshes[i];
         let (ref b_id, ref b_tm) = coil_meshes[j];
+        let contact = contact_between(a_tm, b_tm);
+        let regions = if contact.overlapping {
+            contact_regions(a_tm, b_tm, depth_policies[j])
+                .into_iter()
+                .chain(contact_regions(b_tm, a_tm, depth_policies[i]))
+                .collect()
+        } else {
+            Vec::new()
+        };
         PairContact {
             a: a_id.clone(),
             b: b_id.clone(),
-            contact: contact_between(a_tm, b_tm),
+            contact,
+            regions,
         }
     })
 }

@@ -30,8 +30,8 @@ use crate::coil_pairs::{
     HoveredCoilPair, SelectedCoils,
 };
 use crate::contact_status::{
-    row_status, target_row_order, target_status_text, target_status_text_with_count,
-    TargetRowStatus,
+    row_status, status_measure_text, target_row_order, target_status_text,
+    target_status_text_with_count, TargetRowStatus,
 };
 use crate::csv_load::{
     apply_visible_dataset, DropHover, OpenDesignDialogRequest, RemoveDesignRequest,
@@ -2217,7 +2217,10 @@ fn coil_pair_status_text(row: &CoilPairRow) -> (String, Color) {
     let body = match row.severity {
         CoilPairSeverity::Hit => {
             if row.overlapping {
-                "≤0.0 mm".to_string()
+                status_measure_text(TargetRowStatus::Hit {
+                    depth_mm: row.depth_mm,
+                    lower_bound: row.lower_bound,
+                })
             } else {
                 format!("{:.1} mm", row.gap_mm)
             }
@@ -5214,9 +5217,59 @@ mod tests {
     use crate::coil_pairs::build_coil_pair_view;
     use bevy::ecs::system::SystemState;
     use hbt_clearance_core::{
-        ClearanceReport, Coil, CoilSet, Contact, HardwareTargetContact, HardwareViolation,
-        InterferenceReport, PairContact, Params, Witness,
+        ClearanceReport, Coil, CoilSet, Contact, ContactRegion, HardwareTargetContact,
+        HardwareViolation, InterferenceReport, PairContact, Params, Witness,
     };
+
+    /// The single classified row for one coil↔coil `Contact`, built through the real
+    /// view so `coil_pair_status_text` reads the same `depth_mm` / `lower_bound` the
+    /// panel does. Coil family is irrelevant to the status formatter, so both coils
+    /// are frame-less bananas.
+    fn coil_pair_row(gap_mm: f32, overlapping: bool, regions: Vec<ContactRegion>) -> CoilPairRow {
+        let coils = CoilSet::from_coils(vec![
+            Coil::new("a".to_string(), Vec::new()),
+            Coil::new("b".to_string(), Vec::new()),
+        ]);
+        let view = build_coil_pair_view(
+            &coils,
+            vec![PairContact {
+                a: "a".to_string(),
+                b: "b".to_string(),
+                contact: Contact {
+                    gap_mm,
+                    witness: None,
+                    overlapping,
+                },
+                regions,
+            }],
+        );
+        view.rows()
+            .first()
+            .expect("one classified pair row")
+            .clone()
+    }
+
+    /// Fails against the old formatter: a pre-depth overlapping row carried no
+    /// penetration, so every overlap rendered the flat "✕ ≤0.0 mm"; it now surfaces
+    /// the region depth as a signed lower bound.
+    #[test]
+    fn coil_pair_status_text_shows_pair_penetration_depth() {
+        let deep = coil_pair_row(
+            0.0,
+            true,
+            vec![ContactRegion {
+                representative: [0.0, 0.0, 0.0],
+                deepest_mm: Some(4.2),
+            }],
+        );
+        assert_eq!(coil_pair_status_text(&deep).0, "✕ ≤-4.2 mm");
+
+        let regionless = coil_pair_row(0.0, true, Vec::new());
+        assert_eq!(coil_pair_status_text(&regionless).0, "✕ ≤0.0 mm");
+
+        let near = coil_pair_row(0.5, false, Vec::new());
+        assert_eq!(coil_pair_status_text(&near).0, "△ 0.5 mm");
+    }
 
     /// A design with a given id whose single coil id maps it to `json{id+1}:` in the
     /// scene-id scheme the violation rollup parses.
@@ -5293,6 +5346,7 @@ mod tests {
                     witness: None,
                     overlapping: false,
                 },
+                regions: Vec::new(),
             }],
         );
         let selected = vec!["a".to_string(), "b".to_string()];
