@@ -203,6 +203,15 @@ pub struct CoilPairRow {
     pub gap_mm: f32,
     pub overlapping: bool,
     pub witness: Option<Witness>,
+    /// Deepest coil↔coil penetration for an overlapping pair, in mm (the symmetric
+    /// max over both sweep directions); `None` for a disjoint pair or an overlap
+    /// whose regions carry no depth.
+    pub depth_mm: Option<f32>,
+    /// Whether [`Self::depth_mm`] is a lower bound on the true penetration rather
+    /// than an exact figure; mirrors [`PairContact::depth_is_lower_bound`] (always
+    /// `true` when a depth is present, `false` otherwise, since a coil envelope is
+    /// never convex).
+    pub lower_bound: bool,
 }
 
 impl CoilPairRow {
@@ -329,6 +338,8 @@ fn classified_row(pair: PairContact, families: &HashMap<&str, CoilFamily>) -> Op
     let family_b = *families.get(pair.b.as_str())?;
     let pair_family = CoilPairFamily::from_families(family_a, family_b);
     let severity = CoilPairSeverity::from_contact(&pair.contact);
+    let depth_mm = pair.deepest_mm();
+    let lower_bound = pair.depth_is_lower_bound();
     Some(CoilPairRow {
         a: pair.a,
         b: pair.b,
@@ -340,6 +351,8 @@ fn classified_row(pair: PairContact, families: &HashMap<&str, CoilFamily>) -> Op
         gap_mm: pair.contact.gap_mm,
         overlapping: pair.contact.overlapping,
         witness: pair.contact.witness,
+        depth_mm,
+        lower_bound,
     })
 }
 
@@ -357,10 +370,11 @@ fn summarize_cross_rows<'a>(
             CoilPairSeverity::Near => near += 1,
             CoilPairSeverity::Clear => {}
         }
-        if closest
-            .as_ref()
-            .is_none_or(|current| row.gap_mm < current.gap_mm)
-        {
+        if closest.as_ref().is_none_or(|current| {
+            row.gap_mm < current.gap_mm
+                || (row.gap_mm == current.gap_mm
+                    && deeper_depth_first(row.depth_mm, current.depth_mm).is_lt())
+        }) {
             closest = Some(row.clone());
         }
     }
@@ -377,8 +391,18 @@ fn coil_pair_row_order(a: &&CoilPairRow, b: &&CoilPairRow) -> std::cmp::Ordering
         .cmp(&pair_rank(a.severity))
         .then_with(|| b.cross_type.cmp(&a.cross_type))
         .then_with(|| a.gap_mm.total_cmp(&b.gap_mm))
+        .then_with(|| deeper_depth_first(a.depth_mm, b.depth_mm))
         .then_with(|| a.a.cmp(&b.a))
         .then_with(|| a.b.cmp(&b.b))
+}
+
+/// Order two coil-pair penetration depths deepest-first, treating an absent depth
+/// as shallowest (`None` sorts last). Coil-pair gap ties resolve through this so an
+/// overlapping pair burying deeper into its neighbour ranks ahead of a shallower
+/// overlap that shares `gap_mm == 0.0`.
+fn deeper_depth_first(a: Option<f32>, b: Option<f32>) -> std::cmp::Ordering {
+    b.unwrap_or(f32::NEG_INFINITY)
+        .total_cmp(&a.unwrap_or(f32::NEG_INFINITY))
 }
 
 fn pair_rank(severity: CoilPairSeverity) -> u8 {
@@ -406,7 +430,7 @@ pub fn family_label(family: CoilFamily) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hbt_clearance_core::{Coil, Contact, Frame, InterferenceReport, Params};
+    use hbt_clearance_core::{Coil, Contact, ContactRegion, Frame, InterferenceReport, Params};
 
     fn frames(count: usize) -> Vec<Frame> {
         vec![
@@ -440,6 +464,25 @@ mod tests {
                 witness: None,
                 overlapping,
             },
+            regions: Vec::new(),
+        }
+    }
+
+    /// An overlapping pair carrying a single region of the given penetration depth,
+    /// the shape [`coil_pair_contacts_from_trimeshes`] emits for a real hit.
+    fn overlapping_pair(a: &str, b: &str, depth_mm: f32) -> PairContact {
+        PairContact {
+            a: a.to_string(),
+            b: b.to_string(),
+            contact: Contact {
+                gap_mm: 0.0,
+                witness: None,
+                overlapping: true,
+            },
+            regions: vec![ContactRegion {
+                representative: [0.0, 0.0, 0.0],
+                deepest_mm: Some(depth_mm),
+            }],
         }
     }
 
@@ -576,5 +619,66 @@ mod tests {
         );
         assert_eq!(app.world().resource::<FocusedCoilPair>().0, None);
         assert_eq!(app.world().resource::<HoveredCoilPair>().0, None);
+    }
+
+    /// Fails against the old row: a pre-depth `CoilPairRow` had no `depth_mm` /
+    /// `lower_bound`, so an overlapping pair's penetration never reached the view and
+    /// the max over both regions (`4.2`, not the first `1.0`) was unobservable.
+    #[test]
+    fn classified_row_carries_deepest_pair_penetration() {
+        let families = HashMap::from([
+            ("banana_a", CoilFamily::Banana),
+            ("umbilic_a", CoilFamily::Umbilic),
+        ]);
+        let pair = PairContact {
+            a: "banana_a".to_string(),
+            b: "umbilic_a".to_string(),
+            contact: Contact {
+                gap_mm: 0.0,
+                witness: None,
+                overlapping: true,
+            },
+            regions: vec![
+                ContactRegion {
+                    representative: [0.0, 0.0, 0.0],
+                    deepest_mm: Some(1.0),
+                },
+                ContactRegion {
+                    representative: [1.0, 0.0, 0.0],
+                    deepest_mm: Some(4.2),
+                },
+            ],
+        };
+
+        let row = classified_row(pair, &families).expect("both coils are known families");
+
+        assert_eq!(row.depth_mm, Some(4.2));
+        assert!(row.lower_bound);
+    }
+
+    /// Fails against the old closest pick: it compared `gap_mm` only, so two
+    /// overlapping cross-family pairs both at `gap_mm == 0.0` tied and the first seen
+    /// (the shallower `banana_a`) won arbitrarily; depth now breaks the tie toward the
+    /// deeper penetration.
+    #[test]
+    fn cross_summary_closest_prefers_deeper_overlap_on_equal_gap() {
+        let coils = CoilSet::from_coils(vec![
+            coil("banana_a", CoilFamily::Banana),
+            coil("banana_b", CoilFamily::Banana),
+            coil("umbilic_a", CoilFamily::Umbilic),
+        ]);
+        let view = build_coil_pair_view(
+            &coils,
+            vec![
+                overlapping_pair("banana_a", "umbilic_a", 1.0),
+                overlapping_pair("banana_b", "umbilic_a", 8.0),
+            ],
+        );
+
+        let summary = view.cross_summary().expect("both families loaded");
+
+        assert_eq!(summary.closest.a, "banana_b");
+        assert_eq!(summary.closest.b, "umbilic_a");
+        assert_eq!(summary.closest.depth_mm, Some(8.0));
     }
 }

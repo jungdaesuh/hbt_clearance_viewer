@@ -869,6 +869,220 @@ mod contact_region_probe {
     }
 }
 
+/// Quantified coil↔coil penetration depth on [`PairContact`] — the coil-pair
+/// analogue of `contact_region_probe`'s hardware depths, driven through the
+/// prebuilt-envelope entry point (`coil_pair_contacts_with_coil_meshes`) so the
+/// overlap is an exact analytic slab. The depth machinery is the same
+/// `contact_regions` / `region_depth_mm` the hardware path already validates; these
+/// pin that it is wired into the coil-pair path and that both sweep directions are
+/// unioned. Every depth assertion here is *new* behavior: the old `PairContact`
+/// carried no regions and no depth at all, so `deepest_mm() == Some(_)` cannot pass
+/// against the prior code — compile-level newness is the proof it exercises the
+/// added capability.
+mod coil_pair_depth_probe {
+    use hbt_clearance_core::interference::coil_pair_contacts_with_coil_meshes;
+    use hbt_clearance_core::Mesh;
+
+    use super::{cube, cuboid};
+
+    /// An open two-triangle sheet spanning `corner → corner + du + dv`: no volume,
+    /// boundary edges everywhere — deliberately NOT a closed manifold.
+    fn open_sheet(corner: [f32; 3], du: [f32; 3], dv: [f32; 3]) -> Mesh {
+        let p = |s: f32, t: f32| {
+            [
+                corner[0] + s * du[0] + t * dv[0],
+                corner[1] + s * du[1] + t * dv[1],
+                corner[2] + s * du[2] + t * dv[2],
+            ]
+        };
+        Mesh {
+            positions: vec![p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0)],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        }
+    }
+
+    /// Two overlapping closed cubes through the coil-pair entry point: a 20 mm coil
+    /// cube penetrating 3 mm through the unit cube's `x = 1` face. The overlapping
+    /// pair reports a depth matching the analytic 3 mm slab, flagged a lower bound.
+    #[test]
+    fn overlapping_pair_reports_analytic_penetration_depth() {
+        // Cube A = unit cube [0,1]^3; cube B = 20 mm cube x ∈ [0.997, 1.017], so the
+        // slab x ∈ [0.997, 1.0] is the 3 mm overlap and B's deepest vertices sit
+        // 3 mm inside A's x = 1 face.
+        let coil_meshes = vec![
+            ("json1:a".to_string(), cube([0.0, 0.0, 0.0], 1.0)),
+            ("json2:b".to_string(), cube([0.997, 0.4, 0.4], 0.02)),
+        ];
+
+        let pairs = coil_pair_contacts_with_coil_meshes(&coil_meshes);
+
+        assert_eq!(pairs.len(), 1, "C(2, 2) = one pair, got {}", pairs.len());
+        let pair = &pairs[0];
+        assert!(
+            pair.contact.overlapping,
+            "the 3 mm-overlap cubes must report an overlap"
+        );
+        let depth = pair
+            .deepest_mm()
+            .expect("an overlapping closed-cube pair must carry a depth");
+        assert!(
+            (depth - 3.0).abs() < 0.05,
+            "expected ~3 mm coil↔coil penetration, got {depth} mm"
+        );
+        assert!(
+            pair.depth_is_lower_bound(),
+            "a present coil↔coil depth is always a lower bound (coil envelopes are never convex)"
+        );
+    }
+
+    /// A near-miss pair (a 6 mm gap, within the witness margin but disjoint) carries
+    /// no regions, no depth, and is not flagged a lower bound.
+    #[test]
+    fn near_miss_pair_carries_no_depth() {
+        let coil_meshes = vec![
+            ("json1:a".to_string(), cube([0.0, 0.0, 0.0], 1.0)),
+            ("json2:b".to_string(), cube([1.006, 0.4, 0.4], 0.02)),
+        ];
+
+        let pairs = coil_pair_contacts_with_coil_meshes(&coil_meshes);
+
+        let pair = &pairs[0];
+        assert!(
+            !pair.contact.overlapping,
+            "a 6 mm-gap pair must not overlap"
+        );
+        assert!(
+            pair.regions.is_empty(),
+            "a disjoint pair carries no regions: {:?}",
+            pair.regions
+        );
+        assert_eq!(pair.deepest_mm(), None, "no overlap → no depth");
+        assert!(
+            !pair.depth_is_lower_bound(),
+            "no depth → nothing to qualify as a lower bound"
+        );
+    }
+
+    /// The reported depth is the max over BOTH sweep directions, so an asymmetric
+    /// pair reports the DEEPER intrusion. A thin rod pierces 60 mm into a unit cube:
+    /// the rod's deep vertices sit 60 mm inside the cube (direction rod→cube), while
+    /// the cube's own vertices are all outside the thin rod (direction cube→rod ≈ 0).
+    /// The rod is the SECOND coil, so a single-direction `contact_regions(a, b)`
+    /// implementation would measure only cube→rod and report ~0 mm; the symmetric max
+    /// reports 60 mm. This asserts the two-direction union — it fails against a
+    /// single-direction implementation.
+    #[test]
+    fn asymmetric_pair_reports_the_deeper_direction() {
+        // Cube a = unit cube [0,1]^3 (coil 0). Rod b = 20 mm-square section, 100 mm
+        // long on x, x ∈ [0.94, 1.04] (coil 1): it straddles the x = 1 face, so its
+        // innermost vertices at x = 0.94 sit 60 mm inside, nearest to that face.
+        let coil_meshes = vec![
+            ("json1:cube".to_string(), cube([0.0, 0.0, 0.0], 1.0)),
+            (
+                "json2:rod".to_string(),
+                cuboid([0.94, 0.49, 0.49], [0.1, 0.02, 0.02]),
+            ),
+        ];
+
+        let pairs = coil_pair_contacts_with_coil_meshes(&coil_meshes);
+
+        let pair = &pairs[0];
+        assert!(
+            pair.contact.overlapping,
+            "the rod pierces the cube → overlap"
+        );
+        let depth = pair
+            .deepest_mm()
+            .expect("an overlapping closed pair must carry a depth");
+        assert!(
+            (depth - 60.0).abs() < 0.5,
+            "symmetric max must be the deep rod→cube 60 mm, not the shallow cube→rod ~0 mm \
+             (a single-direction contact_regions(a, b) here would report ~0); got {depth} mm"
+        );
+    }
+
+    /// The pair path derives each direction's depth policy from the target's
+    /// MEASURED watertightness rather than assuming a closed manifold: two crossing
+    /// open sheets (boundary edges everywhere, so the pseudo-normal "inside" is only
+    /// a local winding sign and an assumed-closed walk runs away toward a far
+    /// vertex's full surface distance) still report their hit, but claim no depth in
+    /// either direction. Fails against a pair path that hard-codes
+    /// `DepthPolicy::ClosedManifold`, which fabricates a depth here.
+    #[test]
+    fn open_envelope_hit_claims_no_depth() {
+        // Sheet a spans the z = 0.5 plane over [0,1]²; sheet b spans the y = 0.5
+        // plane over x ∈ [0.2, 0.8], z ∈ [0.2, 0.8] — they cross along a line.
+        let coil_meshes = vec![
+            (
+                "json1:sheet_xy".to_string(),
+                open_sheet([0.0, 0.0, 0.5], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ),
+            (
+                "json2:sheet_xz".to_string(),
+                open_sheet([0.2, 0.5, 0.2], [0.6, 0.0, 0.0], [0.0, 0.0, 0.6]),
+            ),
+        ];
+
+        let pairs = coil_pair_contacts_with_coil_meshes(&coil_meshes);
+
+        let pair = &pairs[0];
+        assert!(
+            pair.contact.overlapping,
+            "crossing sheets must still report their hit"
+        );
+        assert!(
+            !pair.regions.is_empty(),
+            "the hit still carries its contact regions"
+        );
+        assert_eq!(
+            pair.deepest_mm(),
+            None,
+            "no direction may claim a depth against an open (non-watertight) envelope"
+        );
+        assert!(
+            !pair.depth_is_lower_bound(),
+            "no depth → nothing to qualify as a lower bound"
+        );
+    }
+
+    /// A MIXED pair — closed cube + open sheet piercing its `x = 1` face — locks the
+    /// per-direction policy pairing to the TARGET mesh: only the sheet→cube direction
+    /// (closed target) may claim a depth, and it is the analytic 60 mm intrusion.
+    /// Fails if `depth_policies[i]`/`[j]` are ever swapped onto the wrong direction:
+    /// the swap suppresses the real 60 mm and instead walks the cube's vertices
+    /// against the open sheet under an assumed-closed policy, fabricating a runaway
+    /// figure — homogeneous-policy fixtures cannot see that swap.
+    #[test]
+    fn mixed_pair_claims_depth_only_against_the_closed_target() {
+        // Cube = [0,1]^3 (closed). Sheet spans y = 0.5, x ∈ [0.94, 1.04],
+        // z ∈ [0.4, 0.6]: its innermost edge at x = 0.94 sits 60 mm inside the
+        // cube, nearest to the pierced x = 1 face.
+        let coil_meshes = vec![
+            ("json1:cube".to_string(), cube([0.0, 0.0, 0.0], 1.0)),
+            (
+                "json2:sheet".to_string(),
+                open_sheet([0.94, 0.5, 0.4], [0.1, 0.0, 0.0], [0.0, 0.0, 0.2]),
+            ),
+        ];
+
+        let pairs = coil_pair_contacts_with_coil_meshes(&coil_meshes);
+
+        let pair = &pairs[0];
+        assert!(
+            pair.contact.overlapping,
+            "the sheet pierces the cube face → overlap"
+        );
+        let depth = pair
+            .deepest_mm()
+            .expect("the closed-target direction must still claim its depth");
+        assert!(
+            (depth - 60.0).abs() < 0.5,
+            "depth must be the sheet's 60 mm intrusion into the CLOSED cube — a \
+             policy-index swap suppresses it or fabricates a runaway; got {depth} mm"
+        );
+    }
+}
+
 /// `MachineShapes::machine_report` is the combined entry point the viewer uses:
 /// one shared coil-trimesh build, vessel/shell contacts feeding both the
 /// interference report and the hardware violations. These fixtures pin that it
