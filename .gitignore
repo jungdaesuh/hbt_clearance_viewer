@@ -8,3 +8,8 @@ __pycache__/
 # Bevy app's bundled machine mesh is staged from the canonical source by
 # crates/app/build.rs — a build artifact, not a second source of truth.
 /crates/app/assets/hbt_assembly.glb
+
+# Timestamped keepout regeneration dumps and per-parameter coil CSV exports —
+# scratch output from regen/export runs, not tracked source.
+/tools/hardware_keepout_regen_*.json
+/[0-9]*.[0-9]*/
