@@ -15,7 +15,8 @@ mod hardware_example_support;
 
 use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
 use hbt_clearance_core::{
-    decode_boozer_surface_json, HardwareSeverity, MachineShapes, HARDWARE_NEAR_MISS_MM,
+    decode_boozer_surface_json, CoilPairSeverity, HardwareSeverity, MachineShapes,
+    HARDWARE_NEAR_MISS_MM,
 };
 use serde_json::json;
 use std::io::Write;
@@ -71,6 +72,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let shapes = MachineShapes::build(&hardware)?;
     let report = shapes.machine_report(&coils, &params, HARDWARE_NEAR_MISS_MM);
 
+    let coil_pair_contacts: Vec<_> = report
+        .interference
+        .coil_coil
+        .iter()
+        .map(|pair| {
+            let severity = CoilPairSeverity::from_contact(&pair.contact);
+            json!({
+                "a": &pair.a,
+                "b": &pair.b,
+                "severity": coil_pair_severity_name(severity),
+                "gap_mm": pair.contact.gap_mm,
+                "overlapping": pair.contact.overlapping,
+                "witness": pair.contact.witness.map(|witness| json!({
+                    "a_surface_m": witness.on_a,
+                    "b_surface_m": witness.on_b,
+                })),
+            })
+        })
+        .collect();
+    let coil_pair_hits = report
+        .interference
+        .coil_coil
+        .iter()
+        .filter(|pair| CoilPairSeverity::from_contact(&pair.contact) == CoilPairSeverity::Hit)
+        .count();
+    let coil_pair_near_misses = report
+        .interference
+        .coil_coil
+        .iter()
+        .filter(|pair| CoilPairSeverity::from_contact(&pair.contact) == CoilPairSeverity::Near)
+        .count();
+
     let contacts: Vec<_> = report
         .hardware
         .iter()
@@ -106,10 +139,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "tf_current_kA": params.tf_ka,
         "total_coils": report.hardware.len(),
         "hits": report.hardware.iter().filter(|c| c.overlapping()).count(),
+        "coil_coil": {
+            "total_pairs": report.interference.coil_coil.len(),
+            "hits": coil_pair_hits,
+            "near_misses": coil_pair_near_misses,
+            "cc_min_mm": report.interference.cc_min_mm,
+            "cc_min_pair": report.interference.cc_min_pair,
+            "contacts": coil_pair_contacts,
+        },
         "contacts": contacts,
     });
     println!("{payload}");
     Ok(())
+}
+
+fn coil_pair_severity_name(severity: CoilPairSeverity) -> &'static str {
+    match severity {
+        CoilPairSeverity::Clear => "clear",
+        CoilPairSeverity::Near => "near",
+        CoilPairSeverity::Hit => "hit",
+    }
 }
 
 fn severity_name(severity: HardwareSeverity) -> &'static str {
