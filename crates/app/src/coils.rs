@@ -27,7 +27,8 @@ use crate::palette::Severity;
 use crate::scene::gap_ramp_color;
 use crate::state::{
     coil_id_for_solid, hit_coil_ids, AppParams, Clearance, CoilKind, CoilSolidTag, CoilTag, Coils,
-    CoilsChanged, ColorMode, HardwareContacts, MachineRoot, ViewMode, ViolationFilter,
+    CoilsChanged, ColorMode, DimNonOverlapping, HardwareContacts, MachineRoot, ViewMode,
+    ViolationFilter,
 };
 
 /// Spawns the coil tubes + frames under `MachineRoot`, keeps their visibility and
@@ -117,62 +118,16 @@ fn view_dirty(
     mode.is_changed() || filter.is_changed() || hardware.is_changed() || !fresh.is_empty()
 }
 
-/// `apply_color` runs when the colour mode, coil set, or clearance report changes
-/// (so pair/clearance recolouring stays live), or freshly rebuilt coils appear.
-fn color_dirty(
-    mode: Res<ColorMode>,
-    coils: Res<Coils>,
-    clearance: Res<Clearance>,
-    pair_view: Res<CoilPairView>,
-    focused_pair: Res<FocusedCoilPair>,
-    hovered_pair: Res<HoveredCoilPair>,
-    fresh: Query<(), Added<CoilTag>>,
-) -> bool {
-    color_inputs_dirty(
-        &mode,
-        &coils,
-        &clearance,
-        &pair_view,
-        &focused_pair,
-        &hovered_pair,
-    ) || !fresh.is_empty()
+/// `apply_color` runs when any colour-policy input changes
+/// ([`CoilPaintInputs::is_dirty`]) or freshly rebuilt coils appear.
+fn color_dirty(inputs: CoilPaintInputs, fresh: Query<(), Added<CoilTag>>) -> bool {
+    inputs.is_dirty() || !fresh.is_empty()
 }
 
 /// Solid overlays load through `scene`/`csv_load`, not `rebuild_coils`, so they
 /// need their own fresh-entity trigger while sharing the coil color policy.
-fn solid_color_dirty(
-    mode: Res<ColorMode>,
-    coils: Res<Coils>,
-    clearance: Res<Clearance>,
-    pair_view: Res<CoilPairView>,
-    focused_pair: Res<FocusedCoilPair>,
-    hovered_pair: Res<HoveredCoilPair>,
-    fresh: Query<(), Added<CoilSolidTag>>,
-) -> bool {
-    color_inputs_dirty(
-        &mode,
-        &coils,
-        &clearance,
-        &pair_view,
-        &focused_pair,
-        &hovered_pair,
-    ) || !fresh.is_empty()
-}
-
-fn color_inputs_dirty(
-    mode: &Res<ColorMode>,
-    coils: &Res<Coils>,
-    clearance: &Res<Clearance>,
-    pair_view: &Res<CoilPairView>,
-    focused_pair: &Res<FocusedCoilPair>,
-    hovered_pair: &Res<HoveredCoilPair>,
-) -> bool {
-    mode.is_changed()
-        || coils.is_changed()
-        || clearance.is_changed()
-        || pair_view.is_changed()
-        || focused_pair.is_changed()
-        || hovered_pair.is_changed()
+fn solid_color_dirty(inputs: CoilPaintInputs, fresh: Query<(), Added<CoilSolidTag>>) -> bool {
+    inputs.is_dirty() || !fresh.is_empty()
 }
 
 // --- geom::Mesh → Bevy Mesh -------------------------------------------------
@@ -320,6 +275,7 @@ fn apply_color(
             &inputs.pair_view,
             &inputs.focused_pair,
             &inputs.hovered_pair,
+            inputs.dim_non_overlapping.0,
             &tag.id,
             colors.color(&tag.id),
         );
@@ -344,6 +300,7 @@ fn apply_solid_color(
                 &inputs.pair_view,
                 &inputs.focused_pair,
                 &inputs.hovered_pair,
+                inputs.dim_non_overlapping.0,
                 coil_id,
                 colors.color(coil_id).with_alpha(alpha),
             )
@@ -358,7 +315,9 @@ fn apply_solid_color(
 }
 
 /// Shared colour-policy inputs for filament coils and CAD/generated coil solids.
-/// Bundled so both Bevy systems stay within the app's clippy argument budget.
+/// Bundled so both paint systems (and their `*_dirty` run conditions, via
+/// [`Self::is_dirty`]) stay within the app's clippy argument budget and read the one
+/// input set (SSOT — a recolour trigger can never drift from what the recolour reads).
 #[derive(SystemParam)]
 struct CoilPaintInputs<'w> {
     mode: Res<'w, ColorMode>,
@@ -367,6 +326,22 @@ struct CoilPaintInputs<'w> {
     pair_view: Res<'w, CoilPairView>,
     focused_pair: Res<'w, FocusedCoilPair>,
     hovered_pair: Res<'w, HoveredCoilPair>,
+    dim_non_overlapping: Res<'w, DimNonOverlapping>,
+}
+
+impl CoilPaintInputs<'_> {
+    /// Whether any colour-policy input changed this frame — the run-condition gate for
+    /// the recolour passes. Freshly spawned coil/solid entities are handled separately
+    /// by each pass's `Added<…>` query, since a new entity is not a resource change.
+    fn is_dirty(&self) -> bool {
+        self.mode.is_changed()
+            || self.coils.is_changed()
+            || self.clearance.is_changed()
+            || self.pair_view.is_changed()
+            || self.focused_pair.is_changed()
+            || self.hovered_pair.is_changed()
+            || self.dim_non_overlapping.is_changed()
+    }
 }
 
 fn paint_material(material: &mut ClipMaterial, color: Color, emissive: LinearRgba) {
@@ -383,10 +358,17 @@ fn coil_pair_material(
     pair_view: &CoilPairView,
     focused_pair: &FocusedCoilPair,
     hovered_pair: &HoveredCoilPair,
+    dim_non_overlapping: bool,
     coil_id: &str,
     color: Color,
 ) -> (Color, LinearRgba) {
-    match coil_pair_paint_role(pair_view, focused_pair, hovered_pair, coil_id) {
+    match coil_pair_paint_role(
+        pair_view,
+        focused_pair,
+        hovered_pair,
+        dim_non_overlapping,
+        coil_id,
+    ) {
         CoilPairPaintRole::Hit => (Severity::Hit.color(), coil_pair_hit_glow()),
         CoilPairPaintRole::Active => (color, LinearRgba::BLACK),
         CoilPairPaintRole::Deemphasized => (color.with_alpha(0.18), LinearRgba::BLACK),
@@ -406,8 +388,12 @@ fn coil_pair_paint_role(
     pair_view: &CoilPairView,
     focused_pair: &FocusedCoilPair,
     hovered_pair: &HoveredCoilPair,
+    dim_non_overlapping: bool,
     coil_id: &str,
 ) -> CoilPairPaintRole {
+    // A pair the user hovers or focuses always emphasises its two coils and dims the
+    // rest — that is transient, user-driven interaction feedback, so it is not gated
+    // by `dim_non_overlapping` (which governs only the always-on automatic dim below).
     if let Some(row) = active_pair_row(pair_view, focused_pair, hovered_pair) {
         if !row.involves(coil_id) {
             return CoilPairPaintRole::Deemphasized;
@@ -432,14 +418,20 @@ fn coil_pair_paint_role(
     if summary.touching == 0 {
         return CoilPairPaintRole::Normal;
     }
+    // A coil in a banana↔umbilic overlap always recolours red so the contact reads at
+    // a glance. Coils outside it dim only while `dim_non_overlapping` is on; with it
+    // off they keep their full-opacity normal colour (the red beacon still marks the
+    // overlap), so every coil stays visible.
     if pair_view
         .rows()
         .iter()
         .any(|row| row.cross_type && row.severity == CoilPairSeverity::Hit && row.involves(coil_id))
     {
         CoilPairPaintRole::Hit
-    } else {
+    } else if dim_non_overlapping {
         CoilPairPaintRole::Deemphasized
+    } else {
+        CoilPairPaintRole::Normal
     }
 }
 
@@ -1160,6 +1152,7 @@ mod tests {
             .insert_resource(CoilPairView::default())
             .insert_resource(FocusedCoilPair::default())
             .insert_resource(HoveredCoilPair::default())
+            .insert_resource(DimNonOverlapping::default())
             .insert_resource(materials)
             .add_systems(Update, apply_color);
         for (kind, handle) in [
@@ -1224,6 +1217,7 @@ mod tests {
             .insert_resource(pair_view)
             .insert_resource(FocusedCoilPair::default())
             .insert_resource(HoveredCoilPair::default())
+            .insert_resource(DimNonOverlapping::default())
             .insert_resource(materials)
             .add_systems(Update, apply_color);
         for (id, handle) in [
@@ -1272,6 +1266,46 @@ mod tests {
     }
 
     #[test]
+    fn dim_non_overlapping_toggle_gates_only_the_automatic_dim() {
+        // A banana↔umbilic overlap plus an unrelated banana coil. With no pair
+        // hovered/focused, the automatic cross-family highlight decides each coil's
+        // role; the toggle governs only the unrelated coil's dim.
+        let coils = CoilSet::from_coils(vec![
+            coil_at_phi("banana_hit", 0.1),
+            umbilic_at_phi("umbilic_hit", 0.2),
+            coil_at_phi("banana_clear", 1.0),
+        ]);
+        let pair_view = crate::coil_pairs::build_coil_pair_view(
+            &coils,
+            vec![PairContact {
+                a: "banana_hit".to_string(),
+                b: "umbilic_hit".to_string(),
+                contact: Contact {
+                    gap_mm: 0.0,
+                    witness: None,
+                    overlapping: true,
+                },
+                regions: Vec::new(),
+            }],
+        );
+        let focused = FocusedCoilPair::default();
+        let hovered = HoveredCoilPair::default();
+        let role = |dim, id| coil_pair_paint_role(&pair_view, &focused, &hovered, dim, id);
+
+        // Dim ON (default): the overlap coils stay red, the unrelated coil dims.
+        assert_eq!(role(true, "banana_hit"), CoilPairPaintRole::Hit);
+        assert_eq!(role(true, "umbilic_hit"), CoilPairPaintRole::Hit);
+        assert_eq!(role(true, "banana_clear"), CoilPairPaintRole::Deemphasized);
+
+        // Dim OFF: the overlap coils still recolour red (the overlap stays legible),
+        // but the unrelated coil keeps its full-opacity normal colour instead of
+        // fading out — so every coil remains visible.
+        assert_eq!(role(false, "banana_hit"), CoilPairPaintRole::Hit);
+        assert_eq!(role(false, "umbilic_hit"), CoilPairPaintRole::Hit);
+        assert_eq!(role(false, "banana_clear"), CoilPairPaintRole::Normal);
+    }
+
+    #[test]
     fn solid_coil_overlays_follow_pair_color_mode() {
         let parsed = hbt_clearance_core::parse_coil_csv(SAMPLE_CSV)
             .expect("bundled sample_coils.csv must parse");
@@ -1289,6 +1323,7 @@ mod tests {
             .insert_resource(CoilPairView::default())
             .insert_resource(FocusedCoilPair::default())
             .insert_resource(HoveredCoilPair::default())
+            .insert_resource(DimNonOverlapping::default())
             .insert_resource(materials)
             .add_systems(Update, apply_solid_color);
         for (mesh_id, handle, fallback_group) in [
