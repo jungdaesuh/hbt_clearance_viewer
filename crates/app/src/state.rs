@@ -27,6 +27,7 @@ impl Plugin for StatePlugin {
         app.add_message::<CoilsChanged>()
             .init_resource::<ViewMode>()
             .init_resource::<ColorMode>()
+            .init_resource::<DimNonOverlapping>()
             .init_resource::<CutawayState>()
             .init_resource::<MachineMeshes>()
             .init_resource::<Clearance>()
@@ -702,6 +703,23 @@ pub enum ColorMode {
     Pair,
     /// Colour by red/amber/green clearance status.
     Clearance,
+}
+
+/// Whether the automatic cross-family overlap highlight dims coils that are *not*
+/// part of a banana↔umbilic overlap. Default ON (the historic behaviour): whenever
+/// such an overlap exists, every coil outside it drops to a faint alpha so the
+/// overlap is visually discoverable. Turned OFF, every coil keeps full opacity — the
+/// overlapping coils still recolour red and the cross-family beacon still marks the
+/// contact, so the overlap stays discoverable without hiding the rest of the coils.
+/// Only gates the *automatic* dim; a coil pair the user hovers or focuses still dims
+/// the others as transient interaction feedback.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DimNonOverlapping(pub bool);
+
+impl Default for DimNonOverlapping {
+    fn default() -> Self {
+        Self(true)
+    }
 }
 
 /// Cutaway clip mode (mirrors the HTML `cut-mode` dropdown).

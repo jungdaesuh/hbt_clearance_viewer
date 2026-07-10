@@ -152,6 +152,21 @@ impl CoilPairView {
         summarize_cross_rows(cross_rows)
     }
 
+    /// Every failing (hit or near) banana↔umbilic pair, worst first — hits before
+    /// near-misses, deepest penetration first within hits, tightest gap first within
+    /// nears (the shared [`coil_pair_row_order`], so this list, the inspector, and
+    /// the matrix agree on "worst"). Empty when both families are not loaded or no
+    /// cross pair fails; the HUD collision list renders one row per entry.
+    pub fn failing_cross_rows(&self) -> Vec<&CoilPairRow> {
+        let mut rows: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| row.cross_type && row.severity != CoilPairSeverity::Clear)
+            .collect();
+        rows.sort_by(coil_pair_row_order);
+        rows
+    }
+
     pub fn contacts_of(&self, coil_id: &str) -> Vec<&CoilPairRow> {
         let mut rows: Vec<_> = self
             .rows
@@ -522,6 +537,44 @@ mod tests {
         assert_eq!(summary.near, 1);
         assert_eq!(summary.closest.a, "banana_a");
         assert_eq!(summary.closest.b, "umbilic_a");
+    }
+
+    #[test]
+    fn failing_cross_rows_list_worst_first_and_skip_clear_and_intra_family() {
+        let coils = CoilSet::from_coils(vec![
+            coil("banana_a", CoilFamily::Banana),
+            coil("banana_b", CoilFamily::Banana),
+            coil("banana_c", CoilFamily::Banana),
+            coil("umbilic_a", CoilFamily::Umbilic),
+        ]);
+        let view = build_coil_pair_view(
+            &coils,
+            vec![
+                // Intra-family hit: never a cross row, however severe.
+                pair("banana_a", "banana_b", 0.0, true),
+                // Cross near-miss, cross deep hit, cross shallow hit, cross clear.
+                pair("banana_a", "umbilic_a", 3.0, false),
+                overlapping_pair("banana_b", "umbilic_a", 4.0),
+                overlapping_pair("banana_c", "umbilic_a", 1.0),
+            ],
+        );
+
+        let rows = view.failing_cross_rows();
+        let order: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|row| (row.a.as_str(), row.b.as_str()))
+            .collect();
+        // Hits before the near-miss, deeper penetration first within the hits; the
+        // intra-family hit and any clear cross pair are absent.
+        assert_eq!(
+            order,
+            vec![
+                ("banana_b", "umbilic_a"),
+                ("banana_c", "umbilic_a"),
+                ("banana_a", "umbilic_a"),
+            ]
+        );
+        assert!(rows.iter().all(|row| row.cross_type));
     }
 
     #[test]

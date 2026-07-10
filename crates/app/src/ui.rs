@@ -26,8 +26,8 @@ use bevy::ui::{ComputedNode, OverflowAxis, RelativeCursorPosition, ScrollPositio
 
 use crate::camera::{CameraCommand, CameraMode};
 use crate::coil_pairs::{
-    family_glyph, family_label, CoilPairKey, CoilPairRow, CoilPairView, FocusedCoilPair,
-    HoveredCoilPair, SelectedCoils,
+    family_glyph, family_label, CoilPairKey, CoilPairRow, CoilPairView, CrossFamilySummary,
+    FocusedCoilPair, HoveredCoilPair, SelectedCoils,
 };
 use crate::contact_status::{
     row_status, status_measure_text, target_row_order, target_status_text,
@@ -44,9 +44,9 @@ use crate::selection::{FocusedViolation, Selected};
 use crate::state::{
     design_violation_summary, AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils,
     CoilsChanged, ColorMode, CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus,
-    DesignViolationSummary, FluxSurfaceDisplay, Group, GroupTag, HardwareContacts, Interference,
-    LoadedDesignId, LoadedDesignInfo, LoadedJsonDesign, LoadedJsonDesigns, MachineMeshes,
-    ReportComputeStatus, ViewMode, ViolationFilter,
+    DesignViolationSummary, DimNonOverlapping, FluxSurfaceDisplay, Group, GroupTag,
+    HardwareContacts, Interference, LoadedDesignId, LoadedDesignInfo, LoadedJsonDesign,
+    LoadedJsonDesigns, MachineMeshes, ReportComputeStatus, ViewMode, ViolationFilter,
 };
 use hbt_clearance_core::{
     CoilFamily, CoilPairSeverity, HardwareGroup, HardwareSeverity, HardwareTargetContact,
@@ -106,6 +106,7 @@ impl Plugin for UiPlugin {
                     update_design_load_target,
                     sync_violation_toggles,
                     sync_aids_checkbox,
+                    sync_dim_overlap_checkbox,
                 ),
             )
             .add_systems(
@@ -114,7 +115,7 @@ impl Plugin for UiPlugin {
                     sync_loaded_design_list,
                     sync_coil_pair_matrix,
                     sync_coil_pair_hover_text,
-                    sync_hud_cross_pair_button,
+                    sync_hud_cross_pair_rows,
                     sync_selection_inspector,
                     sync_controls_overlay,
                     sync_fly_badge,
@@ -411,6 +412,8 @@ enum Action {
     FocusDesignViolation(LoadedDesignId),
     /// Flip the orientation aids (toroidal ring + focus axes) on/off.
     ToggleOrientationAids,
+    /// Flip the automatic cross-family overlap dim ([`DimNonOverlapping`]) on/off.
+    ToggleDimNonOverlapping,
     /// Show/hide the keyboard + mouse controls cheat-sheet overlay.
     ToggleControls,
     /// Collapse/expand the HUD's loaded-design provenance sub-panel.
@@ -439,6 +442,8 @@ enum Action {
         a: String,
         b: String,
     },
+    /// Leave a focused coil-pair inspection and return to the fitted whole-design view.
+    UnfocusCoilPair,
 }
 
 /// A draggable slider track; the action says which resource the `[0,1]` value drives.
@@ -471,6 +476,11 @@ struct CheckGlyph(Group);
 /// [`OrientationAids`] (mirrors [`CheckGlyph`] for the one non-group toggle).
 #[derive(Component, Debug, Clone, Copy)]
 struct AidsCheckGlyph;
+
+/// Tags the "Dim non-overlapping coils" checkbox glyph so its visibility tracks
+/// [`DimNonOverlapping`] (mirrors [`AidsCheckGlyph`]).
+#[derive(Component, Debug, Clone, Copy)]
+struct DimOverlapCheckGlyph;
 
 /// Marks the whole cutaway position-slider row so it can be hidden when `Off`.
 #[derive(Component, Debug, Clone, Copy)]
@@ -869,6 +879,7 @@ fn spawn_legend(commands: &mut Commands) {
             ("Clearance", Action::SetColor(ColorMode::Clearance)),
         ],
     );
+    add_dim_overlap_checkbox(commands, panel);
 
     add_section_header(commands, panel, "Tokamak structure");
     // Machine groups first (HTML order), then the reference groups under a caption.
@@ -1048,7 +1059,7 @@ fn spawn_hud(commands: &mut Commands, parent: Entity, params: &Params) {
         ))
         .insert(ChildOf(panel));
 
-    add_hud_cross_pair_button(commands, panel);
+    add_hud_cross_pair_list(commands, panel);
 
     // The limits are read from the live `Params` so the methodology note always agrees
     // with the status dots (which threshold against the same fields). `cc_limit_mm` /
@@ -1078,13 +1089,17 @@ fn spawn_hud(commands: &mut Commands, parent: Entity, params: &Params) {
     spawn_provenance_subpanel(commands, panel);
 }
 
+/// The HUD sub-panel holding the ranked banana↔umbilic collision list; hidden by
+/// [`sync_hud_cross_pair_rows`] while no cross-family pair fails.
 #[derive(Component)]
-struct HudCrossPairButtonSection;
+struct HudCrossPairSection;
 
+/// The column [`sync_hud_cross_pair_rows`] rebuilds with one clickable row per
+/// failing cross-family pair.
 #[derive(Component)]
-struct HudCrossPairButtonList;
+struct HudCrossPairList;
 
-fn add_hud_cross_pair_button(commands: &mut Commands, parent: Entity) {
+fn add_hud_cross_pair_list(commands: &mut Commands, parent: Entity) {
     let section = commands
         .spawn((
             Node {
@@ -1093,12 +1108,22 @@ fn add_hud_cross_pair_button(commands: &mut Commands, parent: Entity) {
                 margin: UiRect::top(px(4.0)),
                 ..default()
             },
-            HudCrossPairButtonSection,
+            HudCrossPairSection,
         ))
         .insert(ChildOf(parent))
         .id();
     commands
-        .spawn((Node::default(), HudCrossPairButtonList))
+        .spawn((
+            // A full-width column: `sync_hud_cross_pair_rows` fills it with one
+            // clickable row per failing banana↔umbilic pair, worst first.
+            Node {
+                width: percent(100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(1.0),
+                ..default()
+            },
+            HudCrossPairList,
+        ))
         .insert(ChildOf(section));
 }
 
@@ -1556,6 +1581,67 @@ fn add_aids_checkbox(commands: &mut Commands, parent: Entity) {
             });
             p.spawn((
                 Text::new("Aids (ring + axes)"),
+                TextFont {
+                    font_size: BODY_FONT,
+                    ..default()
+                },
+                TextColor(TXT),
+            ));
+        });
+}
+
+/// The "Dim non-overlapping coils" checkbox: same widget as [`add_checkbox`] but
+/// toggles [`DimNonOverlapping`] (default ON) instead of a group's visibility. When
+/// off, every coil renders at full opacity even while a banana↔umbilic overlap
+/// exists. Its glyph visibility is kept in sync by [`sync_dim_overlap_checkbox`].
+fn add_dim_overlap_checkbox(commands: &mut Commands, parent: Entity) {
+    let checked = DimNonOverlapping::default().0;
+    commands
+        .spawn((
+            Button,
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(8.0),
+                padding: UiRect::all(px(3.0)),
+                border_radius: BorderRadius::all(px(6.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+        ))
+        .insert(ChildOf(parent))
+        .observe(on_action_click(Action::ToggleDimNonOverlapping))
+        .with_children(|p| {
+            p.spawn((
+                Node {
+                    width: px(13.0),
+                    height: px(13.0),
+                    border: UiRect::all(px(1.0)),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(px(3.0)),
+                    ..default()
+                },
+                BorderColor::all(LINE),
+                BackgroundColor(CONTROL_BG),
+            ))
+            .with_children(|b| {
+                b.spawn((
+                    Text::new("✓"),
+                    TextFont {
+                        font_size: 10.0,
+                        ..default()
+                    },
+                    TextColor(ACCENT),
+                    Node {
+                        display: glyph_display(checked),
+                        ..default()
+                    },
+                    DimOverlapCheckGlyph,
+                ));
+            });
+            p.spawn((
+                Text::new("Dim non-overlapping coils"),
                 TextFont {
                     font_size: BODY_FONT,
                     ..default()
@@ -2992,6 +3078,7 @@ struct ClickCtx<'w, 's> {
     loaded_jsons: ResMut<'w, LoadedJsonDesigns>,
     violation_filter: ResMut<'w, ViolationFilter>,
     orientation_aids: ResMut<'w, OrientationAids>,
+    dim_non_overlapping: ResMut<'w, DimNonOverlapping>,
     controls_overlay: ResMut<'w, ControlsOverlayVisible>,
     provenance: ResMut<'w, ProvenanceVisible>,
     expanded_targets: ResMut<'w, ExpandedViolationTargets>,
@@ -3044,6 +3131,7 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
         }
         Action::ToggleViolation(toggle) => toggle.flip(&mut ctx.violation_filter),
         Action::ToggleOrientationAids => ctx.orientation_aids.0 = !ctx.orientation_aids.0,
+        Action::ToggleDimNonOverlapping => ctx.dim_non_overlapping.0 = !ctx.dim_non_overlapping.0,
         Action::ToggleControls => ctx.controls_overlay.0 = !ctx.controls_overlay.0,
         Action::ToggleProvenance => ctx.provenance.0 = !ctx.provenance.0,
         // Flip one design/target row's open-state; `sync_loaded_design_list`
@@ -3088,6 +3176,14 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
             {
                 ctx.camera_cmd.write(CameraCommand::Focus(point));
             }
+        }
+        Action::UnfocusCoilPair => {
+            ctx.selected_coils.clear();
+            ctx.focused_pair.clear();
+            ctx.hovered_pair.clear();
+            ctx.focused_violation.0 = None;
+            *ctx.selected = Selected::None;
+            ctx.camera_cmd.write(CameraCommand::Reset);
         }
         Action::FocusDesignViolation(id) => {
             if let Some(target) = focus_point_for_design(&ctx.hardware, id) {
@@ -3652,6 +3748,20 @@ fn sync_aids_checkbox(
     }
     for mut node in glyphs.iter_mut() {
         node.display = glyph_display(aids.0);
+    }
+}
+
+/// Mirror the "Dim non-overlapping coils" checkbox glyph to [`DimNonOverlapping`]
+/// (shown when on).
+fn sync_dim_overlap_checkbox(
+    dim: Res<DimNonOverlapping>,
+    mut glyphs: Query<&mut Node, With<DimOverlapCheckGlyph>>,
+) {
+    if !dim.is_changed() {
+        return;
+    }
+    for mut node in glyphs.iter_mut() {
+        node.display = glyph_display(dim.0);
     }
 }
 
@@ -5007,40 +5117,56 @@ fn write_interference_block(hud_params: &mut HudParams) {
         if block_severity.is_none_or(|current| severity > current) {
             color = severity.color();
         }
-        append_cross_family_summary(&mut body, &summary.closest, summary.touching, summary.near);
+        append_cross_family_summary(&mut body, &summary);
     }
     set_interference_text(&mut hud_params.interference_text, body, color);
 }
 
-fn append_cross_family_summary(
-    body: &mut String,
-    closest: &CoilPairRow,
-    touching: usize,
-    near: usize,
-) {
-    let (status, _) = coil_pair_status_text(closest);
+/// The cross-family header: the families line plus one status line. A failing set
+/// reads `failing 4 hit · 2 near` — the per-pair breakdown lives in the ranked
+/// collision rows [`sync_hud_cross_pair_rows`] builds right below this text, so the
+/// old wrapped `closest …` prose line is gone. A fully clear set keeps a one-line
+/// verdict with the closest gap, so the block still answers "how close?" when
+/// nothing fails.
+fn append_cross_family_summary(body: &mut String, summary: &CrossFamilySummary) {
     body.push_str(&format!(
-        "{} {} ⇄ {} {}\n\
-         closest  {} {} ⇄ {} {}  {status}  ▶\n\
-         failing  {touching} hit · {near} near",
+        "{} {} ⇄ {} {}\n",
         family_glyph(CoilFamily::Banana),
         family_label(CoilFamily::Banana),
         family_glyph(CoilFamily::Umbilic),
         family_label(CoilFamily::Umbilic),
-        family_glyph(closest.family_a),
-        middle_ellipsize(&closest.a, 10),
-        family_glyph(closest.family_b),
-        middle_ellipsize(&closest.b, 10),
     ));
+    if summary.touching == 0 && summary.near == 0 {
+        body.push_str(&format!("clear · closest {:.1} mm", summary.closest.gap_mm));
+    } else {
+        body.push_str(&format!(
+            "failing  {} hit · {} near",
+            summary.touching, summary.near
+        ));
+    }
 }
 
-fn sync_hud_cross_pair_button(
+/// Most failing cross-family rows the HUD list shows before folding the rest into a
+/// dim `+N more` note — enough for every hit plus the tightest near-misses in a
+/// typical scene, without letting a pathological report scroll the HUD away.
+const HUD_CROSS_ROWS_MAX: usize = 6;
+
+/// Rebuild the HUD's ranked banana↔umbilic collision list: one clickable row per
+/// failing cross-family pair (worst first, capped at [`HUD_CROSS_ROWS_MAX`]), each
+/// showing both coils and its severity-coloured measure — penetration depth for
+/// overlaps, gap for near-misses. A row click focuses that pair (selects both coils
+/// and flies the camera to the contact, the same drill-in as an inspector row);
+/// while any listed pair is focused an explicit `■ Unfocus` exit shows below the
+/// rows. Hidden entirely when no cross pair fails — the header text still carries
+/// the clear verdict.
+fn sync_hud_cross_pair_rows(
     mut commands: Commands,
     pair_view: Res<CoilPairView>,
-    mut sections: Query<&mut Node, With<HudCrossPairButtonSection>>,
-    lists: Query<Entity, With<HudCrossPairButtonList>>,
+    focused_pair: Res<FocusedCoilPair>,
+    mut sections: Query<&mut Node, With<HudCrossPairSection>>,
+    lists: Query<Entity, With<HudCrossPairList>>,
 ) {
-    if !pair_view.is_changed() {
+    if !pair_view.is_changed() && !focused_pair.is_changed() {
         return;
     }
     let Ok(mut section) = sections.single_mut() else {
@@ -5049,30 +5175,107 @@ fn sync_hud_cross_pair_button(
     let Ok(list) = lists.single() else {
         return;
     };
-    let Some(summary) = pair_view.cross_summary() else {
+    let rows = pair_view.failing_cross_rows();
+    if rows.is_empty() {
         if section.display != Display::None {
             section.display = Display::None;
         }
         commands.entity(list).despawn_related::<Children>();
         return;
-    };
+    }
     if section.display != Display::Flex {
         section.display = Display::Flex;
     }
     commands.entity(list).despawn_related::<Children>();
-    add_compact_action_button(
-        &mut commands,
-        list,
-        &format!(
-            "▶ Focus {} ⇄ {}",
-            middle_ellipsize(&summary.closest.a, 8),
-            middle_ellipsize(&summary.closest.b, 8),
-        ),
-        Action::FocusCoilPair {
-            a: summary.closest.a,
-            b: summary.closest.b,
-        },
-    );
+
+    let mut any_focused = false;
+    for row in rows.iter().take(HUD_CROSS_ROWS_MAX) {
+        let focused = pair_focused(&focused_pair, &row.a, &row.b);
+        any_focused |= focused;
+        add_coil_pair_inspector_row(
+            &mut commands,
+            list,
+            &hud_cross_row_label(row),
+            row,
+            focused,
+            InspectorRowAction::CoilPair {
+                a: row.a.clone(),
+                b: row.b.clone(),
+                selected: hud_cross_row_selected_coil(row).to_string(),
+            },
+        );
+    }
+    if rows.len() > HUD_CROSS_ROWS_MAX {
+        commands
+            .spawn((
+                Text::new(format!(
+                    "+{} more · select coils for the matrix",
+                    rows.len() - HUD_CROSS_ROWS_MAX
+                )),
+                TextFont {
+                    font_size: 10.0,
+                    ..default()
+                },
+                TextColor(DIM),
+                Node {
+                    margin: UiRect::left(px(3.0)),
+                    ..default()
+                },
+            ))
+            .insert(ChildOf(list));
+    }
+    if any_focused {
+        add_compact_action_button(&mut commands, list, "■ Unfocus", Action::UnfocusCoilPair);
+    }
+}
+
+/// One HUD collision row's pair label: both coils with their family glyphs, each
+/// compacted by [`hud_cross_coil_tag`] to 7 chars — the widest label that keeps a
+/// one-line row (no wrap) beside the severity measure inside the HUD panel width.
+/// Full ids stay a click away (the row focuses the pair, whose full ids the
+/// inspector and matrix show).
+fn hud_cross_row_label(row: &CoilPairRow) -> String {
+    format!(
+        "{} {} ⇄ {} {}",
+        family_glyph(row.family_a),
+        hud_cross_coil_tag(&row.a),
+        family_glyph(row.family_b),
+        hud_cross_coil_tag(&row.b),
+    )
+}
+
+/// Compact tag for a HUD collision row's coil: a scene id keeps its design number
+/// and the coil id's tail — `json37:banana_009` → `37:…009` — the two parts that
+/// actually distinguish rows when several designs contribute same-named coils (a
+/// plain middle-ellipsis elides exactly the design number, rendering such rows
+/// identical). Non-scene ids fall back to the plain middle-ellipsis. ≤7 chars for
+/// any design number up to five digits (far beyond a real session's design count).
+fn hud_cross_coil_tag(id: &str) -> String {
+    let Some(design_id) = crate::state::design_id_of_scene_coil(id) else {
+        return middle_ellipsize(id, 7);
+    };
+    let coil = id.split_once(':').map(|(_, coil)| coil).unwrap_or(id);
+    // The human-1-indexed design number, matching the `json{N}:` scheme.
+    let prefix = format!("{}:", design_id + 1);
+    let budget = 7usize.saturating_sub(prefix.chars().count());
+    if coil.chars().count() <= budget {
+        return format!("{prefix}{coil}");
+    }
+    let tail_len = budget.saturating_sub(1);
+    let skip = coil.chars().count() - tail_len;
+    let tail: String = coil.chars().skip(skip).collect();
+    format!("{prefix}…{tail}")
+}
+
+/// The coil a HUD collision row selects on click: the banana side — the movable,
+/// actionable part (matching a violation-marker click) — falling back to `a` for a
+/// (never-listed) banana-less pair.
+fn hud_cross_row_selected_coil(row: &CoilPairRow) -> &str {
+    if row.family_b == CoilFamily::Banana && row.family_a != CoilFamily::Banana {
+        &row.b
+    } else {
+        &row.a
+    }
 }
 
 /// Build + write the collapsible provenance block from the loaded-design info.
@@ -5269,6 +5472,91 @@ mod tests {
 
         let near = coil_pair_row(0.5, false, Vec::new());
         assert_eq!(coil_pair_status_text(&near).0, "△ 0.5 mm");
+    }
+
+    /// A literal cross-family (banana↔umbilic) pair row for the HUD-list helpers.
+    fn cross_pair_row(a: &str, b: &str, severity: CoilPairSeverity, gap_mm: f32) -> CoilPairRow {
+        CoilPairRow {
+            a: a.to_string(),
+            b: b.to_string(),
+            family_a: CoilFamily::Umbilic,
+            family_b: CoilFamily::Banana,
+            pair_family: hbt_clearance_core::CoilPairFamily::CrossType,
+            cross_type: true,
+            severity,
+            gap_mm,
+            overlapping: severity == CoilPairSeverity::Hit,
+            witness: None,
+            depth_mm: None,
+            lower_bound: false,
+        }
+    }
+
+    #[test]
+    fn hud_cross_row_label_keeps_design_numbers_that_distinguish_pairs() {
+        let row = cross_pair_row(
+            "json44:coil2",
+            "json37:banana_009",
+            CoilPairSeverity::Hit,
+            0.0,
+        );
+        // Umbilic (□) side first because it is family_a. Each tag keeps the design
+        // number + coil tail, so two same-named coils from different designs (e.g.
+        // json44:coil2 vs json47:coil2) never render identical rows — a plain
+        // middle-ellipsis would elide exactly the design number.
+        assert_eq!(hud_cross_row_label(&row), "□ 44:…il2 ⇄ ■ 37:…009");
+    }
+
+    #[test]
+    fn hud_cross_coil_tag_compacts_scene_ids_and_falls_back_for_raw_ids() {
+        assert_eq!(hud_cross_coil_tag("json37:banana_009"), "37:…009");
+        assert_eq!(hud_cross_coil_tag("json47:coil2"), "47:…il2");
+        // A short coil id fits whole within the 7-char budget.
+        assert_eq!(hud_cross_coil_tag("json5:c1"), "5:c1");
+        // Raw (non-scene) ids keep the plain middle-ellipsis.
+        assert_eq!(hud_cross_coil_tag("banana_long_name"), "ban…ame");
+        assert_eq!(hud_cross_coil_tag("b1"), "b1");
+    }
+
+    #[test]
+    fn hud_cross_row_click_selects_the_banana_side() {
+        // The banana coil is the movable, actionable part — a row click selects it
+        // regardless of which side of the pair it sits on.
+        let banana_b = cross_pair_row(
+            "json44:coil2",
+            "json37:banana_009",
+            CoilPairSeverity::Hit,
+            0.0,
+        );
+        assert_eq!(hud_cross_row_selected_coil(&banana_b), "json37:banana_009");
+
+        let mut banana_a = banana_b.clone();
+        std::mem::swap(&mut banana_a.a, &mut banana_a.b);
+        std::mem::swap(&mut banana_a.family_a, &mut banana_a.family_b);
+        assert_eq!(hud_cross_row_selected_coil(&banana_a), "json37:banana_009");
+    }
+
+    #[test]
+    fn cross_family_summary_text_swaps_prose_for_counts_and_keeps_a_clear_verdict() {
+        let clear = CrossFamilySummary {
+            closest: cross_pair_row("u", "b", CoilPairSeverity::Clear, 12.34),
+            touching: 0,
+            near: 0,
+            total: 4,
+        };
+        let mut body = String::new();
+        append_cross_family_summary(&mut body, &clear);
+        assert_eq!(body, "■ banana ⇄ □ umbilic\nclear · closest 12.3 mm");
+
+        let failing = CrossFamilySummary {
+            closest: cross_pair_row("u", "b", CoilPairSeverity::Hit, 0.0),
+            touching: 4,
+            near: 2,
+            total: 30,
+        };
+        let mut body = String::new();
+        append_cross_family_summary(&mut body, &failing);
+        assert_eq!(body, "■ banana ⇄ □ umbilic\nfailing  4 hit · 2 near");
     }
 
     /// A design with a given id whose single coil id maps it to `json{id+1}:` in the
