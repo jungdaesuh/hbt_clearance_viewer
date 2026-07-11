@@ -391,21 +391,71 @@ struct ShellSegmentRender {
     outboard_translation: Vec3,
 }
 
-/// Split the nominal shell node into its disconnected solid components and derive
-/// an exact 45° move for each one: +5 mm local horizontal radial/outboard and
-/// ±5 mm vertically away from the midplane. The resultant travel is 7.07 mm.
+/// Total outboard shell displacement for the `Outboard5MmAt45Degrees` scenario,
+/// in metres — a distance measured along the shell's 45° outboard path.
+const OUTBOARD_MOVE_M: f32 = 0.005;
+
+/// Split the nominal shell node into the individual physical shells and derive an
+/// exact 45° outboard move for each from its own geometry: [`OUTBOARD_MOVE_M`]
+/// total, as equal radial and vertical legs — the radial leg along the shell's
+/// cylindrical-radial (outboard) direction and the vertical leg away from the
+/// midplane (upper shells up, lower shells down). This reproduces the nominal
+/// shell-movement convention: each shell slides 5 mm along its 45° outboard path.
+///
+/// The direction comes from the shell's own centroid, not the tabulated
+/// `shell_movement_vectors_*.txt`. In the CAD frame that radial sits within a few
+/// degrees of the nominal table (a fixed toroidal frame offset) and is exactly 45°
+/// by construction; the measured as-built (ROMER) vectors, which deviate from 45°,
+/// are out of scope.
+///
+/// The source GLB welds each toroidal position's upper and lower shell into one
+/// edge-connected solid, so this first separates the toroidal solids
+/// ([`split_shell_solids`]) and then splits each at the midplane seam
+/// ([`split_at_midplane`]); otherwise a single rigid translation could not move
+/// the upper shell up while moving the lower shell down.
 fn shell_segments_from_mesh(mesh: geom::Mesh) -> Vec<ShellSegment> {
+    // 45° travel splits the total evenly: each leg is the total over √2.
+    let leg_m = OUTBOARD_MOVE_M / 2.0_f32.sqrt();
     split_shell_solids(mesh)
         .into_iter()
+        .flat_map(|solid| split_at_midplane(&solid))
         .map(|mesh| {
             let centroid = mesh_centroid(&mesh);
             let radial = Vec2::new(centroid[0], centroid[1]).normalize();
-            let vertical = if centroid[2] >= 0.0 { 0.005 } else { -0.005 };
+            let vertical = if centroid[2] >= 0.0 { leg_m } else { -leg_m };
             ShellSegment {
                 mesh,
-                outboard_translation: [radial.x * 0.005, radial.y * 0.005, vertical],
+                outboard_translation: [radial.x * leg_m, radial.y * leg_m, vertical],
             }
         })
+        .collect()
+}
+
+/// Split one welded shell solid into its upper (z ≥ 0) and lower (z < 0) halves at
+/// the outboard-midplane seam. Each source shell node fuses a toroidal position's
+/// upper and lower shell along a shared z=0 vertex ring, and no triangle crosses
+/// that ring, so classifying each triangle by the sign of its centroid z recovers
+/// the two physical shells exactly. Returns a single mesh when the solid lies
+/// wholly on one side of the midplane (an already-separated shell).
+fn split_at_midplane(solid: &geom::Mesh) -> Vec<geom::Mesh> {
+    let mut upper = Vec::new();
+    let mut lower = Vec::new();
+    for triangle in 0..solid.indices.len() / 3 {
+        let centroid_z = solid.indices[triangle * 3..triangle * 3 + 3]
+            .iter()
+            .map(|&index| solid.positions[index as usize][2])
+            .sum::<f32>()
+            / 3.0;
+        if centroid_z >= 0.0 {
+            upper.push(triangle);
+        } else {
+            lower.push(triangle);
+        }
+    }
+    [upper, lower]
+        .into_iter()
+        .filter(|triangles| !triangles.is_empty())
+        .map(|triangles| mesh_from_triangles(solid, &triangles))
         .collect()
 }
 
@@ -2278,12 +2328,14 @@ mod tests {
         assert_eq!(segments.len(), 2, "disconnected shell solids stay separate");
 
         let moved = shell_mesh_for_layout(&segments, ShellLayout::Outboard5MmAt45Degrees);
+        let leg_m = 0.005 / 2.0_f32.sqrt();
         let mut position_offset = 0usize;
         for segment in &segments {
             let delta = Vec3::from_array(segment.outboard_translation);
-            assert!((delta.truncate().length() - 0.005).abs() < 1.0e-6);
-            assert!((delta.z.abs() - 0.005).abs() < 1.0e-6);
-            assert!((delta.length() - 0.005 * 2.0_f32.sqrt()).abs() < 1.0e-6);
+            // 5 mm total displacement along the 45° path, split evenly.
+            assert!((delta.length() - 0.005).abs() < 1.0e-6);
+            assert!((delta.truncate().length() - leg_m).abs() < 1.0e-6);
+            assert!((delta.z.abs() - leg_m).abs() < 1.0e-6);
 
             let first_nominal = Vec3::from_array(segment.mesh.positions[0]);
             let first_moved = Vec3::from_array(moved.positions[position_offset]);
@@ -2306,6 +2358,42 @@ mod tests {
                 .count(),
             1,
             "lower shell moves vertically downward"
+        );
+    }
+
+    #[test]
+    fn joined_shell_solid_splits_into_opposite_moving_halves() {
+        // One welded upper+lower pair at +x, matching a source shell node's topology.
+        let solid = midplane_band([1.0, 0.0], 0.05, 0.1);
+        let segments = shell_segments_from_mesh(solid);
+        assert_eq!(
+            segments.len(),
+            2,
+            "a midplane-spanning solid separates into its upper and lower shells"
+        );
+
+        let leg_m = 0.005 / 2.0_f32.sqrt();
+        let mut vertical_signs = Vec::new();
+        for segment in &segments {
+            let delta = Vec3::from_array(segment.outboard_translation);
+            // 5 mm total travel at 45°: equal radial and vertical legs.
+            assert!((delta.length() - 0.005).abs() < 1.0e-6, "5 mm total travel");
+            assert!((delta.truncate().length() - leg_m).abs() < 1.0e-6);
+            assert!((delta.z.abs() - leg_m).abs() < 1.0e-6);
+
+            // The band is centred on +x, so the outboard leg must point along +x —
+            // a ground-truth axis, not recomputed from production's centroid formula.
+            assert!(
+                (delta.truncate().normalize() - Vec2::X).length() < 1.0e-6,
+                "horizontal move is radially outboard (+x)"
+            );
+            vertical_signs.push(delta.z.signum());
+        }
+        vertical_signs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            vertical_signs,
+            vec![-1.0, 1.0],
+            "upper shell moves up and lower shell moves down — opposite vertical motion"
         );
     }
 
@@ -2344,6 +2432,36 @@ mod tests {
             Vec3::new(0.005, 0.0, 0.005),
             "a preselected layout must apply after its shell geometry arrives"
         );
+    }
+
+    /// A single edge-connected solid spanning the midplane through a shared z=0
+    /// vertex ring — the topology of one source shell node's welded upper+lower
+    /// pair. An open square band (no caps), so no triangle straddles z=0 and the
+    /// midplane split is exact.
+    fn midplane_band(center: [f32; 2], half: f32, height: f32) -> geom::Mesh {
+        let [cx, cy] = center;
+        let corners = [
+            [cx - half, cy - half],
+            [cx + half, cy - half],
+            [cx + half, cy + half],
+            [cx - half, cy + half],
+        ];
+        let mut positions = Vec::new();
+        for &z in &[-height, 0.0, height] {
+            for &[x, y] in &corners {
+                positions.push([x, y, z]);
+            }
+        }
+        let mut indices = Vec::new();
+        for level in 0..2u32 {
+            for corner in 0..4u32 {
+                let next = (corner + 1) % 4;
+                let a = level * 4 + corner;
+                let b = level * 4 + next;
+                indices.extend([a, b, b + 4, a, b + 4, a + 4]);
+            }
+        }
+        geom::Mesh { positions, indices }
     }
 
     fn cube_mesh(center: [f32; 3], half: f32) -> geom::Mesh {
