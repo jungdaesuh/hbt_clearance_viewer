@@ -18,6 +18,7 @@
 //! [`Interference`] in sync with the coils.
 
 use crate::coil_pairs::{build_coil_pair_view, CrossFamilySummary};
+use crate::coils::to_bevy_mesh;
 use crate::contact_status::{status_measure_text, TargetRowStatus};
 use crate::materials::{clip_material, ClipMaterial};
 use crate::orient::AidGizmos;
@@ -25,7 +26,7 @@ use crate::palette::Severity;
 use crate::state::{
     hit_target_keys, nice_label, AppParams, CadDeviation, Clearance, CoilSolidTag, Coils,
     CoilsChanged, Group, GroupTag, HardwareContacts, Interference, LoadedDesignInfo, MachineMeshes,
-    MachineRoot, PartLabel, ReportComputeStatus, ViolationFilter,
+    MachineRoot, PartLabel, ReportComputeStatus, ShellLayout, ShellSegment, ViolationFilter,
 };
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::{Gltf, GltfMesh, GltfNode};
@@ -36,7 +37,7 @@ use hbt_clearance_core::{
     CoilSet, HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation,
     InterferenceReport, MachineShapes, HARDWARE_NEAR_MISS_MM,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,7 +61,13 @@ impl Plugin for ScenePlugin {
                     draw_nearest_coil_regions,
                 ),
             )
-            .add_systems(PreUpdate, recompute_reports);
+            .add_systems(
+                PreUpdate,
+                (
+                    sync_shell_layout,
+                    recompute_reports.after(sync_shell_layout),
+                ),
+            );
     }
 }
 
@@ -116,7 +123,14 @@ struct GltfAssets<'w> {
     gltfs: Res<'w, Assets<Gltf>>,
     gltf_meshes: Res<'w, Assets<GltfMesh>>,
     nodes: Res<'w, Assets<GltfNode>>,
-    meshes: Res<'w, Assets<Mesh>>,
+}
+
+/// Mutable render-asset tables used while the one-shot GLB spawn harvests source
+/// meshes and creates the split shell meshes/materials.
+#[derive(SystemParam)]
+struct RenderAssets<'w> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<ClipMaterial>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +151,7 @@ fn spawn_machine_when_loaded(
     mut machine: ResMut<MachineAsset>,
     asset_server: Res<AssetServer>,
     assets: GltfAssets,
-    mut materials: ResMut<Assets<ClipMaterial>>,
+    mut render_assets: RenderAssets,
     mut machine_meshes: ResMut<MachineMeshes>,
     roots: Query<Entity, With<MachineRoot>>,
 ) {
@@ -177,7 +191,7 @@ fn spawn_machine_when_loaded(
         &mut commands,
         assembly,
         &assets,
-        &mut materials,
+        &mut render_assets,
         root,
         HarvestKind::Assembly,
         &mut harvested,
@@ -186,7 +200,7 @@ fn spawn_machine_when_loaded(
         &mut commands,
         bananas,
         &assets,
-        &mut materials,
+        &mut render_assets,
         root,
         HarvestKind::CadBananas,
         &mut harvested,
@@ -195,7 +209,7 @@ fn spawn_machine_when_loaded(
         &mut commands,
         generated,
         &assets,
-        &mut materials,
+        &mut render_assets,
         root,
         HarvestKind::Generated,
         &mut harvested,
@@ -204,6 +218,8 @@ fn spawn_machine_when_loaded(
     let MeshHarvest {
         cad_coils,
         mut hardware,
+        shell_mesh,
+        shell_segments,
     } = harvested;
     machine_meshes.cad_coils = cad_coils;
     // Per-group contact targets in `Group::ALL` order (deterministic labels),
@@ -211,19 +227,18 @@ fn spawn_machine_when_loaded(
     let targets: Vec<HardwareTarget> = HardwareGroup::STATIC_HARDWARE
         .into_iter()
         .filter_map(|group| {
-            let mesh = hardware
-                .remove(&Group::from_hardware_group(group))?
-                .into_mesh()?;
+            let scene_group = Group::from_hardware_group(group);
+            let mesh = if scene_group == Group::Shells {
+                shell_mesh.clone()?
+            } else {
+                hardware.remove(&scene_group)?.into_mesh()?
+            };
             Some(HardwareTarget::new(group.key(), group.label(), mesh))
         })
         .collect();
-    machine_meshes.shapes = match MachineShapes::build(&targets) {
-        Ok(shapes) => Some(Arc::new(shapes)),
-        Err(err) => {
-            warn!("static hardware shapes unavailable; no interference reports: {err}");
-            None
-        }
-    };
+    machine_meshes.static_hardware_targets = targets;
+    machine_meshes.shell_segments = shell_segments;
+    rebuild_machine_shapes(&mut machine_meshes, ShellLayout::Nominal);
 
     machine.spawned = true;
     info!(
@@ -237,7 +252,7 @@ fn spawn_gltf_nodes(
     commands: &mut Commands,
     gltf: &Gltf,
     assets: &GltfAssets,
-    materials: &mut Assets<ClipMaterial>,
+    render_assets: &mut RenderAssets,
     root: Entity,
     harvest_kind: HarvestKind,
     harvested: &mut MeshHarvest,
@@ -264,10 +279,45 @@ fn spawn_gltf_nodes(
 
         // One material per GLB node (shared by all primitives in that node). Coil
         // solid tinting mutates this handle so each coil node can keep its own color.
-        let material = materials.add(clip_material(group.material()));
+        let material = render_assets.materials.add(clip_material(group.material()));
         let visibility = group.default_visibility();
         let label = nice_label(name);
         let mut cad_surface = MeshAccum::default();
+
+        // The source GLB stores its shell solids in one node. Split the runtime
+        // components so the selectable layout can move each solid by its own
+        // radial/vertical 45° vector without modifying source CAD.
+        if group == Group::Shells && harvest_kind == HarvestKind::Assembly {
+            let mut shell_surface = MeshAccum::default();
+            for primitive in &gltf_mesh.primitives {
+                if let Some(mesh) = render_assets.meshes.get(&primitive.mesh) {
+                    shell_surface.add(mesh, &node.transform);
+                }
+            }
+            let Some(shell_mesh) = shell_surface.into_mesh() else {
+                warn!("conducting-shell node '{name}' has no triangle surface");
+                continue;
+            };
+            let shell_segments = shell_segments_from_mesh(shell_mesh.clone());
+            for (index, segment) in shell_segments.iter().enumerate() {
+                commands.spawn((
+                    Mesh3d(render_assets.meshes.add(to_bevy_mesh(segment.mesh.clone()))),
+                    MeshMaterial3d(material.clone()),
+                    Transform::IDENTITY,
+                    visibility,
+                    GroupTag(group),
+                    PartLabel(format!("{label} {}", index + 1)),
+                    ShellSegmentRender {
+                        outboard_translation: Vec3::from_array(segment.outboard_translation),
+                    },
+                    ChildOf(root),
+                ));
+            }
+            harvested.shell_mesh = Some(shell_mesh);
+            harvested.shell_segments = shell_segments;
+            spawned_nodes += 1;
+            continue;
+        }
 
         for primitive in &gltf_mesh.primitives {
             // Harvest triangles in the physical frame (node transform only). The
@@ -275,7 +325,7 @@ fn spawn_gltf_nodes(
             // inventory; render-only context groups such as `Group::Banana` still
             // map and draw, but are skipped here.
             if group.is_static_hardware() {
-                if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
+                if let Some(mesh) = render_assets.meshes.get(&primitive.mesh) {
                     harvested
                         .hardware
                         .entry(group)
@@ -284,7 +334,7 @@ fn spawn_gltf_nodes(
                 }
             }
             if group == Group::CadCoil && harvest_kind == HarvestKind::CadBananas {
-                if let Some(mesh) = assets.meshes.get(&primitive.mesh) {
+                if let Some(mesh) = render_assets.meshes.get(&primitive.mesh) {
                     cad_surface.add(mesh, &node.transform);
                 }
             }
@@ -327,6 +377,175 @@ struct MeshHarvest {
     /// Accumulated across all GLBs by shared contact-inventory membership; the
     /// per-group split lets the contact report name which hardware a coil touches.
     hardware: HashMap<Group, MeshAccum>,
+    /// Nominal combined shell surface, retained separately because the renderer
+    /// splits the source node into independently movable solids.
+    shell_mesh: Option<geom::Mesh>,
+    shell_segments: Vec<ShellSegment>,
+}
+
+/// Marks one runtime-rendered shell solid with the translation used by the
+/// selectable outboard layout. The mesh itself remains nominal; this transform
+/// changes only when the layout resource changes.
+#[derive(Component, Debug, Clone, Copy)]
+struct ShellSegmentRender {
+    outboard_translation: Vec3,
+}
+
+/// Split the nominal shell node into its disconnected solid components and derive
+/// an exact 45° move for each one: +5 mm local horizontal radial/outboard and
+/// ±5 mm vertically away from the midplane. The resultant travel is 7.07 mm.
+fn shell_segments_from_mesh(mesh: geom::Mesh) -> Vec<ShellSegment> {
+    split_shell_solids(mesh)
+        .into_iter()
+        .map(|mesh| {
+            let centroid = mesh_centroid(&mesh);
+            let radial = Vec2::new(centroid[0], centroid[1]).normalize();
+            let vertical = if centroid[2] >= 0.0 { 0.005 } else { -0.005 };
+            ShellSegment {
+                mesh,
+                outboard_translation: [radial.x * 0.005, radial.y * 0.005, vertical],
+            }
+        })
+        .collect()
+}
+
+fn mesh_centroid(mesh: &geom::Mesh) -> [f32; 3] {
+    let sum = mesh
+        .positions
+        .iter()
+        .fold(Vec3::ZERO, |sum, point| sum + Vec3::from_array(*point));
+    (sum / mesh.positions.len() as f32).to_array()
+}
+
+/// Return one mesh per edge-connected solid. The GLB harvest welds coincident
+/// vertices to recover manifold topology; adjacent but separate STEP solids can
+/// therefore share a point. Grouping by shared edges (rather than vertices) keeps
+/// those solids distinct while preserving each solid's collision topology.
+fn split_shell_solids(mesh: geom::Mesh) -> Vec<geom::Mesh> {
+    let triangle_count = mesh.indices.len() / 3;
+    let mut triangles_for_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for triangle in 0..triangle_count {
+        let indices = &mesh.indices[triangle * 3..triangle * 3 + 3];
+        for edge in [
+            canonical_edge(indices[0], indices[1]),
+            canonical_edge(indices[1], indices[2]),
+            canonical_edge(indices[2], indices[0]),
+        ] {
+            triangles_for_edge.entry(edge).or_default().push(triangle);
+        }
+    }
+
+    let mut visited = vec![false; triangle_count];
+    let mut segments = Vec::new();
+    for start in 0..triangle_count {
+        if visited[start] {
+            continue;
+        }
+        let mut queue = VecDeque::from([start]);
+        let mut component = Vec::new();
+        visited[start] = true;
+        while let Some(triangle) = queue.pop_front() {
+            component.push(triangle);
+            let indices = &mesh.indices[triangle * 3..triangle * 3 + 3];
+            for edge in [
+                canonical_edge(indices[0], indices[1]),
+                canonical_edge(indices[1], indices[2]),
+                canonical_edge(indices[2], indices[0]),
+            ] {
+                for &neighbor in &triangles_for_edge[&edge] {
+                    if !visited[neighbor] {
+                        visited[neighbor] = true;
+                        queue.push_back(neighbor);
+                    }
+                }
+            }
+        }
+        segments.push(mesh_from_triangles(&mesh, &component));
+    }
+    segments
+}
+
+fn canonical_edge(a: u32, b: u32) -> (u32, u32) {
+    (a.min(b), a.max(b))
+}
+
+fn mesh_from_triangles(mesh: &geom::Mesh, triangles: &[usize]) -> geom::Mesh {
+    let mut positions = Vec::new();
+    let mut indices = Vec::with_capacity(triangles.len() * 3);
+    let mut new_index_for_old = HashMap::new();
+    for &triangle in triangles {
+        for &old_index in &mesh.indices[triangle * 3..triangle * 3 + 3] {
+            let new_index = *new_index_for_old.entry(old_index).or_insert_with(|| {
+                let index = positions.len() as u32;
+                positions.push(mesh.positions[old_index as usize]);
+                index
+            });
+            indices.push(new_index);
+        }
+    }
+    geom::Mesh { positions, indices }
+}
+
+fn shell_mesh_for_layout(segments: &[ShellSegment], layout: ShellLayout) -> geom::Mesh {
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    for segment in segments {
+        let base = positions.len() as u32;
+        let translation =
+            shell_layout_translation(Vec3::from_array(segment.outboard_translation), layout);
+        positions.extend(
+            segment
+                .mesh
+                .positions
+                .iter()
+                .map(|point| (Vec3::from_array(*point) + translation).to_array()),
+        );
+        indices.extend(segment.mesh.indices.iter().map(|index| base + index));
+    }
+    geom::Mesh { positions, indices }
+}
+
+fn shell_layout_translation(outboard_translation: Vec3, layout: ShellLayout) -> Vec3 {
+    match layout {
+        ShellLayout::Nominal => Vec3::ZERO,
+        ShellLayout::Outboard5MmAt45Degrees => outboard_translation,
+    }
+}
+
+fn rebuild_machine_shapes(machine_meshes: &mut MachineMeshes, layout: ShellLayout) {
+    let mut targets = machine_meshes.static_hardware_targets.clone();
+    if let Some(shell_target) = targets
+        .iter_mut()
+        .find(|target| target.key == HardwareGroup::Shells.key())
+    {
+        shell_target.mesh = shell_mesh_for_layout(&machine_meshes.shell_segments, layout);
+    }
+    machine_meshes.shapes = match MachineShapes::build(&targets) {
+        Ok(shapes) => Some(Arc::new(shapes)),
+        Err(err) => {
+            warn!("static hardware shapes unavailable; no interference reports: {err}");
+            None
+        }
+    };
+    machine_meshes.applied_shell_layout = Some(layout);
+}
+
+/// Apply the selected layout to the render solids and rebuild the shell contact
+/// target in the same physical frame, so the scene and swept-solid reports agree.
+fn sync_shell_layout(
+    layout: Res<ShellLayout>,
+    mut machine_meshes: ResMut<MachineMeshes>,
+    mut shell_segments: Query<(&ShellSegmentRender, &mut Transform)>,
+) {
+    if machine_meshes.shell_segments.is_empty()
+        || machine_meshes.applied_shell_layout == Some(*layout)
+    {
+        return;
+    }
+    for (segment, mut transform) in &mut shell_segments {
+        transform.translation = shell_layout_translation(segment.outboard_translation, *layout);
+    }
+    rebuild_machine_shapes(&mut machine_meshes, *layout);
 }
 
 /// Recompute the clearance + interference reports — but only for a real loaded
@@ -351,6 +570,7 @@ fn recompute_reports(
     mut coils_changed: MessageReader<CoilsChanged>,
     coils: Res<Coils>,
     params: Res<AppParams>,
+    shell_layout: Res<ShellLayout>,
     machine_meshes: Res<MachineMeshes>,
     loaded_design: Res<LoadedDesignInfo>,
     mut report: ReportCtx,
@@ -362,12 +582,23 @@ fn recompute_reports(
     // no swept-solid job is scheduled.
     let analysis_active = !loaded_design.is_bundled_default();
     let coils_dirty = coils_changed.read().count() > 0;
+    let shell_layout_dirty = shell_layout.is_changed() && !machine_meshes.shell_segments.is_empty();
 
     if coils_dirty {
         report.clearance.0 = analysis_active.then(|| compute(&coils.0, &params.0));
         report.interference.0 = None;
         report.hardware.0 = None;
         report.cad_deviation.0 = None;
+        report.worker.pending_job_id = None;
+        report.worker.pending_task = None;
+        report.status.pending = false;
+    }
+
+    // A shell-layout change affects only swept-solid hardware contacts. Keep the
+    // independent analytic clearance and CAD centerline-deviation products intact.
+    if shell_layout_dirty {
+        report.interference.0 = None;
+        report.hardware.0 = None;
         report.worker.pending_job_id = None;
         report.worker.pending_task = None;
         report.status.pending = false;
@@ -1629,6 +1860,7 @@ mod tests {
         let mut app = App::new();
         app.add_message::<CoilsChanged>()
             .init_resource::<ReportComputeWorker>()
+            .init_resource::<ShellLayout>()
             .insert_resource(AppParams(params))
             .insert_resource(Coils(coils))
             .insert_resource(Clearance(Some(clearance)))
@@ -1664,6 +1896,7 @@ mod tests {
                     .expect("test machine shapes build"),
                 )),
                 cad_coils: vec![("banana_coil_1".to_string(), cube_mesh([0.0, 0.0, 0.0], 1.0))],
+                ..default()
             })
             .add_systems(PreUpdate, recompute_reports);
 
@@ -1734,6 +1967,7 @@ mod tests {
         let mut app = App::new();
         app.add_message::<CoilsChanged>()
             .init_resource::<ReportComputeWorker>()
+            .init_resource::<ShellLayout>()
             .insert_resource(AppParams(Params::default()))
             .insert_resource(Coils(coils))
             .insert_resource(Clearance::default())
@@ -1765,6 +1999,7 @@ mod tests {
                     .expect("test machine shapes build"),
                 )),
                 cad_coils: vec![("banana_coil_1".to_string(), cube_mesh([0.0, 0.0, 0.0], 1.0))],
+                ..default()
             })
             .add_systems(PreUpdate, recompute_reports);
 
@@ -1817,6 +2052,7 @@ mod tests {
         let mut app = App::new();
         app.add_message::<CoilsChanged>()
             .init_resource::<ReportComputeWorker>()
+            .init_resource::<ShellLayout>()
             .init_resource::<SawChange>()
             .insert_resource(AppParams(Params::default()))
             .insert_resource(Coils(CoilSet::default()))
@@ -2025,6 +2261,88 @@ mod tests {
         assert!(
             is_closed_manifold(&welded.indices),
             "welding must restore the closed-manifold topology depth relies on"
+        );
+    }
+
+    #[test]
+    fn outboard_shell_layout_preserves_the_exact_45_degree_5mm_move() {
+        let upper = cube_mesh([1.0, 0.0, 0.2], 0.05);
+        let lower = cube_mesh([0.0, -1.0, -0.2], 0.05);
+        let mut positions = upper.positions.clone();
+        let mut indices = upper.indices.clone();
+        let lower_base = positions.len() as u32;
+        positions.extend(lower.positions);
+        indices.extend(lower.indices.iter().map(|index| lower_base + index));
+
+        let segments = shell_segments_from_mesh(geom::Mesh { positions, indices });
+        assert_eq!(segments.len(), 2, "disconnected shell solids stay separate");
+
+        let moved = shell_mesh_for_layout(&segments, ShellLayout::Outboard5MmAt45Degrees);
+        let mut position_offset = 0usize;
+        for segment in &segments {
+            let delta = Vec3::from_array(segment.outboard_translation);
+            assert!((delta.truncate().length() - 0.005).abs() < 1.0e-6);
+            assert!((delta.z.abs() - 0.005).abs() < 1.0e-6);
+            assert!((delta.length() - 0.005 * 2.0_f32.sqrt()).abs() < 1.0e-6);
+
+            let first_nominal = Vec3::from_array(segment.mesh.positions[0]);
+            let first_moved = Vec3::from_array(moved.positions[position_offset]);
+            assert!((first_moved - first_nominal - delta).length() < 1.0e-6);
+            position_offset += segment.mesh.positions.len();
+        }
+
+        assert_eq!(
+            segments
+                .iter()
+                .filter(|segment| segment.outboard_translation[2] > 0.0)
+                .count(),
+            1,
+            "upper shell moves vertically upward"
+        );
+        assert_eq!(
+            segments
+                .iter()
+                .filter(|segment| segment.outboard_translation[2] < 0.0)
+                .count(),
+            1,
+            "lower shell moves vertically downward"
+        );
+    }
+
+    #[test]
+    fn selected_layout_applies_when_shells_finish_loading_after_the_click() {
+        let mut app = App::new();
+        app.init_resource::<ShellLayout>()
+            .insert_resource(MachineMeshes::default())
+            .add_systems(Update, sync_shell_layout);
+
+        // The control is usable while the GLB is still loading. Its changed tick is
+        // consumed on this first frame, which has no shell entities yet.
+        *app.world_mut().resource_mut::<ShellLayout>() = ShellLayout::Outboard5MmAt45Degrees;
+        app.update();
+
+        app.world_mut()
+            .resource_mut::<MachineMeshes>()
+            .shell_segments = vec![ShellSegment {
+            mesh: cube_mesh([1.0, 0.0, 0.2], 0.05),
+            outboard_translation: [0.005, 0.0, 0.005],
+        }];
+        let shell = app
+            .world_mut()
+            .spawn((
+                ShellSegmentRender {
+                    outboard_translation: Vec3::new(0.005, 0.0, 0.005),
+                },
+                Transform::IDENTITY,
+            ))
+            .id();
+
+        app.update();
+
+        assert_eq!(
+            app.world().get::<Transform>(shell).unwrap().translation,
+            Vec3::new(0.005, 0.0, 0.005),
+            "a preselected layout must apply after its shell geometry arrives"
         );
     }
 

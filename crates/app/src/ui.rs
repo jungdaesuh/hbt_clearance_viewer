@@ -46,7 +46,7 @@ use crate::state::{
     CoilsChanged, ColorMode, CutawayMode, CutawayState, DesignLoadSeverity, DesignLoadStatus,
     DesignViolationSummary, DimNonOverlapping, FluxSurfaceDisplay, Group, GroupTag,
     HardwareContacts, Interference, LoadedDesignId, LoadedDesignInfo, LoadedJsonDesign,
-    LoadedJsonDesigns, MachineMeshes, ReportComputeStatus, ViewMode, ViolationFilter,
+    LoadedJsonDesigns, MachineMeshes, ReportComputeStatus, ShellLayout, ViewMode, ViolationFilter,
 };
 use hbt_clearance_core::{
     CoilFamily, CoilPairSeverity, HardwareGroup, HardwareSeverity, HardwareTargetContact,
@@ -395,6 +395,7 @@ enum Action {
     SetView(ViewMode),
     SetColor(ColorMode),
     SetCutaway(CutawayMode),
+    SetShellLayout(ShellLayout),
     ToggleGroup(Group),
     ToggleSpin,
     ResetCamera,
@@ -896,6 +897,22 @@ fn spawn_legend(commands: &mut Commands) {
     ] {
         add_checkbox(commands, panel, group);
     }
+    add_caption(commands, panel, "Conducting-shell layout");
+    add_segmented(
+        commands,
+        panel,
+        &[
+            (
+                ShellLayout::Nominal.label(),
+                Action::SetShellLayout(ShellLayout::Nominal),
+            ),
+            (
+                ShellLayout::Outboard5MmAt45Degrees.label(),
+                Action::SetShellLayout(ShellLayout::Outboard5MmAt45Degrees),
+            ),
+        ],
+    );
+    add_caption(commands, panel, "45 degrees: 7.07 mm travel");
     add_caption(commands, panel, "Reference");
     for group in [Group::FramePieces, Group::Sample, Group::Banana] {
         add_checkbox(commands, panel, group);
@@ -3066,6 +3083,7 @@ struct ClickCtx<'w, 's> {
     view: ResMut<'w, ViewMode>,
     color: ResMut<'w, ColorMode>,
     cutaway: ResMut<'w, CutawayState>,
+    shell_layout: ResMut<'w, ShellLayout>,
     camera_cmd: MessageWriter<'w, CameraCommand>,
     app_params: ResMut<'w, AppParams>,
     coils: ResMut<'w, Coils>,
@@ -3108,6 +3126,7 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
         Action::SetView(v) => *ctx.view = v,
         Action::SetColor(c) => *ctx.color = c,
         Action::SetCutaway(mode) => ctx.cutaway.mode = mode,
+        Action::SetShellLayout(layout) => *ctx.shell_layout = layout,
         Action::ToggleGroup(group) => {
             for (tag, mut vis) in ctx.visibility.iter_mut() {
                 if tag.0 == group {
@@ -3442,6 +3461,7 @@ fn sync_segmented_highlights(
     view: Res<ViewMode>,
     color: Res<ColorMode>,
     cutaway: Res<CutawayState>,
+    shell_layout: Res<ShellLayout>,
     mut q: Query<(&SegmentOf, &mut BackgroundColor, &mut BorderColor)>,
 ) {
     for (seg, mut bg, mut border) in q.iter_mut() {
@@ -3449,6 +3469,7 @@ fn sync_segmented_highlights(
             Action::SetView(v) => *view == *v,
             Action::SetColor(c) => *color == *c,
             Action::SetCutaway(m) => cutaway.mode == *m,
+            Action::SetShellLayout(layout) => *shell_layout == *layout,
             _ => false,
         };
         let (fill, line) = if active {
