@@ -9,7 +9,8 @@
 use bevy::prelude::*;
 use hbt_clearance_core::{
     geom, parse_coil_csv, CadDeviationError, CadDeviationReport, ClearanceReport, Coil, CoilSet,
-    HardwareGroup, HardwareSeverity, HardwareViolation, InterferenceReport, MachineShapes, Params,
+    HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation, InterferenceReport,
+    MachineShapes, Params,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -27,6 +28,7 @@ impl Plugin for StatePlugin {
         app.add_message::<CoilsChanged>()
             .init_resource::<ViewMode>()
             .init_resource::<ColorMode>()
+            .init_resource::<ShellLayout>()
             .init_resource::<DimNonOverlapping>()
             .init_resource::<CutawayState>()
             .init_resource::<MachineMeshes>()
@@ -137,8 +139,47 @@ pub struct MachineMeshes {
     /// instead of re-building ~440k-triangle BVHs per coil-set load. `None`
     /// until the GLBs load (or if the assembly lacks its vessel/shells nodes).
     pub shapes: Option<Arc<MachineShapes>>,
+    /// Unmoved static-hardware targets from the assembly. The selected shell layout
+    /// derives a fresh shell target from this baseline without mutating source CAD.
+    pub static_hardware_targets: Vec<HardwareTarget>,
+    /// Disconnected conducting-shell solids and their physical 45° outboard
+    /// displacements. Stored in the Z-up metre frame used by reports.
+    pub shell_segments: Vec<ShellSegment>,
+    /// Layout currently applied to the shell render entities and shell contact mesh.
+    /// `None` until the assembly GLB has supplied its shell geometry.
+    pub applied_shell_layout: Option<ShellLayout>,
     /// `banana_coil_1..10`, as separate named CAD STEP surfaces.
     pub cad_coils: Vec<(String, geom::Mesh)>,
+}
+
+/// One conducting-shell solid in the nominal (fully inserted) CAD layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShellSegment {
+    /// The nominal solid mesh in the machine's physical Z-up metre frame.
+    pub mesh: geom::Mesh,
+    /// Translation for a 5 mm horizontal outboard move along a 45° path.
+    pub outboard_translation: [f32; 3],
+}
+
+/// Selectable conducting-shell geometry for the scene and swept-solid reports.
+///
+/// `Outboard5MmAt45Degrees` means 5 mm in the local horizontal radial direction
+/// and 5 mm vertically away from the midplane, i.e. 7.07 mm travel along the
+/// approximately 45° shell path. This is a viewer scenario, not an actuator command.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShellLayout {
+    #[default]
+    Nominal,
+    Outboard5MmAt45Degrees,
+}
+
+impl ShellLayout {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nominal => "Nominal",
+            Self::Outboard5MmAt45Degrees => "+5 mm outboard",
+        }
+    }
 }
 
 impl MachineMeshes {
