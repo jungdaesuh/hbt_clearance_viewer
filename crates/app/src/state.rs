@@ -152,20 +152,23 @@ pub struct MachineMeshes {
     pub cad_coils: Vec<(String, geom::Mesh)>,
 }
 
-/// One conducting-shell solid in the nominal (fully inserted) CAD layout.
+/// One physical conducting shell (a single upper or lower shell) in the nominal
+/// (fully inserted) CAD layout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShellSegment {
     /// The nominal solid mesh in the machine's physical Z-up metre frame.
     pub mesh: geom::Mesh,
-    /// Translation for a 5 mm horizontal outboard move along a 45° path.
+    /// Translation for a 5 mm outboard move along this shell's 45° path: 5/√2 mm
+    /// radial and 5/√2 mm vertical (upper shells up, lower shells down).
     pub outboard_translation: [f32; 3],
 }
 
 /// Selectable conducting-shell geometry for the scene and swept-solid reports.
 ///
-/// `Outboard5MmAt45Degrees` means 5 mm in the local horizontal radial direction
-/// and 5 mm vertically away from the midplane, i.e. 7.07 mm travel along the
-/// approximately 45° shell path. This is a viewer scenario, not an actuator command.
+/// `Outboard5MmAt45Degrees` means each shell moves 5 mm along its nominal 45°
+/// movement vector — 5/√2 ≈ 3.54 mm radially outboard and 5/√2 mm vertically away
+/// from the midplane (upper shells up, lower shells down). This is a viewer
+/// scenario, not an actuator command.
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ShellLayout {
     #[default]

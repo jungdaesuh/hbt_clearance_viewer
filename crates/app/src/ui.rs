@@ -912,7 +912,7 @@ fn spawn_legend(commands: &mut Commands) {
             ),
         ],
     );
-    add_caption(commands, panel, "45 degrees: 7.07 mm travel");
+    add_caption(commands, panel, "45 degrees: 5 mm total travel");
     add_caption(commands, panel, "Reference");
     for group in [Group::FramePieces, Group::Sample, Group::Banana] {
         add_checkbox(commands, panel, group);
