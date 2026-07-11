@@ -18,6 +18,7 @@ pub mod hardware_targets;
 pub mod interference;
 pub mod params;
 pub mod render_artifact;
+pub mod shell_layout;
 mod simson_graph;
 mod source_hash;
 pub mod surface_fourier;
@@ -46,6 +47,10 @@ pub use interference::{
     COIL_COIL_NEAR_MISS_MM, HARDWARE_NEAR_MISS_MM,
 };
 pub use params::Params;
+pub use shell_layout::{
+    shell_outboard_segments, split_at_midplane, split_shell_solids, translated_fused_mesh,
+    ShellSegment,
+};
 pub use render_artifact::{
     parse_boozer_render_artifact, BoozerRenderArtifact, BoozerRenderSource, FluxSurfaceMesh,
     RenderArtifactError, RenderValidationMetrics, RenderedCoil, RenderedMesh, WindingSurface,

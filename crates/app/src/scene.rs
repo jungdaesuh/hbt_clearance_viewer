@@ -33,9 +33,10 @@ use bevy::gltf::{Gltf, GltfMesh, GltfNode};
 use bevy::prelude::*;
 use bevy::tasks::{block_on, futures_lite::future, AsyncComputeTaskPool, Task};
 use hbt_clearance_core::{
-    cad_surface_deviation, compute, geom, CadDeviationError, CadDeviationReport, CoilPairSeverity,
-    CoilSet, HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation,
-    InterferenceReport, MachineShapes, HARDWARE_NEAR_MISS_MM,
+    cad_surface_deviation, compute, geom, shell_outboard_segments, translated_fused_mesh,
+    CadDeviationError, CadDeviationReport, CoilPairSeverity, CoilSet, HardwareGroup,
+    HardwareSeverity, HardwareTarget, HardwareViolation, InterferenceReport, MachineShapes,
+    HARDWARE_NEAR_MISS_MM,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -298,7 +299,7 @@ fn spawn_gltf_nodes(
                 warn!("conducting-shell node '{name}' has no triangle surface");
                 continue;
             };
-            let shell_segments = shell_segments_from_mesh(shell_mesh.clone());
+            let shell_segments = shell_outboard_segments(shell_mesh.clone(), OUTBOARD_MOVE_M);
             for (index, segment) in shell_segments.iter().enumerate() {
                 commands.spawn((
                     Mesh3d(render_assets.meshes.add(to_bevy_mesh(segment.mesh.clone()))),
@@ -392,173 +393,20 @@ struct ShellSegmentRender {
 }
 
 /// Total outboard shell displacement for the `Outboard5MmAt45Degrees` scenario,
-/// in metres — a distance measured along the shell's 45° outboard path.
+/// in metres — a distance measured along the shell's 45° outboard path. The
+/// split/translate geometry itself lives in `hbt_clearance_core::shell_layout`
+/// (shared with the headless audit CLIs, which take arbitrary travels).
 const OUTBOARD_MOVE_M: f32 = 0.005;
 
-/// Split the nominal shell node into the individual physical shells and derive an
-/// exact 45° outboard move for each from its own geometry: [`OUTBOARD_MOVE_M`]
-/// total, as equal radial and vertical legs — the radial leg along the shell's
-/// cylindrical-radial (outboard) direction and the vertical leg away from the
-/// midplane (upper shells up, lower shells down). This reproduces the nominal
-/// shell-movement convention: each shell slides 5 mm along its 45° outboard path.
-///
-/// The direction comes from the shell's own centroid, not the tabulated
-/// `shell_movement_vectors_*.txt`. In the CAD frame that radial sits within a few
-/// degrees of the nominal table (a fixed toroidal frame offset) and is exactly 45°
-/// by construction; the measured as-built (ROMER) vectors, which deviate from 45°,
-/// are out of scope.
-///
-/// The source GLB welds each toroidal position's upper and lower shell into one
-/// edge-connected solid, so this first separates the toroidal solids
-/// ([`split_shell_solids`]) and then splits each at the midplane seam
-/// ([`split_at_midplane`]); otherwise a single rigid translation could not move
-/// the upper shell up while moving the lower shell down.
-fn shell_segments_from_mesh(mesh: geom::Mesh) -> Vec<ShellSegment> {
-    // 45° travel splits the total evenly: each leg is the total over √2.
-    let leg_m = OUTBOARD_MOVE_M / 2.0_f32.sqrt();
-    split_shell_solids(mesh)
-        .into_iter()
-        .flat_map(|solid| split_at_midplane(&solid))
-        .map(|mesh| {
-            let centroid = mesh_centroid(&mesh);
-            let radial = Vec2::new(centroid[0], centroid[1]).normalize();
-            let vertical = if centroid[2] >= 0.0 { leg_m } else { -leg_m };
-            ShellSegment {
-                mesh,
-                outboard_translation: [radial.x * leg_m, radial.y * leg_m, vertical],
-            }
-        })
-        .collect()
-}
-
-/// Split one welded shell solid into its upper (z ≥ 0) and lower (z < 0) halves at
-/// the outboard-midplane seam. Each source shell node fuses a toroidal position's
-/// upper and lower shell along a shared z=0 vertex ring, and no triangle crosses
-/// that ring, so classifying each triangle by the sign of its centroid z recovers
-/// the two physical shells exactly. Returns a single mesh when the solid lies
-/// wholly on one side of the midplane (an already-separated shell).
-fn split_at_midplane(solid: &geom::Mesh) -> Vec<geom::Mesh> {
-    let mut upper = Vec::new();
-    let mut lower = Vec::new();
-    for triangle in 0..solid.indices.len() / 3 {
-        let centroid_z = solid.indices[triangle * 3..triangle * 3 + 3]
-            .iter()
-            .map(|&index| solid.positions[index as usize][2])
-            .sum::<f32>()
-            / 3.0;
-        if centroid_z >= 0.0 {
-            upper.push(triangle);
-        } else {
-            lower.push(triangle);
-        }
-    }
-    [upper, lower]
-        .into_iter()
-        .filter(|triangles| !triangles.is_empty())
-        .map(|triangles| mesh_from_triangles(solid, &triangles))
-        .collect()
-}
-
-fn mesh_centroid(mesh: &geom::Mesh) -> [f32; 3] {
-    let sum = mesh
-        .positions
-        .iter()
-        .fold(Vec3::ZERO, |sum, point| sum + Vec3::from_array(*point));
-    (sum / mesh.positions.len() as f32).to_array()
-}
-
-/// Return one mesh per edge-connected solid. The GLB harvest welds coincident
-/// vertices to recover manifold topology; adjacent but separate STEP solids can
-/// therefore share a point. Grouping by shared edges (rather than vertices) keeps
-/// those solids distinct while preserving each solid's collision topology.
-fn split_shell_solids(mesh: geom::Mesh) -> Vec<geom::Mesh> {
-    let triangle_count = mesh.indices.len() / 3;
-    let mut triangles_for_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
-    for triangle in 0..triangle_count {
-        let indices = &mesh.indices[triangle * 3..triangle * 3 + 3];
-        for edge in [
-            canonical_edge(indices[0], indices[1]),
-            canonical_edge(indices[1], indices[2]),
-            canonical_edge(indices[2], indices[0]),
-        ] {
-            triangles_for_edge.entry(edge).or_default().push(triangle);
-        }
-    }
-
-    let mut visited = vec![false; triangle_count];
-    let mut segments = Vec::new();
-    for start in 0..triangle_count {
-        if visited[start] {
-            continue;
-        }
-        let mut queue = VecDeque::from([start]);
-        let mut component = Vec::new();
-        visited[start] = true;
-        while let Some(triangle) = queue.pop_front() {
-            component.push(triangle);
-            let indices = &mesh.indices[triangle * 3..triangle * 3 + 3];
-            for edge in [
-                canonical_edge(indices[0], indices[1]),
-                canonical_edge(indices[1], indices[2]),
-                canonical_edge(indices[2], indices[0]),
-            ] {
-                for &neighbor in &triangles_for_edge[&edge] {
-                    if !visited[neighbor] {
-                        visited[neighbor] = true;
-                        queue.push_back(neighbor);
-                    }
-                }
-            }
-        }
-        segments.push(mesh_from_triangles(&mesh, &component));
-    }
-    segments
-}
-
-fn canonical_edge(a: u32, b: u32) -> (u32, u32) {
-    (a.min(b), a.max(b))
-}
-
-fn mesh_from_triangles(mesh: &geom::Mesh, triangles: &[usize]) -> geom::Mesh {
-    let mut positions = Vec::new();
-    let mut indices = Vec::with_capacity(triangles.len() * 3);
-    let mut new_index_for_old = HashMap::new();
-    for &triangle in triangles {
-        for &old_index in &mesh.indices[triangle * 3..triangle * 3 + 3] {
-            let new_index = *new_index_for_old.entry(old_index).or_insert_with(|| {
-                let index = positions.len() as u32;
-                positions.push(mesh.positions[old_index as usize]);
-                index
-            });
-            indices.push(new_index);
-        }
-    }
-    geom::Mesh { positions, indices }
-}
-
 fn shell_mesh_for_layout(segments: &[ShellSegment], layout: ShellLayout) -> geom::Mesh {
-    let mut positions = Vec::new();
-    let mut indices = Vec::new();
-    for segment in segments {
-        let base = positions.len() as u32;
-        let translation =
-            shell_layout_translation(Vec3::from_array(segment.outboard_translation), layout);
-        positions.extend(
-            segment
-                .mesh
-                .positions
-                .iter()
-                .map(|point| (Vec3::from_array(*point) + translation).to_array()),
-        );
-        indices.extend(segment.mesh.indices.iter().map(|index| base + index));
-    }
-    geom::Mesh { positions, indices }
+    translated_fused_mesh(segments, shell_layout_factor(layout))
 }
 
-fn shell_layout_translation(outboard_translation: Vec3, layout: ShellLayout) -> Vec3 {
+/// Fraction of each segment's outboard translation a layout applies.
+fn shell_layout_factor(layout: ShellLayout) -> f32 {
     match layout {
-        ShellLayout::Nominal => Vec3::ZERO,
-        ShellLayout::Outboard5MmAt45Degrees => outboard_translation,
+        ShellLayout::Nominal => 0.0,
+        ShellLayout::Outboard5MmAt45Degrees => 1.0,
     }
 }
 
@@ -593,7 +441,7 @@ fn sync_shell_layout(
         return;
     }
     for (segment, mut transform) in &mut shell_segments {
-        transform.translation = shell_layout_translation(segment.outboard_translation, *layout);
+        transform.translation = segment.outboard_translation * shell_layout_factor(*layout);
     }
     rebuild_machine_shapes(&mut machine_meshes, *layout);
 }
@@ -2314,87 +2162,23 @@ mod tests {
         );
     }
 
+    /// The split/translate geometry is pinned in `hbt_clearance_core::shell_layout`
+    /// tests; here we pin the app's own contract — the scenario constant is 5 mm
+    /// and the layout mapping applies none of it (Nominal) or all of it.
     #[test]
-    fn outboard_shell_layout_preserves_the_exact_45_degree_5mm_move() {
-        let upper = cube_mesh([1.0, 0.0, 0.2], 0.05);
-        let lower = cube_mesh([0.0, -1.0, -0.2], 0.05);
-        let mut positions = upper.positions.clone();
-        let mut indices = upper.indices.clone();
-        let lower_base = positions.len() as u32;
-        positions.extend(lower.positions);
-        indices.extend(lower.indices.iter().map(|index| lower_base + index));
+    fn shell_layout_applies_the_scenario_travel_exactly() {
+        let segments = shell_outboard_segments(cube_mesh([1.0, 0.0, 0.2], 0.05), OUTBOARD_MOVE_M);
+        assert_eq!(segments.len(), 1);
+        let delta = Vec3::from_array(segments[0].outboard_translation);
+        assert!((delta.length() - OUTBOARD_MOVE_M).abs() < 1.0e-6, "5 mm total");
 
-        let segments = shell_segments_from_mesh(geom::Mesh { positions, indices });
-        assert_eq!(segments.len(), 2, "disconnected shell solids stay separate");
+        let nominal = shell_mesh_for_layout(&segments, ShellLayout::Nominal);
+        assert_eq!(nominal, segments[0].mesh, "nominal layout is bit-exact");
 
         let moved = shell_mesh_for_layout(&segments, ShellLayout::Outboard5MmAt45Degrees);
-        let leg_m = 0.005 / 2.0_f32.sqrt();
-        let mut position_offset = 0usize;
-        for segment in &segments {
-            let delta = Vec3::from_array(segment.outboard_translation);
-            // 5 mm total displacement along the 45° path, split evenly.
-            assert!((delta.length() - 0.005).abs() < 1.0e-6);
-            assert!((delta.truncate().length() - leg_m).abs() < 1.0e-6);
-            assert!((delta.z.abs() - leg_m).abs() < 1.0e-6);
-
-            let first_nominal = Vec3::from_array(segment.mesh.positions[0]);
-            let first_moved = Vec3::from_array(moved.positions[position_offset]);
-            assert!((first_moved - first_nominal - delta).length() < 1.0e-6);
-            position_offset += segment.mesh.positions.len();
-        }
-
-        assert_eq!(
-            segments
-                .iter()
-                .filter(|segment| segment.outboard_translation[2] > 0.0)
-                .count(),
-            1,
-            "upper shell moves vertically upward"
-        );
-        assert_eq!(
-            segments
-                .iter()
-                .filter(|segment| segment.outboard_translation[2] < 0.0)
-                .count(),
-            1,
-            "lower shell moves vertically downward"
-        );
-    }
-
-    #[test]
-    fn joined_shell_solid_splits_into_opposite_moving_halves() {
-        // One welded upper+lower pair at +x, matching a source shell node's topology.
-        let solid = midplane_band([1.0, 0.0], 0.05, 0.1);
-        let segments = shell_segments_from_mesh(solid);
-        assert_eq!(
-            segments.len(),
-            2,
-            "a midplane-spanning solid separates into its upper and lower shells"
-        );
-
-        let leg_m = 0.005 / 2.0_f32.sqrt();
-        let mut vertical_signs = Vec::new();
-        for segment in &segments {
-            let delta = Vec3::from_array(segment.outboard_translation);
-            // 5 mm total travel at 45°: equal radial and vertical legs.
-            assert!((delta.length() - 0.005).abs() < 1.0e-6, "5 mm total travel");
-            assert!((delta.truncate().length() - leg_m).abs() < 1.0e-6);
-            assert!((delta.z.abs() - leg_m).abs() < 1.0e-6);
-
-            // The band is centred on +x, so the outboard leg must point along +x —
-            // a ground-truth axis, not recomputed from production's centroid formula.
-            assert!(
-                (delta.truncate().normalize() - Vec2::X).length() < 1.0e-6,
-                "horizontal move is radially outboard (+x)"
-            );
-            vertical_signs.push(delta.z.signum());
-        }
-        vertical_signs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        assert_eq!(
-            vertical_signs,
-            vec![-1.0, 1.0],
-            "upper shell moves up and lower shell moves down — opposite vertical motion"
-        );
+        let first_nominal = Vec3::from_array(segments[0].mesh.positions[0]);
+        let first_moved = Vec3::from_array(moved.positions[0]);
+        assert!((first_moved - first_nominal - delta).length() < 1.0e-6);
     }
 
     #[test]
@@ -2438,32 +2222,6 @@ mod tests {
     /// vertex ring — the topology of one source shell node's welded upper+lower
     /// pair. An open square band (no caps), so no triangle straddles z=0 and the
     /// midplane split is exact.
-    fn midplane_band(center: [f32; 2], half: f32, height: f32) -> geom::Mesh {
-        let [cx, cy] = center;
-        let corners = [
-            [cx - half, cy - half],
-            [cx + half, cy - half],
-            [cx + half, cy + half],
-            [cx - half, cy + half],
-        ];
-        let mut positions = Vec::new();
-        for &z in &[-height, 0.0, height] {
-            for &[x, y] in &corners {
-                positions.push([x, y, z]);
-            }
-        }
-        let mut indices = Vec::new();
-        for level in 0..2u32 {
-            for corner in 0..4u32 {
-                let next = (corner + 1) % 4;
-                let a = level * 4 + corner;
-                let b = level * 4 + next;
-                indices.extend([a, b, b + 4, a, b + 4, a + 4]);
-            }
-        }
-        geom::Mesh { positions, indices }
-    }
-
     fn cube_mesh(center: [f32; 3], half: f32) -> geom::Mesh {
         let [cx, cy, cz] = center;
         let positions = vec![

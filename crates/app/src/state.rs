@@ -152,16 +152,7 @@ pub struct MachineMeshes {
     pub cad_coils: Vec<(String, geom::Mesh)>,
 }
 
-/// One physical conducting shell (a single upper or lower shell) in the nominal
-/// (fully inserted) CAD layout.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShellSegment {
-    /// The nominal solid mesh in the machine's physical Z-up metre frame.
-    pub mesh: geom::Mesh,
-    /// Translation for a 5 mm outboard move along this shell's 45° path: 5/√2 mm
-    /// radial and 5/√2 mm vertical (upper shells up, lower shells down).
-    pub outboard_translation: [f32; 3],
-}
+pub use hbt_clearance_core::ShellSegment;
 
 /// Selectable conducting-shell geometry for the scene and swept-solid reports.
 ///
