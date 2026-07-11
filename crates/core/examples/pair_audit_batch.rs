@@ -1,0 +1,1023 @@
+//! HEADLESS BATCH COIL-PAIR CLEARANCE AUDIT (2026-07-08): the umbilic ⇄ banana
+//! co-study instrument. Loads a banana Boozer coil-set (raw Simsopt/SIMSON JSON)
+//! and two umbilic frame-table `.txt` coils, composes them into one metre-frame
+//! scene, applies a rigid **toroidal clocking** rotation about the machine z-axis
+//! to the umbilic coils only, and reports every coil↔coil pair plus the umbilic
+//! coils' static-hardware clearances — at one angle or swept across a range.
+//!
+//! It routes through the exact same swept-solid engine the GUI hardware report
+//! uses (`coil_pair_contacts` for pairs; the cached `MachineShapes::machine_report`
+//! for statics), so its numbers are the GUI's numbers by construction — the
+//! banana U-channel is the canonical 46.1772 × 16.256 mm envelope
+//! (`Params::default`), and each umbilic coil sweeps its fixed Type-KK jacket via
+//! its supplied design frame (`Coil::is_umbilic`).
+//!
+//! ## Units
+//! Positions/witnesses are metres; every gap and penetration depth is millimetres,
+//! matching the core engine. Angles are degrees.
+//!
+//! ## Verdicts (mirror `CoilPairSeverity` / `HardwareSeverity`)
+//! - `hit`   — envelopes intersect; `gap_mm = 0`, `depth_mm` is the penetration
+//!             (a lower bound — non-convex swept solids, see `PairContact::deepest_mm`).
+//! - `near`  — disjoint but within 5 mm; `gap_mm` is the surface gap.
+//! - `clear` — disjoint beyond 5 mm.
+//! `signed_clearance_mm` folds the two into one comparable scalar: `+gap` when
+//! disjoint, `-depth` when overlapping. Larger is safer; a config "clears" when the
+//! min cross-family `signed_clearance_mm` is `>= 0` (and `>= 2` for a 2 mm margin).
+//!
+//! ## CLI
+//!   pair_audit_batch <bananas.boozer.json> <umbilic1.txt> <umbilic2.txt>
+//!       [--rotate-z-deg D]              single rotation of the umbilic pair (default 0)
+//!       [--sweep START:STOP:STEP]       sweep the umbilic clocking (deg, inclusive)
+//!       [--static-every-deg G]          compute umbilic statics only at multiples of G
+//!                                       (default 1.0 in sweep mode; every angle otherwise)
+//!       [--refine]                      after a sweep, refine the best-clocking bracket at 0.02 deg
+//!       [--no-static]                   skip the static-hardware audit (pairs only)
+//!       [--shell-shift-mm S]            retract every conducting shell S mm along its
+//!                                       nominal 45° outboard path before the static audit
+//!                                       (default 0 = as-installed; NOMINAL vectors — the
+//!                                       as-built ROMER tracks deviate ≤~2°, ≤0.5 mm at 13 mm)
+//!       [--csv PATH]                    write the per-pair CSV (moving pairs in sweep mode, all in single)
+//!       [--static-csv PATH]             write the umbilic static CSV (defaults to <csv>.statics.csv)
+//!
+//! Exit code is 0 on a completed audit regardless of verdicts; only a load/parse
+//! error exits nonzero with the message on stderr.
+
+mod hardware_example_support;
+
+use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
+use hbt_clearance_core::{
+    coil_pair_contacts, decode_boozer_surface_json, decode_umbilic_coil_txt,
+    shell_outboard_segments, translated_fused_mesh, Coil, CoilFamily, CoilPairSeverity, CoilSet,
+    Frame, HardwareGroup, HardwareSeverity, HardwareViolation, MachineShapes, PairContact, Params,
+    Point,
+};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Write as _;
+
+/// Static near-miss threshold handed to `machine_report` for the umbilic static
+/// audit. Set well past the machine's ~2.6 m extent so **every** static target is
+/// reported with its true surface gap (not dropped as "clear"), giving an honest
+/// per-target margin instead of only the amber band. The coil↔coil verdicts are
+/// independent of this (they use the engine's fixed 5 mm coil-coil band).
+const STATIC_NEAR_MM: f32 = 5_000.0;
+
+/// The conducting-shell target key — the umbilic's binding static neighbour, per
+/// the Mac-session verdict ("umbilic coil1 hits conducting shells on its own").
+const SHELL_KEY: &str = "shells";
+
+/// Number of physical conducting shells on HBT-EP (10 toroidal positions × upper
+/// and lower). The shell-shift scenario refuses to run when the assembly's shell
+/// node does not split into exactly this many solids — a silent mis-split would
+/// masquerade as a physical clearance change.
+const PHYSICAL_SHELL_COUNT: usize = 20;
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("pair_audit_batch: {error}");
+        std::process::exit(1);
+    }
+}
+
+// --------------------------------------------------------------------------- CLI
+
+struct Cli {
+    banana_path: String,
+    umbilic1_path: String,
+    umbilic2_path: String,
+    rotate_deg: f64,
+    sweep: Option<Sweep>,
+    static_every_deg: Option<f64>,
+    refine: bool,
+    do_static: bool,
+    shell_shift_mm: f64,
+    csv_path: Option<String>,
+    static_csv_path: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Sweep {
+    start: f64,
+    stop: f64,
+    step: f64,
+}
+
+impl Sweep {
+    /// Inclusive angle grid `start, start+step, …, stop` (a small epsilon keeps the
+    /// closing endpoint when it lands on a float boundary).
+    fn angles(&self) -> Vec<f64> {
+        let mut out = Vec::new();
+        let n = ((self.stop - self.start) / self.step).round() as i64;
+        for k in 0..=n.max(0) {
+            out.push(self.start + self.step * k as f64);
+        }
+        out
+    }
+}
+
+fn parse_cli(args: &[String]) -> Result<Cli, String> {
+    let mut positional = Vec::new();
+    let mut rotate_deg = 0.0;
+    let mut sweep = None;
+    let mut static_every_deg = None;
+    let mut refine = false;
+    let mut do_static = true;
+    let mut shell_shift_mm = 0.0;
+    let mut csv_path = None;
+    let mut static_csv_path = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--rotate-z-deg" => {
+                i += 1;
+                rotate_deg = parse_f64("--rotate-z-deg", flag_value(args, i, "--rotate-z-deg")?)?;
+            }
+            "--sweep" => {
+                i += 1;
+                sweep = Some(parse_sweep(flag_value(args, i, "--sweep")?)?);
+            }
+            "--static-every-deg" => {
+                i += 1;
+                static_every_deg = Some(parse_f64(
+                    "--static-every-deg",
+                    flag_value(args, i, "--static-every-deg")?,
+                )?);
+            }
+            "--refine" => refine = true,
+            "--no-static" => do_static = false,
+            "--shell-shift-mm" => {
+                i += 1;
+                shell_shift_mm = parse_f64(
+                    "--shell-shift-mm",
+                    flag_value(args, i, "--shell-shift-mm")?,
+                )?;
+                if !(0.0..=40.0).contains(&shell_shift_mm) {
+                    return Err(format!(
+                        "--shell-shift-mm {shell_shift_mm} outside the shells' physical \
+                         positioning range [0, 40] mm"
+                    ));
+                }
+            }
+            "--csv" => {
+                i += 1;
+                csv_path = Some(flag_value(args, i, "--csv")?.to_string());
+            }
+            "--static-csv" => {
+                i += 1;
+                static_csv_path = Some(flag_value(args, i, "--static-csv")?.to_string());
+            }
+            _ if arg.starts_with("--") => return Err(format!("unknown flag: {arg}")),
+            _ => positional.push(arg.clone()),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 3 {
+        return Err(format!(
+            "expected 3 positional args <bananas.boozer.json> <umbilic1.txt> <umbilic2.txt>, got {}",
+            positional.len()
+        ));
+    }
+
+    Ok(Cli {
+        banana_path: positional[0].clone(),
+        umbilic1_path: positional[1].clone(),
+        umbilic2_path: positional[2].clone(),
+        rotate_deg,
+        sweep,
+        static_every_deg,
+        refine,
+        do_static,
+        shell_shift_mm,
+        csv_path,
+        static_csv_path,
+    })
+}
+
+fn flag_value<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'a str, String> {
+    args.get(index)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_f64(label: &str, value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .map_err(|e| format!("parse {label} '{value}' as f64: {e}"))
+}
+
+fn parse_sweep(spec: &str) -> Result<Sweep, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!("--sweep expects START:STOP:STEP, got '{spec}'"));
+    }
+    let start = parse_f64("--sweep START", parts[0])?;
+    let stop = parse_f64("--sweep STOP", parts[1])?;
+    let step = parse_f64("--sweep STEP", parts[2])?;
+    if step <= 0.0 {
+        return Err("--sweep STEP must be positive".to_string());
+    }
+    if stop < start {
+        return Err("--sweep STOP must be >= START".to_string());
+    }
+    Ok(Sweep { start, stop, step })
+}
+
+// -------------------------------------------------------------------- geometry
+
+/// Rotate a point about the machine z-axis (through the origin) by `theta`
+/// radians. Toroidal clocking is a rigid rotation about that axis.
+fn rotate_point_z(p: Point, cos: f64, sin: f64) -> Point {
+    [p[0] * cos - p[1] * sin, p[0] * sin + p[1] * cos, p[2]]
+}
+
+/// Rotate a design-frame direction vector about z. Directions rotate with the
+/// same matrix as points; a rigid rotation preserves the frame's orthonormality.
+fn rotate_vec_z(v: [f64; 3], cos: f64, sin: f64) -> [f64; 3] {
+    [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos, v[2]]
+}
+
+/// A rigidly z-clocked copy of an umbilic coil: centerline and every supplied
+/// design frame rotated by `deg` about the machine axis. A banana coil (no frame)
+/// would pass through unchanged, but only umbilic coils are ever clocked here.
+fn clock_umbilic(coil: &Coil, deg: f64) -> Coil {
+    let theta = deg.to_radians();
+    let (sin, cos) = theta.sin_cos();
+    let points = coil
+        .points
+        .iter()
+        .map(|&p| rotate_point_z(p, cos, sin))
+        .collect();
+    let frames = coil.frames.as_ref().map(|frames| {
+        frames
+            .iter()
+            .map(|f| Frame {
+                tangent: rotate_vec_z(f.tangent, cos, sin),
+                radial: rotate_vec_z(f.radial, cos, sin),
+                tangential: rotate_vec_z(f.tangential, cos, sin),
+            })
+            .collect()
+    });
+    Coil {
+        id: coil.id.clone(),
+        points,
+        frames,
+    }
+}
+
+/// Load the one umbilic coil carried by a frame-table `.txt`, tagged with the id
+/// the loader derives from the file name (`coil1-data-….txt` → `coil1`).
+fn load_umbilic(path: &str) -> Result<Coil, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read umbilic '{path}': {e}"))?;
+    let display_name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path);
+    let artifact = decode_umbilic_coil_txt(&text, display_name)
+        .map_err(|e| format!("decode umbilic '{path}': {e}"))?;
+    artifact
+        .to_coil_set()
+        .iter()
+        .next()
+        .cloned()
+        .ok_or_else(|| format!("umbilic '{path}' decoded to no coils"))
+}
+
+// -------------------------------------------------------------------- audit rows
+
+/// Which coils moved: `true` when at least one endpoint is an umbilic coil, i.e.
+/// the pair's clearance changes under umbilic clocking (cross-family or
+/// umbilic↔umbilic). Banana↔banana pairs are clocking-invariant.
+fn pair_moves(a_umbilic: bool, b_umbilic: bool) -> bool {
+    a_umbilic || b_umbilic
+}
+
+/// `+gap` when disjoint, `-depth` when overlapping — one comparable scalar where
+/// larger is safer and the zero crossing is first contact.
+fn pair_signed_clearance_mm(pair: &PairContact) -> f32 {
+    if pair.contact.overlapping {
+        -pair.deepest_mm().unwrap_or(0.0)
+    } else {
+        pair.contact.gap_mm
+    }
+}
+
+fn static_signed_clearance_mm(target: &hbt_clearance_core::HardwareTargetContact) -> f32 {
+    if target.contact.overlapping {
+        -target.deepest_mm().unwrap_or(0.0)
+    } else {
+        target.contact.gap_mm
+    }
+}
+
+fn pair_verdict(pair: &PairContact) -> &'static str {
+    match CoilPairSeverity::from_contact(&pair.contact) {
+        CoilPairSeverity::Hit => "hit",
+        CoilPairSeverity::Near => "near",
+        CoilPairSeverity::Clear => "clear",
+    }
+}
+
+fn severity_name(severity: HardwareSeverity) -> &'static str {
+    match severity {
+        HardwareSeverity::Hit => "hit",
+        HardwareSeverity::Near => "near",
+        HardwareSeverity::Clear => "clear",
+    }
+}
+
+fn family_name(family: CoilFamily) -> &'static str {
+    match family {
+        CoilFamily::Banana => "banana",
+        CoilFamily::Umbilic => "umbilic",
+    }
+}
+
+/// The cross-family clearance picture at one clocking: the minimum signed
+/// clearance over all banana↔umbilic pairs, plus the hit/near tallies.
+struct CrossSummary {
+    min_signed_mm: f32,
+    min_pair: (String, String),
+    hits: usize,
+    near: usize,
+    total: usize,
+}
+
+fn cross_summary<F: Fn(&str) -> CoilFamily>(pairs: &[PairContact], family_of: &F) -> CrossSummary {
+    let mut min_signed_mm = f32::INFINITY;
+    let mut min_pair = (String::new(), String::new());
+    let (mut hits, mut near, mut total) = (0usize, 0usize, 0usize);
+    for pair in pairs {
+        if family_of(&pair.a) == family_of(&pair.b) {
+            continue;
+        }
+        total += 1;
+        match CoilPairSeverity::from_contact(&pair.contact) {
+            CoilPairSeverity::Hit => hits += 1,
+            CoilPairSeverity::Near => near += 1,
+            CoilPairSeverity::Clear => {}
+        }
+        let signed = pair_signed_clearance_mm(pair);
+        if signed < min_signed_mm {
+            min_signed_mm = signed;
+            min_pair = (pair.a.clone(), pair.b.clone());
+        }
+    }
+    CrossSummary {
+        min_signed_mm,
+        min_pair,
+        hits,
+        near,
+        total,
+    }
+}
+
+/// The umbilic static picture at one clocking: the worst (most negative) signed
+/// clearance over the two umbilic coils against all static hardware, plus the
+/// worst specifically against the conducting shells.
+struct StaticSummary {
+    min_signed_mm: f32,
+    min_target: String,
+    shell_min_signed_mm: f32,
+}
+
+fn static_summary(umbilic_hw: &[HardwareViolation]) -> StaticSummary {
+    let mut min_signed_mm = f32::INFINITY;
+    let mut min_target = String::new();
+    let mut shell_min_signed_mm = f32::INFINITY;
+    for violation in umbilic_hw {
+        for target in &violation.targets {
+            let signed = static_signed_clearance_mm(target);
+            if signed < min_signed_mm {
+                min_signed_mm = signed;
+                min_target = format!("{}⇄{}", violation.coil, target.target_key);
+            }
+            if target.target_key == SHELL_KEY && signed < shell_min_signed_mm {
+                shell_min_signed_mm = signed;
+            }
+        }
+    }
+    StaticSummary {
+        min_signed_mm,
+        min_target,
+        shell_min_signed_mm,
+    }
+}
+
+// -------------------------------------------------------------------- run
+
+struct Scene {
+    banana: Vec<Coil>,
+    umbilic: Vec<Coil>,
+    params: Params,
+    families: BTreeMap<String, CoilFamily>,
+    /// Cached static hardware shapes; `None` when `--no-static`.
+    shapes: Option<MachineShapes>,
+    /// Conducting-shell retraction applied to the static model, mm along each
+    /// shell's nominal 45° outboard path (0 = as-installed).
+    shell_shift_mm: f64,
+}
+
+impl Scene {
+    /// The full 12-coil set at clocking `deg`: the fixed bananas plus the two
+    /// z-clocked umbilic coils, in banana-then-umbilic order (so pair ids read
+    /// `banana_00k ⇄ coilN`).
+    fn coil_set(&self, deg: f64) -> CoilSet {
+        let mut coils = self.banana.clone();
+        for coil in &self.umbilic {
+            coils.push(clock_umbilic(coil, deg));
+        }
+        CoilSet::from_coils(coils)
+    }
+
+    /// Just the two z-clocked umbilic coils — the set the static audit runs on
+    /// (the bananas are fixed, so their statics never change under clocking).
+    fn umbilic_set(&self, deg: f64) -> CoilSet {
+        CoilSet::from_coils(self.umbilic.iter().map(|c| clock_umbilic(c, deg)).collect())
+    }
+
+    fn pairs(&self, deg: f64) -> Vec<PairContact> {
+        coil_pair_contacts(&self.coil_set(deg), &self.params)
+    }
+
+    /// Per-umbilic-coil static hardware violations at clocking `deg`, or `None`
+    /// when statics are disabled. Uses the cached `MachineShapes` at a large
+    /// near-threshold so every static target reports its true surface gap.
+    fn umbilic_statics(&self, deg: f64) -> Option<Vec<HardwareViolation>> {
+        self.shapes.as_ref().map(|shapes| {
+            shapes
+                .machine_report(&self.umbilic_set(deg), &self.params, STATIC_NEAR_MM)
+                .hardware
+        })
+    }
+
+    fn family_of(&self, id: &str) -> CoilFamily {
+        *self
+            .families
+            .get(id)
+            .expect("coil id present in family map")
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = parse_cli(&std::env::args().skip(1).collect::<Vec<_>>())?;
+
+    // Bananas: raw Simsopt/SIMSON Boozer surface → canonical U-channel params.
+    let banana_text = std::fs::read_to_string(&cli.banana_path)
+        .map_err(|e| format!("read bananas '{}': {e}", cli.banana_path))?;
+    let banana_name = std::path::Path::new(&cli.banana_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bananas.json");
+    let banana_artifact = decode_boozer_surface_json(&banana_text, banana_name)
+        .map_err(|e| format!("decode bananas '{}': {e}", cli.banana_path))?;
+    let params = banana_artifact.to_params();
+    let banana: Vec<Coil> = banana_artifact.to_coil_set().iter().cloned().collect();
+
+    // Umbilic pair (each ships its own design frame).
+    let umbilic = vec![
+        load_umbilic(&cli.umbilic1_path)?,
+        load_umbilic(&cli.umbilic2_path)?,
+    ];
+
+    let mut families = BTreeMap::new();
+    for coil in banana.iter().chain(umbilic.iter()) {
+        families.insert(coil.id.clone(), coil.family());
+    }
+
+    let shapes = if cli.do_static {
+        let mut hardware = load_static_hardware(HARDWARE_GLB_PATH)
+            .map_err(|e| format!("import hardware GLB '{HARDWARE_GLB_PATH}': {e}"))?;
+        if cli.shell_shift_mm != 0.0 {
+            let shells = hardware
+                .iter_mut()
+                .find(|target| target.key == HardwareGroup::Shells.key())
+                .ok_or("assembly has no conducting-shell static target")?;
+            let segments = shell_outboard_segments(
+                shells.mesh.clone(),
+                (cli.shell_shift_mm / 1000.0) as f32,
+            );
+            if segments.len() != PHYSICAL_SHELL_COUNT {
+                return Err(format!(
+                    "shell node split into {} solids, expected {PHYSICAL_SHELL_COUNT} — \
+                     refusing the shell-shift scenario on an unexpected assembly",
+                    segments.len()
+                )
+                .into());
+            }
+            shells.mesh = translated_fused_mesh(&segments, 1.0);
+        }
+        Some(MachineShapes::build(&hardware)?)
+    } else {
+        None
+    };
+
+    let scene = Scene {
+        banana,
+        umbilic,
+        params,
+        families,
+        shapes,
+        shell_shift_mm: cli.shell_shift_mm,
+    };
+
+    eprintln!(
+        "loaded {} banana + {} umbilic = {} coils ({} pairs), bracket {:.4}×{:.4} mm, statics {}{}",
+        scene.banana.len(),
+        scene.umbilic.len(),
+        scene.banana.len() + scene.umbilic.len(),
+        {
+            let n = scene.banana.len() + scene.umbilic.len();
+            n * (n.saturating_sub(1)) / 2
+        },
+        scene.params.bracket_w_mm,
+        scene.params.bracket_d_mm,
+        if scene.shapes.is_some() { "on" } else { "off" },
+        if scene.shell_shift_mm != 0.0 {
+            format!(" (shells +{:.2} mm outboard-45°)", scene.shell_shift_mm)
+        } else {
+            String::new()
+        },
+    );
+
+    match cli.sweep {
+        None => run_single(&scene, &cli),
+        Some(sweep) => run_sweep(&scene, &cli, sweep),
+    }
+}
+
+/// Single-angle audit: writes **all** pairs and a full human report — this is the
+/// validation-gate mode.
+fn run_single(scene: &Scene, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let deg = cli.rotate_deg;
+    let pairs = scene.pairs(deg);
+    let statics = scene.umbilic_statics(deg);
+
+    let mut pair_csv = CsvWriter::pairs(cli.csv_path.as_deref())?;
+    for pair in &pairs {
+        pair_csv.write_pair(deg, pair, &|id| scene.family_of(id));
+    }
+    pair_csv.finish()?;
+
+    let static_csv_path = cli
+        .static_csv_path
+        .clone()
+        .or_else(|| cli.csv_path.as_deref().map(derive_static_csv_path));
+    if let (Some(statics), Some(path)) = (statics.as_ref(), static_csv_path.as_deref()) {
+        let mut w = CsvWriter::statics(Some(path))?;
+        for violation in statics {
+            w.write_statics(deg, violation);
+        }
+        w.finish()?;
+    }
+
+    print_single_report(scene, deg, &pairs, statics.as_deref());
+    Ok(())
+}
+
+/// Swept audit: writes the moving pairs (and gridded umbilic statics) across the
+/// clocking range, then reports the best clocking and the coexistence verdict.
+fn run_sweep(scene: &Scene, cli: &Cli, sweep: Sweep) -> Result<(), Box<dyn std::error::Error>> {
+    let static_every = cli.static_every_deg.unwrap_or(1.0);
+    let mut pair_csv = CsvWriter::pairs(cli.csv_path.as_deref())?;
+    let static_csv_path = cli
+        .static_csv_path
+        .clone()
+        .or_else(|| cli.csv_path.as_deref().map(derive_static_csv_path));
+    let mut static_csv = if scene.shapes.is_some() {
+        Some(CsvWriter::statics(static_csv_path.as_deref())?)
+    } else {
+        None
+    };
+
+    let mut records: Vec<AngleRecord> = Vec::new();
+    for deg in sweep.angles() {
+        let record = audit_angle(scene, deg, cli, &mut pair_csv, static_csv.as_mut(), static_every);
+        eprintln!(
+            "  clock {:7.3}°  cross min {:8.3} mm ({} hit/{} near of {})  {}",
+            deg,
+            record.cross.min_signed_mm,
+            record.cross.hits,
+            record.cross.near,
+            record.cross.total,
+            match &record.stat {
+                Some(s) => format!("umbilic static min {:8.3} mm (shell {:8.3})", s.min_signed_mm, s.shell_min_signed_mm),
+                None => String::new(),
+            }
+        );
+        records.push(record);
+    }
+
+    // Refine the best-clocking bracket at 0.02° (a coarse-grid argmax can miss the
+    // true optimum between samples).
+    let mut refined = None;
+    if cli.refine {
+        if let Some(best) = records
+            .iter()
+            .max_by(|a, b| a.cross.min_signed_mm.total_cmp(&b.cross.min_signed_mm))
+        {
+            let lo = best.deg - 2.0 * sweep.step;
+            let hi = best.deg + 2.0 * sweep.step;
+            eprintln!("refining best bracket [{lo:.3}, {hi:.3}]° at 0.02°");
+            let fine = Sweep {
+                start: lo,
+                stop: hi,
+                step: 0.02,
+            };
+            let mut fine_records = Vec::new();
+            for deg in fine.angles() {
+                let record =
+                    audit_angle(scene, deg, cli, &mut pair_csv, static_csv.as_mut(), static_every);
+                fine_records.push(record);
+            }
+            refined = fine_records
+                .into_iter()
+                .max_by(|a, b| a.cross.min_signed_mm.total_cmp(&b.cross.min_signed_mm));
+        }
+    }
+
+    pair_csv.finish()?;
+    if let Some(w) = static_csv {
+        w.finish()?;
+    }
+
+    print_sweep_report(scene, &records, refined.as_ref());
+    Ok(())
+}
+
+/// One angle's contribution to the sweep: writes the moving pairs (and, on the
+/// static grid, the umbilic statics) to CSV and returns the angle's summary.
+fn audit_angle(
+    scene: &Scene,
+    deg: f64,
+    _cli: &Cli,
+    pair_csv: &mut CsvWriter,
+    static_csv: Option<&mut CsvWriter>,
+    static_every: f64,
+) -> AngleRecord {
+    let pairs = scene.pairs(deg);
+    for pair in &pairs {
+        let a_umb = scene.family_of(&pair.a) == CoilFamily::Umbilic;
+        let b_umb = scene.family_of(&pair.b) == CoilFamily::Umbilic;
+        if pair_moves(a_umb, b_umb) {
+            pair_csv.write_pair(deg, pair, &|id| scene.family_of(id));
+        }
+    }
+    let cross = cross_summary(&pairs, &|id| scene.family_of(id));
+
+    let on_static_grid = is_multiple(deg, static_every);
+    let stat = if on_static_grid {
+        scene.umbilic_statics(deg).map(|statics| {
+            if let Some(w) = static_csv {
+                for violation in &statics {
+                    w.write_statics(deg, violation);
+                }
+            }
+            static_summary(&statics)
+        })
+    } else {
+        None
+    };
+
+    AngleRecord { deg, cross, stat }
+}
+
+struct AngleRecord {
+    deg: f64,
+    cross: CrossSummary,
+    stat: Option<StaticSummary>,
+}
+
+/// Whether `deg` is (within a tight tolerance) an integer multiple of `step`.
+fn is_multiple(deg: f64, step: f64) -> bool {
+    if step <= 0.0 {
+        return true;
+    }
+    let ratio = deg / step;
+    (ratio - ratio.round()).abs() < 1e-6
+}
+
+// -------------------------------------------------------------------- reporting
+
+fn print_single_report(
+    scene: &Scene,
+    deg: f64,
+    pairs: &[PairContact],
+    statics: Option<&[HardwareViolation]>,
+) {
+    let family_of = |id: &str| scene.family_of(id);
+    let cross = cross_summary(pairs, &family_of);
+    let same_hits = pairs
+        .iter()
+        .filter(|p| family_of(&p.a) == family_of(&p.b))
+        .filter(|p| CoilPairSeverity::from_contact(&p.contact) == CoilPairSeverity::Hit)
+        .count();
+
+    println!(
+        "=== pair_audit_batch — single clocking {deg:.3}°{} ===",
+        shell_layout_note(scene)
+    );
+    println!(
+        "total pairs {}  |  cross-family {} ({} hit, {} near)  |  same-family hits {}",
+        pairs.len(),
+        cross.total,
+        cross.hits,
+        cross.near,
+        same_hits,
+    );
+    println!(
+        "min cross-family signed clearance {:.3} mm at {} ⇄ {}",
+        cross.min_signed_mm, cross.min_pair.0, cross.min_pair.1
+    );
+
+    println!("\n-- cross-family HITS (penetration, mm) --");
+    let mut any_hit = false;
+    for pair in pairs {
+        if family_of(&pair.a) == family_of(&pair.b) {
+            continue;
+        }
+        if CoilPairSeverity::from_contact(&pair.contact) != CoilPairSeverity::Hit {
+            continue;
+        }
+        any_hit = true;
+        println!(
+            "  {:>10} ⇄ {:<10}  depth {:.3} mm{}",
+            pair.a,
+            pair.b,
+            pair.deepest_mm().unwrap_or(f32::NAN),
+            if pair.depth_is_lower_bound() {
+                " (lower bound)"
+            } else {
+                ""
+            },
+        );
+    }
+    if !any_hit {
+        println!("  (none)");
+    }
+
+    println!("\n-- cross-family NEAR misses (gap, mm) --");
+    let mut any_near = false;
+    for pair in pairs {
+        if family_of(&pair.a) == family_of(&pair.b) {
+            continue;
+        }
+        if CoilPairSeverity::from_contact(&pair.contact) != CoilPairSeverity::Near {
+            continue;
+        }
+        any_near = true;
+        println!("  {:>10} ⇄ {:<10}  gap {:.3} mm", pair.a, pair.b, pair.contact.gap_mm);
+    }
+    if !any_near {
+        println!("  (none)");
+    }
+
+    if let Some(statics) = statics {
+        let stat = static_summary(statics);
+        println!("\n-- umbilic static clearances (signed mm; +gap / -depth) --");
+        for violation in statics {
+            let mut cells: Vec<String> = violation
+                .targets
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{}={:.2}[{}]",
+                        t.target_key,
+                        static_signed_clearance_mm(t),
+                        severity_name(t.severity())
+                    )
+                })
+                .collect();
+            cells.sort();
+            println!("  {:>6}: {}", violation.coil, cells.join("  "));
+        }
+        println!(
+            "  worst umbilic static {:.3} mm at {}  |  shell min {:.3} mm",
+            stat.min_signed_mm, stat.min_target, stat.shell_min_signed_mm
+        );
+    }
+}
+
+fn print_sweep_report(scene: &Scene, records: &[AngleRecord], refined: Option<&AngleRecord>) {
+    let best_coarse = records
+        .iter()
+        .max_by(|a, b| a.cross.min_signed_mm.total_cmp(&b.cross.min_signed_mm));
+    let worst_coarse = records
+        .iter()
+        .min_by(|a, b| a.cross.min_signed_mm.total_cmp(&b.cross.min_signed_mm));
+    let best = refined.or(best_coarse);
+
+    println!(
+        "=== pair_audit_batch — clocking sweep ({} angles){} ===",
+        records.len(),
+        shell_layout_note(scene)
+    );
+    if let Some(w) = worst_coarse {
+        println!(
+            "worst clocking {:.3}°: cross min {:.3} mm ({} hits)",
+            w.deg, w.cross.min_signed_mm, w.cross.hits
+        );
+    }
+    if let Some(b) = best {
+        println!(
+            "BEST clocking {:.3}°: cross min {:.3} mm ({} hits, {} near of {})",
+            b.deg, b.cross.min_signed_mm, b.cross.hits, b.cross.near, b.cross.total
+        );
+        // Static picture at the best clocking (recompute so it lands exactly there).
+        if let Some(statics) = scene.umbilic_statics(b.deg) {
+            let stat = static_summary(&statics);
+            println!(
+                "  umbilic statics at best: worst {:.3} mm at {}  |  shell min {:.3} mm",
+                stat.min_signed_mm, stat.min_target, stat.shell_min_signed_mm
+            );
+        }
+    }
+
+    // Headline coexistence verdict: does ANY clocking clear cross-family with a
+    // 2 mm margin AND keep the umbilic off the shells?
+    let clears_2mm = records
+        .iter()
+        .chain(refined)
+        .any(|r| r.cross.min_signed_mm >= 2.0);
+    let clears_0mm = records
+        .iter()
+        .chain(refined)
+        .any(|r| r.cross.min_signed_mm >= 0.0);
+    let shell_clear_somewhere = records
+        .iter()
+        .chain(refined)
+        .filter_map(|r| r.stat.as_ref())
+        .any(|s| s.shell_min_signed_mm > 0.0);
+    println!(
+        "\nHEADLINE: any clocking cross-family >=0 mm: {}  |  >=2 mm: {}  |  umbilic⇄shell >0 somewhere (static grid): {}",
+        yes_no(clears_0mm),
+        yes_no(clears_2mm),
+        yes_no(shell_clear_somewhere),
+    );
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b {
+        "YES"
+    } else {
+        "NO"
+    }
+}
+
+/// Report-header note for a non-nominal shell layout, so every receipt carries
+/// the scenario it was measured under.
+fn shell_layout_note(scene: &Scene) -> String {
+    if scene.shell_shift_mm != 0.0 {
+        format!(" — shells +{:.2} mm outboard-45°", scene.shell_shift_mm)
+    } else {
+        String::new()
+    }
+}
+
+// -------------------------------------------------------------------- CSV
+
+/// Buffered CSV sink writing to a file path or, when `None`, discarding output
+/// (the caller still gets the stdout report).
+struct CsvWriter {
+    sink: Option<(std::io::BufWriter<std::fs::File>, String)>,
+    buffer: String,
+}
+
+impl CsvWriter {
+    fn pairs(path: Option<&str>) -> Result<CsvWriter, String> {
+        Self::open(
+            path,
+            "angle_deg,a_id,a_family,b_id,b_family,pair_family,verdict,gap_mm,depth_mm,\
+             signed_clearance_mm,wa_x,wa_y,wa_z,wb_x,wb_y,wb_z\n",
+        )
+    }
+
+    fn statics(path: Option<&str>) -> Result<CsvWriter, String> {
+        Self::open(
+            path,
+            "angle_deg,coil_id,target_key,target_label,severity,overlapping,gap_mm,depth_mm,\
+             signed_clearance_mm\n",
+        )
+    }
+
+    fn open(path: Option<&str>, header: &str) -> Result<CsvWriter, String> {
+        let sink = match path {
+            Some(path) => {
+                if let Some(parent) = std::path::Path::new(path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("create CSV dir '{}': {e}", parent.display()))?;
+                    }
+                }
+                let file = std::fs::File::create(path)
+                    .map_err(|e| format!("create CSV '{path}': {e}"))?;
+                let mut writer = std::io::BufWriter::new(file);
+                writer
+                    .write_all(header.as_bytes())
+                    .map_err(|e| format!("write CSV header '{path}': {e}"))?;
+                Some((writer, path.to_string()))
+            }
+            None => None,
+        };
+        Ok(CsvWriter {
+            sink,
+            buffer: String::new(),
+        })
+    }
+
+    fn write_pair<F: Fn(&str) -> CoilFamily>(&mut self, deg: f64, pair: &PairContact, family_of: &F) {
+        let Some((writer, path)) = self.sink.as_mut() else {
+            return;
+        };
+        let a_family = family_of(&pair.a);
+        let b_family = family_of(&pair.b);
+        let pair_family = if a_family == b_family {
+            family_name(a_family)
+        } else {
+            "cross"
+        };
+        let depth = pair
+            .deepest_mm()
+            .map(|d| format!("{d:.6}"))
+            .unwrap_or_default();
+        let (wa, wb) = match pair.contact.witness {
+            Some(w) => (
+                format!("{:.6},{:.6},{:.6}", w.on_a[0], w.on_a[1], w.on_a[2]),
+                format!("{:.6},{:.6},{:.6}", w.on_b[0], w.on_b[1], w.on_b[2]),
+            ),
+            None => (",,".to_string(), ",,".to_string()),
+        };
+        self.buffer.clear();
+        let _ = write!(
+            self.buffer,
+            "{deg:.4},{},{},{},{},{},{},{:.6},{},{:.6},{},{}\n",
+            pair.a,
+            family_name(a_family),
+            pair.b,
+            family_name(b_family),
+            pair_family,
+            pair_verdict(pair),
+            pair.contact.gap_mm,
+            depth,
+            pair_signed_clearance_mm(pair),
+            wa,
+            wb,
+        );
+        writer
+            .write_all(self.buffer.as_bytes())
+            .unwrap_or_else(|e| panic!("write pair CSV '{path}': {e}"));
+    }
+
+    fn write_statics(&mut self, deg: f64, violation: &HardwareViolation) {
+        let Some((writer, path)) = self.sink.as_mut() else {
+            return;
+        };
+        for target in &violation.targets {
+            let depth = target
+                .deepest_mm()
+                .map(|d| format!("{d:.6}"))
+                .unwrap_or_default();
+            self.buffer.clear();
+            let _ = write!(
+                self.buffer,
+                "{deg:.4},{},{},{},{},{},{:.6},{},{:.6}\n",
+                violation.coil,
+                target.target_key,
+                target.target_label,
+                severity_name(target.severity()),
+                target.contact.overlapping,
+                target.contact.gap_mm,
+                depth,
+                static_signed_clearance_mm(target),
+            );
+            writer
+                .write_all(self.buffer.as_bytes())
+                .unwrap_or_else(|e| panic!("write static CSV '{path}': {e}"));
+        }
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        if let Some((writer, path)) = self.sink.as_mut() {
+            writer
+                .flush()
+                .map_err(|e| format!("flush CSV '{path}': {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// `foo.csv` → `foo.statics.csv` (or appends `.statics.csv` when there is no
+/// extension), so a lone `--csv` still emits the umbilic static table alongside.
+fn derive_static_csv_path(csv_path: &str) -> String {
+    let path = std::path::Path::new(csv_path);
+    match path.extension() {
+        Some(ext) => path
+            .with_extension(format!("statics.{}", ext.to_string_lossy()))
+            .to_string_lossy()
+            .into_owned(),
+        None => format!("{csv_path}.statics.csv"),
+    }
+}
