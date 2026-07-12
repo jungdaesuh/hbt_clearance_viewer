@@ -438,15 +438,25 @@ pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
 
 /// Outer half-extents `(half_w tangential, half_d radial)` of a coil's as-built
 /// metal envelope, in metres, resolved by family: a banana coil takes the active
-/// `Params` bracket size; an umbilic coil takes its fixed jacket
-/// ([`UMBILIC_JACKET_WIDTH_M`] × [`UMBILIC_JACKET_DEPTH_M`], the same depth as the
-/// banana bracket but narrower). The single source of truth for "how big is this
-/// coil's envelope", shared by the clearance U-channel and the as-built pack so
-/// display and clearance never disagree on outer size.
+/// `Params` bracket size; an umbilic coil resolves, in precedence order, an
+/// explicit `Params` `umb_jacket_{w,d}_mm` override (what-if re-laid jacket
+/// audits) > the coil's own `#UMBILIC_SECTION` header > the as-built legacy
+/// jacket. The single source of truth for "how big is this coil's envelope",
+/// shared by the clearance U-channel and the as-built pack so display and
+/// clearance never disagree on outer size.
 fn coil_outer_half_extents(coil: &Coil, params: &Params) -> (f64, f64) {
     if coil.is_umbilic() {
         let section = umbilic_section(coil);
-        (section.jacket_w_m / 2.0, section.jacket_d_m / 2.0)
+        (
+            params
+                .umb_jacket_w_mm
+                .map_or(section.jacket_w_m, |mm| mm / 1000.0)
+                / 2.0,
+            params
+                .umb_jacket_d_mm
+                .map_or(section.jacket_d_m, |mm| mm / 1000.0)
+                / 2.0,
+        )
     } else {
         (params.bracket_w_mm / 2000.0, params.bracket_d_mm / 2000.0)
     }

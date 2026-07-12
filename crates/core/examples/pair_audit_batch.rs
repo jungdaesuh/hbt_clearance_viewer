@@ -9,8 +9,9 @@
 //! uses (`coil_pair_contacts` for pairs; the cached `MachineShapes::machine_report`
 //! for statics), so its numbers are the GUI's numbers by construction — the
 //! banana U-channel is the canonical 46.1772 × 16.256 mm envelope
-//! (`Params::default`), and each umbilic coil sweeps its fixed Type-KK jacket via
-//! its supplied design frame (`Coil::is_umbilic`).
+//! (`Params::default`), and each umbilic coil sweeps its as-built Type-KK jacket
+//! (27.5844 × 16.256 mm, overridable via `--umb-jacket-{w,d}-mm`) via its
+//! supplied design frame (`Coil::is_umbilic`).
 //!
 //! ## Units
 //! Positions/witnesses are metres; every gap and penetration depth is millimetres,
@@ -40,6 +41,12 @@
 //!       [--bracket-w-mm W]              override the banana U-channel bracket width
 //!                                       (default = the artifact's canonical 46.1772 mm;
 //!                                       15 = the proposed ENG-1 casing slimming scenario)
+//!       [--umb-jacket-w-mm W]           override the umbilic Type-KK jacket outer width
+//!                                       (default = the as-built 27.5844 mm / 1.086 in;
+//!                                       41 = the re-laid slim-jacket candidate)
+//!       [--umb-jacket-d-mm D]           override the umbilic Type-KK jacket outer depth
+//!                                       (default = the as-built 16.256 mm / 0.640 in;
+//!                                       11.3 = the re-laid slim-jacket candidate)
 //!       [--csv PATH]                    write the per-pair CSV (moving pairs in sweep mode, all in single)
 //!       [--static-csv PATH]             write the umbilic static CSV (defaults to <csv>.statics.csv)
 //!
@@ -96,6 +103,8 @@ struct Cli {
     do_static: bool,
     shell_shift_mm: f64,
     bracket_w_mm: Option<f64>,
+    umb_jacket_w_mm: Option<f64>,
+    umb_jacket_d_mm: Option<f64>,
     csv_path: Option<String>,
     static_csv_path: Option<String>,
 }
@@ -129,6 +138,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     let mut do_static = true;
     let mut shell_shift_mm = 0.0;
     let mut bracket_w_mm = None;
+    let mut umb_jacket_w_mm = None;
+    let mut umb_jacket_d_mm = None;
     let mut csv_path = None;
     let mut static_csv_path = None;
 
@@ -176,6 +187,26 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 }
                 bracket_w_mm = Some(w);
             }
+            "--umb-jacket-w-mm" => {
+                i += 1;
+                let w = parse_f64("--umb-jacket-w-mm", flag_value(args, i, "--umb-jacket-w-mm")?)?;
+                if !(10.0..=60.0).contains(&w) {
+                    return Err(format!(
+                        "--umb-jacket-w-mm {w} outside the plausible jacket range [10, 60] mm"
+                    ));
+                }
+                umb_jacket_w_mm = Some(w);
+            }
+            "--umb-jacket-d-mm" => {
+                i += 1;
+                let d = parse_f64("--umb-jacket-d-mm", flag_value(args, i, "--umb-jacket-d-mm")?)?;
+                if !(5.0..=25.0).contains(&d) {
+                    return Err(format!(
+                        "--umb-jacket-d-mm {d} outside the plausible jacket range [5, 25] mm"
+                    ));
+                }
+                umb_jacket_d_mm = Some(d);
+            }
             "--csv" => {
                 i += 1;
                 csv_path = Some(flag_value(args, i, "--csv")?.to_string());
@@ -208,6 +239,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         do_static,
         shell_shift_mm,
         bracket_w_mm,
+        umb_jacket_w_mm,
+        umb_jacket_d_mm,
         csv_path,
         static_csv_path,
     })
@@ -495,6 +528,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(w) = cli.bracket_w_mm {
         params.bracket_w_mm = w;
     }
+    if let Some(w) = cli.umb_jacket_w_mm {
+        params.umb_jacket_w_mm = Some(w);
+    }
+    if let Some(d) = cli.umb_jacket_d_mm {
+        params.umb_jacket_d_mm = Some(d);
+    }
     let banana: Vec<Coil> = banana_artifact.to_coil_set().iter().cloned().collect();
 
     // Umbilic pair (each ships its own design frame).
@@ -545,7 +584,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     eprintln!(
-        "loaded {} banana + {} umbilic = {} coils ({} pairs), bracket {:.4}×{:.4} mm, statics {}{}",
+        "loaded {} banana + {} umbilic = {} coils ({} pairs), bracket {:.4}×{:.4} mm{}, statics {}{}",
         scene.banana.len(),
         scene.umbilic.len(),
         scene.banana.len() + scene.umbilic.len(),
@@ -555,6 +594,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         scene.params.bracket_w_mm,
         scene.params.bracket_d_mm,
+        {
+            let mut note = String::new();
+            if let Some(w) = scene.params.umb_jacket_w_mm {
+                let _ = write!(note, ", umb jacket w {w:.4} mm");
+            }
+            if let Some(d) = scene.params.umb_jacket_d_mm {
+                let _ = write!(note, ", umb jacket d {d:.4} mm");
+            }
+            note
+        },
         if scene.shapes.is_some() { "on" } else { "off" },
         if scene.shell_shift_mm != 0.0 {
             format!(" (shells +{:.2} mm outboard-45°)", scene.shell_shift_mm)
