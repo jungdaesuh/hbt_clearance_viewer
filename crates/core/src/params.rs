@@ -34,6 +34,16 @@ pub struct Params {
     pub bracket_w_mm: f64,
     /// U-channel frame outer depth (radial), mm; compared against coil↔wall room.
     pub bracket_d_mm: f64,
+    /// Optional override of the umbilic jacket outer width (tangential), mm.
+    /// `None` = the as-built Type KK jacket width (1.086 in / 27.5844 mm). Set
+    /// only by what-if audits (e.g. a re-laid slim jacket); the clearance engine
+    /// resolves the umbilic envelope through this in `coil_outer_half_extents`.
+    #[serde(default)]
+    pub umb_jacket_w_mm: Option<f64>,
+    /// Optional override of the umbilic jacket outer depth (radial), mm.
+    /// `None` = the as-built Type KK jacket depth (0.640 in / 16.256 mm).
+    #[serde(default)]
+    pub umb_jacket_d_mm: Option<f64>,
     /// Conductor cable diameter, mm.
     pub cable_d_mm: f64,
     /// Coil↔coil minimum-gap contract, mm.
@@ -63,6 +73,8 @@ impl Default for Params {
             winding_a: 0.142,
             bracket_w_mm: 46.1772,
             bracket_d_mm: 16.256,
+            umb_jacket_w_mm: None,
+            umb_jacket_d_mm: None,
             cable_d_mm: 10.0,
             cc_limit_mm: 46.2,
             coil_plasma_limit_mm: 10.0,
