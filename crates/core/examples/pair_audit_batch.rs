@@ -37,6 +37,9 @@
 //!                                       nominal 45° outboard path before the static audit
 //!                                       (default 0 = as-installed; NOMINAL vectors — the
 //!                                       as-built ROMER tracks deviate ≤~2°, ≤0.5 mm at 13 mm)
+//!       [--bracket-w-mm W]              override the banana U-channel bracket width
+//!                                       (default = the artifact's canonical 46.1772 mm;
+//!                                       15 = the proposed ENG-1 casing slimming scenario)
 //!       [--csv PATH]                    write the per-pair CSV (moving pairs in sweep mode, all in single)
 //!       [--static-csv PATH]             write the umbilic static CSV (defaults to <csv>.statics.csv)
 //!
@@ -92,6 +95,7 @@ struct Cli {
     refine: bool,
     do_static: bool,
     shell_shift_mm: f64,
+    bracket_w_mm: Option<f64>,
     csv_path: Option<String>,
     static_csv_path: Option<String>,
 }
@@ -124,6 +128,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     let mut refine = false;
     let mut do_static = true;
     let mut shell_shift_mm = 0.0;
+    let mut bracket_w_mm = None;
     let mut csv_path = None;
     let mut static_csv_path = None;
 
@@ -161,6 +166,16 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                     ));
                 }
             }
+            "--bracket-w-mm" => {
+                i += 1;
+                let w = parse_f64("--bracket-w-mm", flag_value(args, i, "--bracket-w-mm")?)?;
+                if !(5.0..=60.0).contains(&w) {
+                    return Err(format!(
+                        "--bracket-w-mm {w} outside the plausible casing range [5, 60] mm"
+                    ));
+                }
+                bracket_w_mm = Some(w);
+            }
             "--csv" => {
                 i += 1;
                 csv_path = Some(flag_value(args, i, "--csv")?.to_string());
@@ -192,6 +207,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         refine,
         do_static,
         shell_shift_mm,
+        bracket_w_mm,
         csv_path,
         static_csv_path,
     })
@@ -474,7 +490,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or("bananas.json");
     let banana_artifact = decode_boozer_surface_json(&banana_text, banana_name)
         .map_err(|e| format!("decode bananas '{}': {e}", cli.banana_path))?;
-    let params = banana_artifact.to_params();
+    let mut params = banana_artifact.to_params();
+    if let Some(w) = cli.bracket_w_mm {
+        params.bracket_w_mm = w;
+    }
     let banana: Vec<Coil> = banana_artifact.to_coil_set().iter().cloned().collect();
 
     // Umbilic pair (each ships its own design frame).
