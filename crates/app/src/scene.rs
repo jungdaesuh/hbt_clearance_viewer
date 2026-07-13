@@ -159,25 +159,22 @@ fn spawn_machine_when_loaded(
     if machine.spawned {
         return;
     }
-    // Wait for the GLB *and its sub-assets* (meshes) to finish loading before the
-    // one-shot spawn: the vessel/shell harvest below reads the mesh CPU data out of
-    // `Assets<Mesh>` directly, and the `spawned` latch means a too-early read never
-    // retries — which would leave `MachineMeshes` empty (no interference).
-    if !asset_server.is_loaded_with_dependencies(&machine.assembly)
-        || !asset_server.is_loaded_with_dependencies(&machine.bananas)
-        || !asset_server.is_loaded_with_dependencies(&machine.generated)
+    // Wait for each GLB to *settle* — loaded with sub-assets (meshes), or confirmed
+    // absent — before the one-shot spawn: the vessel/shell harvest below reads mesh
+    // CPU data out of `Assets<Mesh>` directly, and the `spawned` latch means a
+    // too-early read never retries. `hbt_assembly.glb` is proprietary CAD staged
+    // outside the repo (see `build.rs`) and is legitimately missing on some builds;
+    // a `Failed` load must still let the banana coils spawn, not block forever
+    // waiting for an asset that will never arrive.
+    if !gltf_settled(&asset_server, &machine.assembly)
+        || !gltf_settled(&asset_server, &machine.bananas)
+        || !gltf_settled(&asset_server, &machine.generated)
     {
         return;
     }
-    let Some(assembly) = assets.gltfs.get(&machine.assembly) else {
-        return;
-    };
-    let Some(bananas) = assets.gltfs.get(&machine.bananas) else {
-        return;
-    };
-    let Some(generated) = assets.gltfs.get(&machine.generated) else {
-        return;
-    };
+    let assembly = assets.gltfs.get(&machine.assembly);
+    let bananas = assets.gltfs.get(&machine.bananas);
+    let generated = assets.gltfs.get(&machine.generated);
     let Ok(root) = roots.single() else {
         return;
     };
@@ -188,33 +185,45 @@ fn spawn_machine_when_loaded(
     // centerline→surface deviation, not for hardware interference.
     let mut harvested = MeshHarvest::default();
 
-    let assembly_nodes = spawn_gltf_nodes(
-        &mut commands,
-        assembly,
-        &assets,
-        &mut render_assets,
-        root,
-        HarvestKind::Assembly,
-        &mut harvested,
-    );
-    let cad_nodes = spawn_gltf_nodes(
-        &mut commands,
-        bananas,
-        &assets,
-        &mut render_assets,
-        root,
-        HarvestKind::CadBananas,
-        &mut harvested,
-    );
-    let generated_nodes = spawn_gltf_nodes(
-        &mut commands,
-        generated,
-        &assets,
-        &mut render_assets,
-        root,
-        HarvestKind::Generated,
-        &mut harvested,
-    );
+    let assembly_nodes = assembly
+        .map(|assembly| {
+            spawn_gltf_nodes(
+                &mut commands,
+                assembly,
+                &assets,
+                &mut render_assets,
+                root,
+                HarvestKind::Assembly,
+                &mut harvested,
+            )
+        })
+        .unwrap_or(0);
+    let cad_nodes = bananas
+        .map(|bananas| {
+            spawn_gltf_nodes(
+                &mut commands,
+                bananas,
+                &assets,
+                &mut render_assets,
+                root,
+                HarvestKind::CadBananas,
+                &mut harvested,
+            )
+        })
+        .unwrap_or(0);
+    let generated_nodes = generated
+        .map(|generated| {
+            spawn_gltf_nodes(
+                &mut commands,
+                generated,
+                &assets,
+                &mut render_assets,
+                root,
+                HarvestKind::Generated,
+                &mut harvested,
+            )
+        })
+        .unwrap_or(0);
 
     let MeshHarvest {
         cad_coils,
@@ -247,6 +256,14 @@ fn spawn_machine_when_loaded(
         machine_meshes.ready(),
         machine_meshes.cad_coils.len()
     );
+}
+
+/// Whether a GLB handle has settled: loaded with its sub-asset dependencies, or
+/// confirmed absent (load failed). A handle still `Loading`/`NotLoaded` has not
+/// settled and must keep [`spawn_machine_when_loaded`] waiting.
+fn gltf_settled(asset_server: &AssetServer, handle: &Handle<Gltf>) -> bool {
+    asset_server.is_loaded_with_dependencies(handle)
+        || matches!(asset_server.load_state(handle), bevy::asset::LoadState::Failed(_))
 }
 
 fn spawn_gltf_nodes(
