@@ -15,8 +15,10 @@
     Prerequisites (see docs/windows_packaging.md):
       * Rust MSVC toolchain  (rustup default stable-msvc)
       * Visual Studio Build Tools with the C++ workload
-      * The machine mesh `hbt_assembly.glb` one level ABOVE the repo, so
-        crates/app/build.rs can stage it (the build panics without it).
+      * None — the machine mesh `crates/app/assets/hbt_assembly.glb` is
+        committed to the repo. (If you have the parent monorepo's CAD tree
+        checked out and just edited that mesh, crates/app/build.rs refreshes
+        the committed copy from it automatically.)
       * Optional: Inno Setup 6 for the installer.
 
 .PARAMETER Installer

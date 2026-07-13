@@ -55,11 +55,13 @@ Two ways out:
    Individual components → "MSVC v143 ... ARM64 build tools") and build native
    ARM64 with `-Arch arm64`. Faster to run on ARM hardware, but ARM64-only.
 
-## Supply the machine mesh
+## Machine mesh
 
-`crates/app/build.rs` stages the 9 MB `hbt_assembly.glb` (git-ignored) from
-**one level above the repo**: `..\hbt_assembly.glb` relative to the repo root.
-The build **panics** if that file is missing — put it there before building.
+`crates/app/assets/hbt_assembly.glb` is committed to the repo, so there is
+nothing to supply before building. If you have the parent monorepo's CAD tree
+checked out (`..\hbt_assembly.glb` relative to the repo root) and just edited
+that mesh, `crates/app/build.rs` refreshes the committed copy from it
+automatically when it is newer.
 
 ## Build the installer / ZIP
 
