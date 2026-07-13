@@ -1,7 +1,10 @@
-//! Stages the machine GLB into this crate's `assets/` (where Bevy's AssetServer
-//! looks) from its single source of truth, the committed
-//! `CAD/banana_coils/hbt_assembly.glb`. The bundled copy is a build artifact
-//! (git-ignored), so the 9 MB mesh is never duplicated in version control.
+//! Refreshes this crate's committed `assets/hbt_assembly.glb` (where Bevy's
+//! AssetServer looks) from `CAD/banana_coils/hbt_assembly.glb`, the parent
+//! monorepo's canonical copy of the machine mesh, whenever that external source
+//! is present and newer. `assets/hbt_assembly.glb` is committed so every clone
+//! of this repo — including ones without the parent CAD tree checked out —
+//! already has a working copy; this staging step only matters to whoever has
+//! that tree and just edited the mesh.
 //!
 //! Copies only when the destination is missing or older than the source, so it
 //! costs nothing on incremental builds.
@@ -17,12 +20,10 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", source.display());
 
-    // The machine mesh lives outside the repo (it is proprietary CAD, staged here
-    // as a build artifact). When it is absent — e.g. a checkout without the CAD
-    // tree, or a build host that only needs to package the viewer — skip staging
-    // instead of failing the build: the AssetServer loads the mesh at runtime, so
-    // a missing copy just means the machine geometry is not shown. If a previously
-    // staged copy exists in assets/, it is left in place and used.
+    // The parent monorepo's copy of the mesh is only present on checkouts that
+    // include the wider CAD tree. When it is absent, skip the refresh instead of
+    // failing the build — the committed `assets/hbt_assembly.glb` is left in
+    // place and used as-is (see the module doc comment).
     let Ok(source) = source.canonicalize() else {
         println!(
             "cargo:warning=machine GLB source {} not found; building without the \
