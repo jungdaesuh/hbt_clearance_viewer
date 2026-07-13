@@ -26,9 +26,9 @@ fn main() {
     // place and used as-is (see the module doc comment).
     let Ok(source) = source.canonicalize() else {
         println!(
-            "cargo:warning=machine GLB source {} not found; building without the \
-             machine mesh (banana coils still render)",
-            source.display()
+            "cargo:warning=machine GLB source {} not found; using the committed {} as-is",
+            source.display(),
+            dest.display()
         );
         return;
     };
