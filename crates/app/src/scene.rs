@@ -38,7 +38,7 @@ use hbt_clearance_core::{
     HardwareSeverity, HardwareTarget, HardwareViolation, InterferenceReport, MachineShapes,
     HARDWARE_NEAR_MISS_MM,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
