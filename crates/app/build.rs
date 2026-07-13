@@ -17,9 +17,20 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", source.display());
 
-    let source = source
-        .canonicalize()
-        .unwrap_or_else(|e| panic!("machine GLB source {}: {e}", source.display()));
+    // The machine mesh lives outside the repo (it is proprietary CAD, staged here
+    // as a build artifact). When it is absent — e.g. a checkout without the CAD
+    // tree, or a build host that only needs to package the viewer — skip staging
+    // instead of failing the build: the AssetServer loads the mesh at runtime, so
+    // a missing copy just means the machine geometry is not shown. If a previously
+    // staged copy exists in assets/, it is left in place and used.
+    let Ok(source) = source.canonicalize() else {
+        println!(
+            "cargo:warning=machine GLB source {} not found; building without the \
+             machine mesh (banana coils still render)",
+            source.display()
+        );
+        return;
+    };
 
     let needs_copy = match (modified(&dest), modified(&source)) {
         (Some(d), Some(s)) => s > d,
