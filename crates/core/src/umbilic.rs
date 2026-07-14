@@ -28,15 +28,22 @@
 //!   the supplied `binormal` to ~1e-9 in practice, since the table satisfies
 //!   `binormal = tangent × normal`).
 //!
+//! A file may also carry one `#UMBILIC_SECTION` header line naming its own
+//! cross-section (`jacket_w_mm`, `jacket_d_mm`, `wire_layout`, `wire_count`), decoded
+//! into a [`UmbilicSection`] so each candidate sweeps its real jacket instead of a
+//! single hard-coded one. The jacket W×D is authoritative — it drives the clearance
+//! envelope — so a present-but-malformed section rejects the file; an absent section
+//! falls back to the legacy jacket in [`crate::geom`].
+//!
 //! The output is a viewer [`BoozerRenderArtifact`] with one frame-carrying coil, so
 //! umbilic coils ride the exact same ingest, accumulation, session-restore, and
-//! clearance paths as banana artifacts. The frame-carrying coil is the family tag:
-//! [`crate::geom::winding_pack_from_params_framed`] renders the umbilic jacket,
-//! trapezoid, and seven-filament pack, while
-//! [`crate::geom::u_channel_from_params_framed`] uses the matching umbilic jacket
-//! envelope for clearance.
+//! clearance paths as banana artifacts. The frame is the family tag:
+//! [`crate::geom::winding_pack_from_params_framed`] renders the section's jacket,
+//! wall-inset cavity, and `wire_count`-filament pack, while
+//! [`crate::geom::u_channel_from_params_framed`] uses the section's jacket W×D as the
+//! clearance envelope.
 
-use crate::geom::Frame;
+use crate::geom::{Frame, UmbilicSection, WireLayout};
 use crate::render_artifact::{
     BoozerRenderArtifact, BoozerRenderSource, RenderedCoil, ARTIFACT_TYPE, COORDINATE_FRAME,
     SCHEMA_VERSION,
@@ -72,6 +79,13 @@ pub enum UmbilicDecodeError {
     /// A row's tangent collapsed, or its normal was parallel to the tangent, so no
     /// orthonormal frame exists at that point. `line` is the 1-based source line.
     DegenerateFrame { line: usize },
+    /// A `#UMBILIC_SECTION` header line was present but could not be parsed into a
+    /// [`UmbilicSection`] (missing/duplicate key, non-numeric or non-positive
+    /// dimension, or an unknown `wire_layout`). `line` is the 1-based source line;
+    /// `detail` names the offending token or field. The section is authoritative
+    /// external input (it drives the clearance envelope), so a broken one rejects
+    /// the file rather than silently falling back to the legacy jacket.
+    MalformedSection { line: usize, detail: String },
 }
 
 impl fmt::Display for UmbilicDecodeError {
@@ -94,6 +108,10 @@ impl fmt::Display for UmbilicDecodeError {
                 "umbilic coil line {line}: degenerate frame (zero-length tangent or \
                  normal parallel to tangent)"
             ),
+            UmbilicDecodeError::MalformedSection { line, detail } => write!(
+                f,
+                "umbilic coil line {line}: malformed #UMBILIC_SECTION ({detail})"
+            ),
         }
     }
 }
@@ -115,13 +133,27 @@ pub fn decode_umbilic_coil_txt(
 ) -> Result<BoozerRenderArtifact, UmbilicDecodeError> {
     let mut points: Vec<Point> = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
+    let mut section: Option<UmbilicSection> = None;
 
     for (index, raw) in text.lines().enumerate() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
             continue;
         }
         let line_number = index + 1;
+        if let Some(rest) = section_line_body(line) {
+            if section.is_some() {
+                return Err(UmbilicDecodeError::MalformedSection {
+                    line: line_number,
+                    detail: "duplicate #UMBILIC_SECTION line".to_string(),
+                });
+            }
+            section = Some(parse_section(rest, line_number)?);
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
         let row = parse_row(line, line_number)?;
         points.push(row.position);
         frames.push(frame_from_supplied(&row, line_number)?);
@@ -161,6 +193,7 @@ pub fn decode_umbilic_coil_txt(
             current_a: None,
             points,
             frames: Some(frames),
+            section,
         }],
         generated_meshes: Vec::new(),
         flux_surfaces: Vec::new(),
@@ -230,6 +263,83 @@ fn normalize_or_degenerate(v: DVec3, line_number: usize) -> Result<DVec3, Umbili
         return Err(UmbilicDecodeError::DegenerateFrame { line: line_number });
     }
     Ok(v / len)
+}
+
+/// The `key=value …` body of a `#UMBILIC_SECTION` header line, or `None` if `line`
+/// is not one. The token must be followed by whitespace or end-of-line, so a longer
+/// `#UMBILIC_SECTIONX` comment is not mistaken for a section header.
+fn section_line_body(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("#UMBILIC_SECTION")?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+/// Parse a `#UMBILIC_SECTION` body (`key=value …`) into a [`UmbilicSection`].
+/// Recognises `jacket_w_mm` and `jacket_d_mm` (finite, positive, mm → m),
+/// `wire_layout` (`single_layer`/`two_layer`), and `wire_count` (≥ 1); all four are
+/// required. Any other key (e.g. `wire_count_provisional`) is ignored so the header
+/// can carry extra human context. `line` is the 1-based source line for errors.
+fn parse_section(body: &str, line: usize) -> Result<UmbilicSection, UmbilicDecodeError> {
+    let malformed = |detail: String| UmbilicDecodeError::MalformedSection { line, detail };
+
+    let mut jacket_w_mm: Option<f64> = None;
+    let mut jacket_d_mm: Option<f64> = None;
+    let mut wire_layout: Option<WireLayout> = None;
+    let mut wire_count: Option<usize> = None;
+
+    for token in body.split_whitespace() {
+        let (key, value) = token
+            .split_once('=')
+            .ok_or_else(|| malformed(format!("expected key=value, got '{token}'")))?;
+        match key {
+            "jacket_w_mm" => jacket_w_mm = Some(parse_positive_mm(key, value, line)?),
+            "jacket_d_mm" => jacket_d_mm = Some(parse_positive_mm(key, value, line)?),
+            "wire_layout" => {
+                wire_layout = Some(match value {
+                    "single_layer" => WireLayout::SingleLayer,
+                    "two_layer" => WireLayout::TwoLayer,
+                    other => return Err(malformed(format!("unknown wire_layout '{other}'"))),
+                });
+            }
+            "wire_count" => {
+                let count: usize = value
+                    .parse()
+                    .map_err(|_| malformed(format!("wire_count '{value}' is not an integer")))?;
+                if count == 0 {
+                    return Err(malformed("wire_count must be at least 1".to_string()));
+                }
+                wire_count = Some(count);
+            }
+            _ => {} // wire_count_provisional and any future context keys: ignored.
+        }
+    }
+
+    Ok(UmbilicSection {
+        jacket_w_m: jacket_w_mm.ok_or_else(|| malformed("missing jacket_w_mm".to_string()))?
+            / 1000.0,
+        jacket_d_m: jacket_d_mm.ok_or_else(|| malformed("missing jacket_d_mm".to_string()))?
+            / 1000.0,
+        wire_layout: wire_layout.ok_or_else(|| malformed("missing wire_layout".to_string()))?,
+        wire_count: wire_count.ok_or_else(|| malformed("missing wire_count".to_string()))?,
+    })
+}
+
+/// Parse a strictly-positive, finite millimetre dimension for `key`.
+fn parse_positive_mm(key: &str, value: &str, line: usize) -> Result<f64, UmbilicDecodeError> {
+    let mm: f64 = value.parse().map_err(|_| UmbilicDecodeError::MalformedSection {
+        line,
+        detail: format!("{key} '{value}' is not a number"),
+    })?;
+    if !(mm.is_finite() && mm > 0.0) {
+        return Err(UmbilicDecodeError::MalformedSection {
+            line,
+            detail: format!("{key} must be finite and positive, got '{value}'"),
+        });
+    }
+    Ok(mm)
 }
 
 /// A short, human-readable coil id from the source name: the stem's segment before
@@ -358,5 +468,66 @@ mod tests {
             decode_umbilic_coil_txt(table, "x.txt"),
             Err(UmbilicDecodeError::DegenerateFrame { line: 1 })
         );
+    }
+
+    /// A frame table that also carries a `#UMBILIC_SECTION` header — floor143's
+    /// audited jacket, including the ignorable `wire_count_provisional` context key.
+    const SECTION_TABLE: &str = "\
+# candidate=floor143 context line, ignored
+#UMBILIC_SECTION jacket_w_mm=24.0 jacket_d_mm=7.0 wire_layout=single_layer wire_count=5 wire_count_provisional=true
+# posx posy posz tanx tany tanz normx normy normz binormx binormy binormz
+1.0 0.0 0.0  0.0 1.0 0.0  1.0 0.0 0.0  0.0 0.0 1.0
+0.0 1.0 0.0  -1.0 0.0 0.0  0.0 1.0 0.0  0.0 0.0 1.0
+-1.0 0.0 0.0  0.0 -1.0 0.0  -1.0 0.0 0.0  0.0 0.0 1.0
+";
+
+    #[test]
+    fn decodes_umbilic_section_header_onto_the_coil() {
+        let artifact =
+            decode_umbilic_coil_txt(SECTION_TABLE, "floor143_coil1.txt").expect("decode");
+        let section = artifact.coils[0].section.expect("section header decoded");
+        assert!((section.jacket_w_m - 0.024).abs() < 1e-12, "24 mm width → metres");
+        assert!((section.jacket_d_m - 0.007).abs() < 1e-12, "7 mm depth → metres");
+        assert_eq!(section.wire_layout, WireLayout::SingleLayer);
+        assert_eq!(
+            section.wire_count, 5,
+            "wire_count read; wire_count_provisional key ignored"
+        );
+    }
+
+    #[test]
+    fn absent_section_leaves_the_coil_without_one() {
+        // No `#UMBILIC_SECTION` line → `None`, so downstream uses the legacy jacket.
+        let artifact = decode_umbilic_coil_txt(SQUARE_TABLE, "coil1.txt").expect("decode");
+        assert_eq!(artifact.coils[0].section, None);
+    }
+
+    #[test]
+    fn rejects_unknown_wire_layout() {
+        let table = "\
+#UMBILIC_SECTION jacket_w_mm=24.0 jacket_d_mm=7.0 wire_layout=spiral wire_count=5
+1.0 0.0 0.0  0.0 1.0 0.0  1.0 0.0 0.0  0.0 0.0 1.0
+0.0 1.0 0.0  -1.0 0.0 0.0  0.0 1.0 0.0  0.0 0.0 1.0
+-1.0 0.0 0.0  0.0 -1.0 0.0  -1.0 0.0 0.0  0.0 0.0 1.0
+";
+        assert!(matches!(
+            decode_umbilic_coil_txt(table, "x.txt"),
+            Err(UmbilicDecodeError::MalformedSection { line: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_section_missing_a_required_key() {
+        // jacket_d_mm omitted — a present section must be complete, not half-applied.
+        let table = "\
+#UMBILIC_SECTION jacket_w_mm=24.0 wire_layout=single_layer wire_count=5
+1.0 0.0 0.0  0.0 1.0 0.0  1.0 0.0 0.0  0.0 0.0 1.0
+0.0 1.0 0.0  -1.0 0.0 0.0  0.0 1.0 0.0  0.0 0.0 1.0
+-1.0 0.0 0.0  0.0 -1.0 0.0  -1.0 0.0 0.0  0.0 0.0 1.0
+";
+        assert!(matches!(
+            decode_umbilic_coil_txt(table, "x.txt"),
+            Err(UmbilicDecodeError::MalformedSection { .. })
+        ));
     }
 }

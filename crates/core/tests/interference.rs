@@ -79,6 +79,7 @@ fn coil_family_uses_supplied_frames_as_the_ssot() {
         id: "txt1:coil1".to_string(),
         points: banana.points.clone(),
         frames: Some(unit_frames(banana.points.len())),
+        section: None,
     };
 
     assert!(!banana.is_umbilic());
@@ -150,6 +151,7 @@ fn coil_pair_contacts_matches_interference_coil_coil_branch() {
             id: "txt1:coil1".to_string(),
             points: vec![[1.3, 0.4, 0.5], [1.4, 0.4, 0.5], [1.5, 0.4, 0.5]],
             frames: Some(unit_frames(3)),
+            section: None,
         },
     ]);
     let params = Params::default();
@@ -621,6 +623,7 @@ mod contact_region_probe {
             id: "json1:near".to_string(),
             points: vec![[1.4, 0.5, 0.5], [1.5, 0.5, 0.5], [1.6, 0.5, 0.5]],
             frames: None,
+            section: None,
         }]);
         let hardware = vec![HardwareTarget::new(
             "cube",
@@ -1194,6 +1197,7 @@ mod machine_report_probe {
             id: "json1:lonely".to_string(),
             points: vec![[0.9, 0.5, 0.5], [1.0, 0.5, 0.5], [1.1, 0.5, 0.5]],
             frames: None,
+            section: None,
         }]);
         // Vessel ~14 m out on +x (beyond the margin); shell adjacent (within).
         let vessel = cube([15.0, 0.0, 0.0], 1.0);
@@ -1747,6 +1751,7 @@ fn cad_deviation_fails_closed_on_missing_assigned_surface() {
         id: "2".to_string(),
         points: vec![[0.5, 0.5, 0.5]],
         frames: None,
+        section: None,
     }]);
     let cad = vec![("banana_coil_1".to_string(), cube([0.0, 0.0, 0.0], 1.0))];
 
@@ -1766,6 +1771,7 @@ fn cad_deviation_accepts_boozer_sidecar_banana_ids() {
         id: "banana_001".to_string(),
         points: vec![[0.5, 0.5, 0.0]],
         frames: None,
+        section: None,
     }]);
     let cad = vec![("banana_coil_1".to_string(), cube([0.0, 0.0, 0.0], 1.0))];
 
@@ -1784,6 +1790,7 @@ fn cad_deviation_accepts_prefixed_viewer_banana_ids() {
         id: "json1:banana_001".to_string(),
         points: vec![[0.5, 0.5, 0.0]],
         frames: None,
+        section: None,
     }]);
     let cad = vec![("banana_coil_1".to_string(), cube([0.0, 0.0, 0.0], 1.0))];
 

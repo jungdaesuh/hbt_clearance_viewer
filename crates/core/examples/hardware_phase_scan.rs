@@ -115,6 +115,7 @@ fn rotate_about_z(coils: &CoilSet, phi: f64) -> CoilSet {
                     .iter()
                     .map(|&point| rotate_vector_about_z(point, sin, cos))
                     .collect(),
+                section: coil.section,
             })
             .collect(),
     )
@@ -164,6 +165,7 @@ mod tests {
                 radial: [0.0, 1.0, 0.0],
                 tangential: [0.0, 0.0, 1.0],
             }]),
+            section: None,
         };
         let rotated = rotate_about_z(
             &CoilSet::from_coils(vec![coil]),

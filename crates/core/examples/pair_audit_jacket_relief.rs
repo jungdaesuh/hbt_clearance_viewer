@@ -123,7 +123,12 @@ fn clock_umbilic(coil: &Coil, deg: f64) -> Coil {
             })
             .collect()
     });
-    Coil { id: coil.id.clone(), points, frames }
+    Coil {
+        id: coil.id.clone(),
+        points,
+        frames,
+        section: coil.section,
+    }
 }
 
 #[derive(Clone, Copy)]

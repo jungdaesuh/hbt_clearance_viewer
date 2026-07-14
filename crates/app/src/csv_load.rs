@@ -1748,6 +1748,56 @@ mod tests {
         std::fs::remove_file(txt_path).expect("temporary umbilic fixture should be removable");
     }
 
+    /// The self-describing umbilic format — a multi-comment preamble plus a
+    /// `#UMBILIC_SECTION` header, as the real candidate files ship — must both route
+    /// through `is_umbilic_frame_table` and carry its decoded cross-section all the way
+    /// into the `Coils` resource. Guards the per-coil-section path end to end (the
+    /// older fixture above only covers the single-line header without a section).
+    #[test]
+    fn dropped_self_describing_umbilic_txt_carries_its_section() {
+        const UMBILIC_TXT: &str = "\
+# Umbilic coil — SELF-DESCRIBING geometry (HBT-EP)
+# frame columns (metres): posx posy posz  tanx tany tanz  normx normy normz  binormx binormy binormz
+#UMBILIC_SECTION jacket_w_mm=24.0 jacket_d_mm=7.0 wire_layout=single_layer wire_count=5 wire_count_provisional=true
+# posx posy posz tanx tany tanz normx normy normz binormx binormy binormz
+1.0 0.0 0.0  0.0 1.0 0.0  1.0 0.0 0.0  0.0 0.0 1.0
+0.0 1.0 0.0  -1.0 0.0 0.0  0.0 1.0 0.0  0.0 0.0 1.0
+-1.0 0.0 0.0  0.0 -1.0 0.0  -1.0 0.0 0.0  0.0 0.0 1.0
+0.0 -1.0 0.0  1.0 0.0 0.0  0.0 -1.0 0.0  0.0 0.0 1.0
+";
+        let txt_path = write_temp_umbilic_txt(UMBILIC_TXT);
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: txt_path.clone(),
+        });
+        app.update();
+
+        // Loaded at all ⇒ the multi-comment header routed through is_umbilic_frame_table
+        // (the column-naming comment sits on line 2, not line 1).
+        let coils = &app.world().resource::<Coils>().0;
+        assert_eq!(
+            coils.len(),
+            1,
+            "a self-describing umbilic .txt routes to the umbilic loader"
+        );
+        let coil = coils.iter().next().expect("one umbilic coil loaded");
+        let section = coil
+            .section
+            .expect("the #UMBILIC_SECTION survives ingest into the Coils resource");
+        assert!((section.jacket_w_m - 0.024).abs() < 1e-12, "24 mm jacket width");
+        assert!((section.jacket_d_m - 0.007).abs() < 1e-12, "7 mm jacket depth");
+        assert_eq!(
+            section.wire_layout,
+            hbt_clearance_core::WireLayout::SingleLayer
+        );
+        assert_eq!(section.wire_count, 5);
+
+        std::fs::remove_file(txt_path).expect("temporary umbilic fixture should be removable");
+    }
+
     #[test]
     fn dropped_raw_simsopt_json_loads_viewer_sidecar() {
         let raw_path = write_temp_design(
