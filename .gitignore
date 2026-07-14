@@ -9,3 +9,7 @@ __pycache__/
 # scratch output from regen/export runs, not tracked source.
 /tools/hardware_keepout_regen_*.json
 /[0-9]*.[0-9]*/
+
+# Working design docs and implementation plans — kept local-only, not published.
+/docs/
+/IMPLEMENTATION_PLAN.md
