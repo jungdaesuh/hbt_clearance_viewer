@@ -77,13 +77,17 @@ const UMBILIC_JACKET_DEPTH_M: f64 = 0.640 * INCH_M;
 const U_CHANNEL_WALL_M: f64 = 0.003;
 const HALF_W: f64 = UMBILIC_JACKET_WIDTH_M / 2.0;
 const HALF_D: f64 = UMBILIC_JACKET_DEPTH_M / 2.0;
-/// Floor on the recessed half-depth (m): keep ≥ wall so a recessed U-channel stays a
-/// valid closed jacket (cavity floor `-h+t` below the rim). Applied as
-/// `.max(MIN_HALF_D_M.min(half_d))` in `umbilic_relief_mesh`, so it never exceeds the
-/// coil's own half-depth: it bites only on an actual recess (δ>0) and leaves the δ=0
-/// baseline exactly equal to the section half-depth, reproducing the unfloored engine
-/// envelope even for a jacket shallower than 3.5 mm.
-const MIN_HALF_D_M: f64 = 0.0035;
+/// Smallest half-extent (m) a recessed U-channel face may keep while still bounding a
+/// valid closed jacket: at least a wall's thickness must remain or the cavity inverts.
+/// Shared by the depth and width relief floors and applied as
+/// `.max(MIN_RECESS_HALF_M.min(half))`, so relief is bounded by jacket validity rather
+/// than a legacy-jacket-specific constant, and the floor never lifts the δ=0 baseline
+/// above the coil's own half-extent. This lets a shallow section — e.g. floor143's
+/// 7 mm depth (half 3.5 mm) — recess down to the wall limit instead of clamping to its
+/// baseline; a jacket already at the wall limit simply cannot be recessed. (The old
+/// 3.5 mm depth floor was tuned to the legacy 8.1 mm half-depth and equalled floor143's
+/// entire half-depth, silently zeroing its depth relief.)
+const MIN_RECESS_HALF_M: f64 = U_CHANNEL_WALL_M + 1e-4;
 
 /// Large near-threshold so every static target reports its true gap (mirrors
 /// pair_audit_batch).
@@ -242,7 +246,7 @@ fn umbilic_relief_mesh(coil: &Coil, delta_m: &[f64], face: Face, kind: Kind) -> 
         // above the section dimension — the δ=0 mesh then reproduces the unfloored
         // engine envelope exactly even for a jacket shallower than the raw floor.
         let (negative_h, positive_h) = if matches!(kind, Kind::Depth | Kind::Both) {
-            let depth_floor = MIN_HALF_D_M.min(half_d);
+            let depth_floor = MIN_RECESS_HALF_M.min(half_d);
             match face {
                 Face::Symmetric => {
                     let h = (half_d - delta / 2.0).max(depth_floor);
@@ -265,7 +269,7 @@ fn umbilic_relief_mesh(coil: &Coil, delta_m: &[f64], face: Face, kind: Kind) -> 
         };
         // Tangential (width) halves: shaved symmetrically when kind touches width.
         let (neg_w, pos_w) = if matches!(kind, Kind::Width | Kind::Both) {
-            let width_floor = (U_CHANNEL_WALL_M + 1e-4).min(half_w);
+            let width_floor = MIN_RECESS_HALF_M.min(half_w);
             let w = (half_w - delta / 2.0).max(width_floor);
             (w, w)
         } else {
@@ -891,9 +895,9 @@ mod tests {
 
     #[test]
     fn delta_zero_gate_holds_for_section_shallower_than_the_depth_floor() {
-        // A 6 mm jacket → half_d = 0.003 m, below MIN_HALF_D_M = 0.0035. The recess
-        // floor must not lift the δ=0 baseline above the section depth, or the audit
-        // would silently measure against a deeper jacket than the engine builds.
+        // A 6 mm jacket → half_d = 0.003 m, below MIN_RECESS_HALF_M = 0.0031. The
+        // recess floor must not lift the δ=0 baseline above the section depth, or the
+        // audit would silently measure against a deeper jacket than the engine builds.
         let mut coil = floor143_coil();
         coil.section = Some(UmbilicSection {
             jacket_w_m: 0.024,
@@ -909,7 +913,27 @@ mod tests {
 
         assert_eq!(
             relief.positions, engine.positions,
-            "δ=0 gate must hold even when the section is shallower than MIN_HALF_D_M"
+            "δ=0 gate must hold even when the section is shallower than MIN_RECESS_HALF_M"
+        );
+    }
+
+    #[test]
+    fn depth_relief_actually_recesses_the_floor143_section() {
+        // Regression for the P1: floor143's half-depth (3.5 mm) sits above the wall
+        // limit (3.1 mm), so a small δ must genuinely recess the inboard face — not be
+        // clamped straight back to the baseline. With the old legacy-tuned floor
+        // (3.5 mm == half_d) every δ produced the δ=0 mesh, so this assert_ne failed.
+        let coil = floor143_coil();
+        let zero = vec![0.0; coil.points.len()];
+        // 0.2 mm recess, inside the 0.4 mm inboard headroom (3.5 → 3.1 mm).
+        let recessed = vec![0.0002; coil.points.len()];
+
+        let base = umbilic_relief_mesh(&coil, &zero, Face::Inboard, Kind::Depth);
+        let shaved = umbilic_relief_mesh(&coil, &recessed, Face::Inboard, Kind::Depth);
+
+        assert_ne!(
+            base.positions, shaved.positions,
+            "depth relief must change the floor143 mesh, not be clamped to baseline"
         );
     }
 }
