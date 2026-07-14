@@ -1,4 +1,4 @@
-use crate::geom::Frame;
+use crate::geom::{Frame, UmbilicSection};
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 use std::fmt;
@@ -24,6 +24,13 @@ pub struct Coil {
     pub id: String,
     pub points: Vec<Point>,
     pub frames: Option<Vec<Frame>>,
+    /// The umbilic cross-section swept along this coil, decoded from its file's
+    /// `#UMBILIC_SECTION` header. `Some` only for umbilic coils that carry one;
+    /// `None` for banana coils and for umbilic coils whose file predates the header
+    /// (those fall back to the legacy jacket in [`crate::geom`]). Independent of the
+    /// [`Coil::frames`] family tag: an umbilic coil always has `frames`, but may or
+    /// may not carry an explicit `section`.
+    pub section: Option<UmbilicSection>,
 }
 
 /// Coil source family for selection and coil↔coil classification.
@@ -70,6 +77,7 @@ impl Coil {
             id,
             points,
             frames: None,
+            section: None,
         }
     }
 

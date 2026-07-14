@@ -515,6 +515,7 @@ impl LoadedJsonDesigns {
                     id: scene_coil_id(design.id, &coil.id),
                     points: coil.points.clone(),
                     frames: coil.frames.clone(),
+                    section: coil.section,
                 })
             })
             .collect();
@@ -1196,6 +1197,7 @@ mod tests {
                 id: coil_id.to_string(),
                 points: vec![[0.0, 0.0, 0.0]],
                 frames: None,
+                section: None,
             }])
         };
         let mut designs = LoadedJsonDesigns::default();
@@ -1255,6 +1257,7 @@ mod tests {
                 id: coil_id.to_string(),
                 points: vec![[0.0, 0.0, 0.0]],
                 frames: None,
+                section: None,
             }])
         };
         let mut designs = LoadedJsonDesigns::default();

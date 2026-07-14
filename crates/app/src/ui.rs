@@ -6640,6 +6640,7 @@ mod tests {
                 id: "PF1".to_string(),
                 points: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 frames: None,
+                section: None,
             }]);
         app.update();
 
