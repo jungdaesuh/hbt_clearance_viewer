@@ -12,7 +12,7 @@ use hbt_clearance_core::{
     frames, tube, u_channel, u_channel_from_params, u_channel_from_params_framed,
     u_channel_inboard_relief, u_channel_inboard_relief_from_params_framed, winding_pack,
     winding_pack_from_params, winding_pack_from_params_framed, wrapped_grid_mesh, Coil, CoilSet,
-    Frame, Mesh, Params,
+    Frame, Mesh, Params, UmbilicSection, WireLayout,
 };
 use serde::Deserialize;
 
@@ -392,6 +392,7 @@ fn umbilic_unit_frame_coil() -> Coil {
         frames: Some(vec![frame; points.len()]),
         id: "umbilic_test".to_string(),
         points,
+        section: None,
     }
 }
 
@@ -482,6 +483,54 @@ fn umbilic_relief_probe_preserves_jacket_width_and_supplied_frame() {
         (max_abs_x(&mesh) - UMBILIC_JACKET_HALF_WIDTH_M).abs() < 1e-6,
         "report-only relief probes must keep umbilic coils at the supplied-frame \
          jacket width instead of falling back to the banana winding-axis channel"
+    );
+}
+
+/// [`umbilic_unit_frame_coil`] carrying an explicit file-supplied cross-section.
+fn umbilic_coil_with_section(section: UmbilicSection) -> Coil {
+    Coil {
+        section: Some(section),
+        ..umbilic_unit_frame_coil()
+    }
+}
+
+#[test]
+fn supplied_section_drives_the_swept_envelope_not_the_legacy_jacket() {
+    // floor143's audited jacket: 24 × 7 mm, five strands single-layer — the case
+    // that motivated per-coil sections (its 7 mm depth is <½ the legacy 16.256 mm).
+    let section = UmbilicSection {
+        jacket_w_m: 0.024,
+        jacket_d_m: 0.007,
+        wire_layout: WireLayout::SingleLayer,
+        wire_count: 5,
+    };
+    let coil = umbilic_coil_with_section(section);
+    let params = Params::default();
+
+    // This coil's frame puts tangential on x and radial on y, so the swept mesh's
+    // x-extent is the jacket half-width and its y-extent the jacket half-depth.
+    let clearance = u_channel_from_params_framed(&coil, &params);
+    assert!(
+        (max_abs_x(&clearance) - 0.012).abs() < 1e-6,
+        "clearance envelope must sweep the section's 24 mm width (half 12 mm), not \
+         the legacy 27.58 mm jacket"
+    );
+    assert!(
+        (max_abs_axis(&clearance, 1) - 0.0035).abs() < 1e-6,
+        "clearance envelope must sweep the section's 7 mm depth (half 3.5 mm), not \
+         the legacy 16.256 mm jacket"
+    );
+
+    // The as-built pack tracks the same outer section, plus its five-filament bundle.
+    let pack = winding_pack_from_params_framed(&coil, &params);
+    assert!(
+        (max_abs_x(&pack) - 0.012).abs() < 1e-6,
+        "as-built pack outer width must match the section, not the legacy jacket"
+    );
+    assert_eq!(
+        connected_component_count(&pack),
+        2 + 5,
+        "as-built pack is the jacket, cavity wall, and five section filaments"
     );
 }
 

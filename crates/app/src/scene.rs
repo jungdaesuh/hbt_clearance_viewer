@@ -1380,6 +1380,7 @@ mod tests {
                 id: "umbilic_a".to_string(),
                 points,
                 frames: Some(vec![frame; 3]),
+                section: None,
             },
         ]);
 
@@ -1426,6 +1427,7 @@ mod tests {
             id: "banana_001".to_string(),
             points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
             frames: None,
+            section: None,
         }]));
 
         let mut app = App::new();
@@ -1498,6 +1500,7 @@ mod tests {
             id: "banana_001".to_string(),
             points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
             frames: None,
+            section: None,
         }]));
 
         let mut app = App::new();
@@ -1768,6 +1771,7 @@ mod tests {
             id: "banana_001".to_string(),
             points: vec![[0.5, 0.5, 0.0], [0.55, 0.5, 0.0], [0.6, 0.5, 0.0]],
             frames: None,
+            section: None,
         }]);
         let params = Params::default();
         let clearance = compute(&coils, &params);
@@ -1877,6 +1881,7 @@ mod tests {
             id: "banana_001".to_string(),
             points: vec![[0.5, 0.5, 0.0], [0.55, 0.5, 0.0], [0.6, 0.5, 0.0]],
             frames: None,
+            section: None,
         }]);
 
         let mut app = App::new();
@@ -2013,6 +2018,7 @@ mod tests {
             id: "json1:banana_001".to_string(),
             points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
             frames: None,
+            section: None,
         }]));
 
         assert_eq!(
@@ -2024,6 +2030,7 @@ mod tests {
             id: "json2:banana_001".to_string(),
             points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
             frames: None,
+            section: None,
         }]));
         assert_eq!(
             target_severity(&hardware, &visible, "vessel"),
@@ -2056,6 +2063,7 @@ mod tests {
             id: "json1:banana_001".to_string(),
             points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
             frames: None,
+            section: None,
         }]));
 
         let hit = HardwareContacts(Some(vec![HardwareViolation {

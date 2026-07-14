@@ -466,6 +466,7 @@ mod tests {
                 id: id.to_string(),
                 frames: Some(frames(points.len())),
                 points,
+                section: None,
             },
         }
     }

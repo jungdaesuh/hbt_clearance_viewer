@@ -401,6 +401,7 @@ mod tests {
                     points.len()
                 ]),
                 points,
+                section: None,
             },
         }
     }

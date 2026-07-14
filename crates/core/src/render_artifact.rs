@@ -8,7 +8,7 @@
 //! metre-frame centerlines, optional display meshes, optional flux-surface
 //! meshes, and source provenance.
 
-use crate::{Coil, CoilSet, Frame, Mesh, Params, Point};
+use crate::{Coil, CoilSet, Frame, Mesh, Params, Point, UmbilicSection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -57,6 +57,7 @@ impl BoozerRenderArtifact {
                     id: coil.id.clone(),
                     points: coil.points.clone(),
                     frames: coil.frames.clone(),
+                    section: coil.section,
                 })
                 .collect(),
         )
@@ -139,12 +140,12 @@ pub struct RenderHardwareContract {
 
 /// One rendered coil centerline.
 ///
-/// `frames` carries an optional per-point design frame (umbilic coils ship one;
-/// banana Boozer coils do not). It is in-memory only — `#[serde(skip)]` — because
-/// the viewer JSON artifact never encodes frames: banana artifacts have none, and
-/// umbilic artifacts are decoded in-process from the source `.txt` (and on session
-/// restore re-decoded from that same source), so a frame never needs to round-trip
-/// through this struct's JSON form.
+/// `frames` and `section` carry an umbilic coil's supplied design data (a per-point
+/// frame and its cross-section); banana Boozer coils have neither. Both are in-memory
+/// only — `#[serde(skip)]` — because the viewer JSON artifact never encodes them:
+/// banana artifacts have none, and umbilic artifacts are decoded in-process from the
+/// source `.txt` (and on session restore re-decoded from that same source), so
+/// neither needs to round-trip through this struct's JSON form.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RenderedCoil {
     pub id: String,
@@ -153,6 +154,8 @@ pub struct RenderedCoil {
     pub points: Vec<Point>,
     #[serde(skip)]
     pub frames: Option<Vec<Frame>>,
+    #[serde(skip)]
+    pub section: Option<UmbilicSection>,
 }
 
 /// Optional precomputed display mesh, already in the viewer frame/units.

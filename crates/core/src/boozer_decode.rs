@@ -292,6 +292,7 @@ impl<'a> Graph<'a> {
             current_a: Some(self.coil_current(coil)?),
             points: self.curve_gamma(curve, memo)?,
             frames: None,
+            section: None,
         })
     }
 

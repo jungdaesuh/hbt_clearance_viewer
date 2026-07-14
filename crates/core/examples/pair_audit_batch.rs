@@ -281,6 +281,7 @@ fn clock_umbilic(coil: &Coil, deg: f64) -> Coil {
         id: coil.id.clone(),
         points,
         frames,
+        section: coil.section,
     }
 }
 

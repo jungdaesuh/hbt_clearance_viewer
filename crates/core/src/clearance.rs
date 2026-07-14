@@ -203,6 +203,7 @@ mod tests {
             id: "solo".to_string(),
             points: vec![[0.976, 0.0, 0.0], [0.0, 0.976, 0.0]],
             frames: None,
+            section: None,
         }]);
         let report = compute(&coils, &Params::default());
 
