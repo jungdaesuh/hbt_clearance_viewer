@@ -29,6 +29,13 @@
 //! ## CLI
 //!   pair_audit_batch <bananas.boozer.json> <umbilic1.txt> <umbilic2.txt>
 //!       [--rotate-z-deg D]              single rotation of the umbilic pair (default 0)
+//!       [--cage-clock-deg D]            single rigid rotation of the banana cage about
+//!                                       the machine z-axis (default 0; |D| <= 360). The
+//!                                       banana array is not yet installed hardware, so its
+//!                                       toroidal clock is a free design parameter — this
+//!                                       rotates ONLY the banana coils (not the umbilic pair,
+//!                                       not the static hardware), mirroring --rotate-z-deg's
+//!                                       rigid rotation but on the other family.
 //!       [--sweep START:STOP:STEP]       sweep the umbilic clocking (deg, inclusive)
 //!       [--static-every-deg G]          compute umbilic statics only at multiples of G
 //!                                       (default 1.0 in sweep mode; every angle otherwise)
@@ -97,6 +104,7 @@ struct Cli {
     umbilic1_path: String,
     umbilic2_path: String,
     rotate_deg: f64,
+    cage_clock_deg: f64,
     sweep: Option<Sweep>,
     static_every_deg: Option<f64>,
     refine: bool,
@@ -132,6 +140,7 @@ impl Sweep {
 fn parse_cli(args: &[String]) -> Result<Cli, String> {
     let mut positional = Vec::new();
     let mut rotate_deg = 0.0;
+    let mut cage_clock_deg = 0.0;
     let mut sweep = None;
     let mut static_every_deg = None;
     let mut refine = false;
@@ -150,6 +159,19 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "--rotate-z-deg" => {
                 i += 1;
                 rotate_deg = parse_f64("--rotate-z-deg", flag_value(args, i, "--rotate-z-deg")?)?;
+            }
+            "--cage-clock-deg" => {
+                i += 1;
+                let d = parse_f64(
+                    "--cage-clock-deg",
+                    flag_value(args, i, "--cage-clock-deg")?,
+                )?;
+                if d.abs() > 360.0 {
+                    return Err(format!(
+                        "--cage-clock-deg {d} outside the plausible clocking range [-360, 360]"
+                    ));
+                }
+                cage_clock_deg = d;
             }
             "--sweep" => {
                 i += 1;
@@ -233,6 +255,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         umbilic1_path: positional[1].clone(),
         umbilic2_path: positional[2].clone(),
         rotate_deg,
+        cage_clock_deg,
         sweep,
         static_every_deg,
         refine,
@@ -289,10 +312,14 @@ fn rotate_vec_z(v: [f64; 3], cos: f64, sin: f64) -> [f64; 3] {
     [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos, v[2]]
 }
 
-/// A rigidly z-clocked copy of an umbilic coil: centerline and every supplied
-/// design frame rotated by `deg` about the machine axis. A banana coil (no frame)
-/// would pass through unchanged, but only umbilic coils are ever clocked here.
-fn clock_umbilic(coil: &Coil, deg: f64) -> Coil {
+/// A rigidly z-clocked copy of a coil: centerline and every supplied design frame
+/// (if any) rotated by `deg` about the machine axis. Umbilic coils carry a design
+/// frame that rotates with the points; frame-less banana coils (`frames: None`)
+/// just get their centerline rotated — `coil_frames` re-derives their winding-axis
+/// frame from the rotated points downstream, so this is the single rotation
+/// primitive for clocking either family (`--rotate-z-deg` on the umbilic pair,
+/// `--cage-clock-deg` on the banana cage).
+fn clock_coil_z(coil: &Coil, deg: f64) -> Coil {
     let theta = deg.to_radians();
     let (sin, cos) = theta.sin_cos();
     let points = coil
@@ -469,24 +496,34 @@ struct Scene {
     /// Conducting-shell retraction applied to the static model, mm along each
     /// shell's nominal 45° outboard path (0 = as-installed).
     shell_shift_mm: f64,
+    /// Rigid rotation of the banana cage about the machine z-axis, degrees (0 =
+    /// as-generated). The banana array is not yet installed hardware, so this is
+    /// a free design parameter, independent of the umbilic pair's `--rotate-z-deg`
+    /// clocking. Applied once per run (not swept).
+    cage_clock_deg: f64,
 }
 
 impl Scene {
-    /// The full 12-coil set at clocking `deg`: the fixed bananas plus the two
-    /// z-clocked umbilic coils, in banana-then-umbilic order (so pair ids read
-    /// `banana_00k ⇄ coilN`).
+    /// The full 12-coil set at umbilic clocking `deg`: the cage-clocked bananas
+    /// plus the two z-clocked umbilic coils, in banana-then-umbilic order (so pair
+    /// ids read `banana_00k ⇄ coilN`).
     fn coil_set(&self, deg: f64) -> CoilSet {
-        let mut coils = self.banana.clone();
+        let mut coils: Vec<Coil> = self
+            .banana
+            .iter()
+            .map(|c| clock_coil_z(c, self.cage_clock_deg))
+            .collect();
         for coil in &self.umbilic {
-            coils.push(clock_umbilic(coil, deg));
+            coils.push(clock_coil_z(coil, deg));
         }
         CoilSet::from_coils(coils)
     }
 
     /// Just the two z-clocked umbilic coils — the set the static audit runs on
-    /// (the bananas are fixed, so their statics never change under clocking).
+    /// (the bananas are never part of the static picture, so their cage clock is
+    /// irrelevant here).
     fn umbilic_set(&self, deg: f64) -> CoilSet {
-        CoilSet::from_coils(self.umbilic.iter().map(|c| clock_umbilic(c, deg)).collect())
+        CoilSet::from_coils(self.umbilic.iter().map(|c| clock_coil_z(c, deg)).collect())
     }
 
     fn pairs(&self, deg: f64) -> Vec<PairContact> {
@@ -581,10 +618,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         families,
         shapes,
         shell_shift_mm: cli.shell_shift_mm,
+        cage_clock_deg: cli.cage_clock_deg,
     };
 
     eprintln!(
-        "loaded {} banana + {} umbilic = {} coils ({} pairs), bracket {:.4}×{:.4} mm{}, statics {}{}",
+        "loaded {} banana + {} umbilic = {} coils ({} pairs), bracket {:.4}×{:.4} mm{}, statics {}{}{}",
         scene.banana.len(),
         scene.umbilic.len(),
         scene.banana.len() + scene.umbilic.len(),
@@ -607,6 +645,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if scene.shapes.is_some() { "on" } else { "off" },
         if scene.shell_shift_mm != 0.0 {
             format!(" (shells +{:.2} mm outboard-45°)", scene.shell_shift_mm)
+        } else {
+            String::new()
+        },
+        if scene.cage_clock_deg != 0.0 {
+            format!(" (cage clock {:.4}°)", scene.cage_clock_deg)
         } else {
             String::new()
         },
