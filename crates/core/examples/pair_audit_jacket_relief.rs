@@ -9,7 +9,8 @@
 //! The binding umbilic⇄banana contacts sit where the umbilic belt arc is embedded
 //! in the banana band with the banana INBOARD (cylindrically inward) of the
 //! umbilic (coil1: banana R≈0.801 vs umb 0.819; U6 finding). The jacket dimension
-//! pointing at that banana is the 16.256 mm radial DEPTH. So relief = recess the
+//! pointing at that banana is the radial DEPTH (16.256 mm on the legacy jacket; each
+//! sectioned coil uses its own `jacket_d_mm`). So relief = recess the
 //! inboard radial face, the exact material-removal analog of the banana-side
 //! `geom::u_channel_inboard_relief` (which shaves the inboard half of the Type-KK
 //! channel). The centerline and every frame are untouched, so the filament field
@@ -17,9 +18,11 @@
 //!
 //! ## How it stays honest (δ=0 gate)
 //! The umbilic clearance envelope is rebuilt HERE, vertex-for-vertex as the engine
-//! builds it — `sweep_closed_profile(points, supplied_frames, profile(HALF_W,
-//! HALF_D, WALL))` with the same 8-vertex U-channel `profile_with_radial_halves`
-//! and the same signed-volume winding normalization (geom.rs) — then fed through
+//! builds it — `sweep_closed_profile(points, supplied_frames, profile(half_w,
+//! half_d, WALL))` at the coil's own section half-extents (legacy jacket when the
+//! file carries no `#UMBILIC_SECTION`), with the same 8-vertex U-channel
+//! `profile_with_radial_halves` and the same signed-volume winding normalization
+//! (geom.rs) — then fed through
 //! the public caller-supplied-envelope path (`coil_pair_contacts_with_coil_meshes`
 //! / `hardware_violations_with_coil_meshes`). At δ=0 the rebuilt mesh is identical
 //! to `u_channel_from_params_framed`'s umbilic envelope, so the audit reproduces
@@ -65,15 +68,21 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 
 // --- Umbilic jacket geometry, mirrored from geom.rs (single source there) -----
+// HALF_W/HALF_D are the *legacy* jacket, used only as the fallback when a coil file
+// carries no `#UMBILIC_SECTION`; a sectioned coil sweeps its own W×D (see
+// `umbilic_relief_mesh`), matching geom's `coil_outer_half_extents`.
 const INCH_M: f64 = 0.0254;
 const UMBILIC_JACKET_WIDTH_M: f64 = 1.086 * INCH_M;
 const UMBILIC_JACKET_DEPTH_M: f64 = 0.640 * INCH_M;
 const U_CHANNEL_WALL_M: f64 = 0.003;
 const HALF_W: f64 = UMBILIC_JACKET_WIDTH_M / 2.0;
 const HALF_D: f64 = UMBILIC_JACKET_DEPTH_M / 2.0;
-/// Floor on the recessed half-depth (m): keep ≥ wall so the U-channel profile stays
-/// a valid closed jacket (cavity floor `-h+t` must stay below the rim). 3.5 mm
-/// half-depth ≈ 7 mm depth is already past any δ the study reaches at HALF_D≈8.1 mm.
+/// Floor on the recessed half-depth (m): keep ≥ wall so a recessed U-channel stays a
+/// valid closed jacket (cavity floor `-h+t` below the rim). Applied as
+/// `.max(MIN_HALF_D_M.min(half_d))` in `umbilic_relief_mesh`, so it never exceeds the
+/// coil's own half-depth: it bites only on an actual recess (δ>0) and leaves the δ=0
+/// baseline exactly equal to the section half-depth, reproducing the unfloored engine
+/// envelope even for a jacket shallower than 3.5 mm.
 const MIN_HALF_D_M: f64 = 0.0035;
 
 /// Large near-threshold so every static target reports its true gap (mirrors
@@ -192,13 +201,21 @@ fn signed_volume_x6(positions: &[[f32; 3]], indices: &[u32]) -> f64 {
 
 /// Build the umbilic clearance envelope with a per-ring inboard-face recess,
 /// mirroring geom.rs::u_channel_with_frames + its inboard-relief profile exactly.
-/// `delta_m[i]` is the depth removed at ring `i`; the recessed face is the inboard
-/// one (chosen exactly as geom's `u_channel_inboard_relief_with_frames` does), or
-/// both faces by δ/2 under `Face::Symmetric`. `delta_m` all-zero reproduces the
-/// engine envelope vertex-for-vertex.
+/// The outer half-extents come from the coil's decoded `#UMBILIC_SECTION` (falling
+/// back to the legacy `HALF_W`/`HALF_D` jacket when absent), matching geom's
+/// `coil_outer_half_extents`, so a sectioned coil is audited against its real jacket
+/// and not the legacy one. `delta_m[i]` is the depth removed at ring `i`; the
+/// recessed face is the inboard one (chosen exactly as geom's
+/// `u_channel_inboard_relief_with_frames` does), or both faces by δ/2 under
+/// `Face::Symmetric`. `delta_m` all-zero reproduces the engine envelope
+/// (`u_channel_from_params_framed`) vertex-for-vertex.
 fn umbilic_relief_mesh(coil: &Coil, delta_m: &[f64], face: Face, kind: Kind) -> Mesh {
     let points = &coil.points;
     let frames = coil.frames.as_ref().expect("umbilic coil carries frames");
+    let (half_w, half_d) = coil
+        .section
+        .map(|s| (s.jacket_w_m / 2.0, s.jacket_d_m / 2.0))
+        .unwrap_or((HALF_W, HALF_D));
     let n = points.len();
     const M: usize = 8;
 
@@ -220,33 +237,39 @@ fn umbilic_relief_mesh(coil: &Coil, delta_m: &[f64], face: Face, kind: Kind) -> 
             continue;
         }
         // Radial (depth) halves: shaved only when kind touches depth.
+        // Recess floors are capped at the coil's own half-extent (`FLOOR.min(half)`)
+        // so they clamp only an actual recess (δ>0) and never lift the δ=0 baseline
+        // above the section dimension — the δ=0 mesh then reproduces the unfloored
+        // engine envelope exactly even for a jacket shallower than the raw floor.
         let (negative_h, positive_h) = if matches!(kind, Kind::Depth | Kind::Both) {
+            let depth_floor = MIN_HALF_D_M.min(half_d);
             match face {
                 Face::Symmetric => {
-                    let h = (HALF_D - delta / 2.0).max(MIN_HALF_D_M);
+                    let h = (half_d - delta / 2.0).max(depth_floor);
                     (h, h)
                 }
                 Face::Inboard => {
                     let cyl_out = nrm([p[0], p[1], 0.0]);
                     let neg_cyl_out = [-cyl_out[0], -cyl_out[1], -cyl_out[2]];
                     let positive_side_is_inboard = dot(rad, neg_cyl_out) >= 0.0;
-                    let recessed = (HALF_D - delta).max(MIN_HALF_D_M);
+                    let recessed = (half_d - delta).max(depth_floor);
                     if positive_side_is_inboard {
-                        (HALF_D, recessed)
+                        (half_d, recessed)
                     } else {
-                        (recessed, HALF_D)
+                        (recessed, half_d)
                     }
                 }
             }
         } else {
-            (HALF_D, HALF_D)
+            (half_d, half_d)
         };
         // Tangential (width) halves: shaved symmetrically when kind touches width.
         let (neg_w, pos_w) = if matches!(kind, Kind::Width | Kind::Both) {
-            let w = (HALF_W - delta / 2.0).max(U_CHANNEL_WALL_M + 1e-4);
+            let width_floor = (U_CHANNEL_WALL_M + 1e-4).min(half_w);
+            let w = (half_w - delta / 2.0).max(width_floor);
             (w, w)
         } else {
-            (HALF_W, HALF_W)
+            (half_w, half_w)
         };
         for (u, v) in profile_with_halves(neg_w, pos_w, negative_h, positive_h, U_CHANNEL_WALL_M) {
             let x = p[0] + u * tang[0] + v * rad[0];
@@ -806,5 +829,87 @@ impl CsvWriter {
             w.flush().map_err(|e| format!("flush '{path}': {e}"))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hbt_clearance_core::{UmbilicSection, WireLayout};
+
+    /// A tiny closed umbilic coil (unit square in z=0, outward-radial frames)
+    /// carrying floor143's audited 24 × 7 mm section — deliberately distinct from the
+    /// legacy 27.58 × 16.26 mm jacket, so the test pins the section as the envelope
+    /// source rather than the fallback constants.
+    fn floor143_coil() -> Coil {
+        Coil {
+            id: "coil1".to_string(),
+            points: vec![
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+            ],
+            frames: Some(vec![
+                Frame { tangent: [0.0, 1.0, 0.0], radial: [1.0, 0.0, 0.0], tangential: [0.0, 0.0, 1.0] },
+                Frame { tangent: [-1.0, 0.0, 0.0], radial: [0.0, 1.0, 0.0], tangential: [0.0, 0.0, 1.0] },
+                Frame { tangent: [0.0, -1.0, 0.0], radial: [-1.0, 0.0, 0.0], tangential: [0.0, 0.0, 1.0] },
+                Frame { tangent: [1.0, 0.0, 0.0], radial: [0.0, -1.0, 0.0], tangential: [0.0, 0.0, 1.0] },
+            ]),
+            section: Some(UmbilicSection {
+                jacket_w_m: 0.024,
+                jacket_d_m: 0.007,
+                wire_layout: WireLayout::SingleLayer,
+                wire_count: 5,
+            }),
+        }
+    }
+
+    #[test]
+    fn delta_zero_relief_mesh_matches_section_driven_engine_envelope() {
+        // The δ=0 honesty gate: at zero recess the locally-rebuilt relief mesh must
+        // equal the engine's umbilic envelope vertex-for-vertex. With a sectioned
+        // coil this holds only when the relief builder reads the section (24×7 mm),
+        // not the legacy jacket (27.58×16.26 mm) — the exact regression this guards.
+        // Fails before the fix (relief built the legacy jacket), passes after.
+        let coil = floor143_coil();
+        let params = Params::default();
+        let zero = vec![0.0; coil.points.len()];
+
+        let relief = umbilic_relief_mesh(&coil, &zero, Face::Inboard, Kind::Depth);
+        let engine = u_channel_from_params_framed(&coil, &params);
+
+        assert_eq!(
+            relief.positions, engine.positions,
+            "δ=0 relief vertices must match the section-driven engine envelope"
+        );
+        assert_eq!(
+            relief.indices, engine.indices,
+            "δ=0 relief topology must match the engine envelope"
+        );
+    }
+
+    #[test]
+    fn delta_zero_gate_holds_for_section_shallower_than_the_depth_floor() {
+        // A 6 mm jacket → half_d = 0.003 m, below MIN_HALF_D_M = 0.0035. The recess
+        // floor must not lift the δ=0 baseline above the section depth, or the audit
+        // would silently measure against a deeper jacket than the engine builds.
+        let mut coil = floor143_coil();
+        coil.section = Some(UmbilicSection {
+            jacket_w_m: 0.024,
+            jacket_d_m: 0.006,
+            wire_layout: WireLayout::SingleLayer,
+            wire_count: 5,
+        });
+        let params = Params::default();
+        let zero = vec![0.0; coil.points.len()];
+
+        let relief = umbilic_relief_mesh(&coil, &zero, Face::Inboard, Kind::Depth);
+        let engine = u_channel_from_params_framed(&coil, &params);
+
+        assert_eq!(
+            relief.positions, engine.positions,
+            "δ=0 gate must hold even when the section is shallower than MIN_HALF_D_M"
+        );
     }
 }

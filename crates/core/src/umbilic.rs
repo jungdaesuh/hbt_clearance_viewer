@@ -65,6 +65,16 @@ const FRAME_TABLE_COLUMNS: usize = 12;
 /// which cannot define a frame and is reported rather than silently fudged.
 const MIN_FRAME_VECTOR_LEN: f64 = 1e-9;
 
+/// Upper bound on a section's `wire_count`, enforced when decoding external files.
+/// The As-built pack renders one swept tube per strand
+/// ([`crate::geom::winding_pack_from_params_framed`]), so an out-of-range count — a
+/// typo like `wire_count=1000000000`, or an overflow — would exhaust memory before
+/// any useful result. A physical umbilic pack is a handful of strands (the legacy
+/// jacket is 7; a ~30 mm jacket holds at most a few dozen ~mm conductors); this cap
+/// sits far above any real pack yet rejects absurd values as
+/// [`UmbilicDecodeError::MalformedSection`].
+const MAX_WIRE_COUNT: usize = 1024;
+
 /// Why an umbilic coil `.txt` could not be turned into a render artifact. The table
 /// is external input, so every failure is explicit and located rather than skipped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +91,8 @@ pub enum UmbilicDecodeError {
     DegenerateFrame { line: usize },
     /// A `#UMBILIC_SECTION` header line was present but could not be parsed into a
     /// [`UmbilicSection`] (missing/duplicate key, non-numeric or non-positive
-    /// dimension, or an unknown `wire_layout`). `line` is the 1-based source line;
+    /// dimension, an out-of-range `wire_count`, or an unknown `wire_layout`). `line`
+    /// is the 1-based source line;
     /// `detail` names the offending token or field. The section is authoritative
     /// external input (it drives the clearance envelope), so a broken one rejects
     /// the file rather than silently falling back to the legacy jacket.
@@ -279,9 +290,10 @@ fn section_line_body(line: &str) -> Option<&str> {
 
 /// Parse a `#UMBILIC_SECTION` body (`key=value …`) into a [`UmbilicSection`].
 /// Recognises `jacket_w_mm` and `jacket_d_mm` (finite, positive, mm → m),
-/// `wire_layout` (`single_layer`/`two_layer`), and `wire_count` (≥ 1); all four are
-/// required. Any other key (e.g. `wire_count_provisional`) is ignored so the header
-/// can carry extra human context. `line` is the 1-based source line for errors.
+/// `wire_layout` (`single_layer`/`two_layer`), and `wire_count`
+/// (`1..=`[`MAX_WIRE_COUNT`]); all four are required, and a recognised key given
+/// twice is rejected. Any other key (e.g. `wire_count_provisional`) is ignored so the
+/// header can carry extra human context. `line` is the 1-based source line for errors.
 fn parse_section(body: &str, line: usize) -> Result<UmbilicSection, UmbilicDecodeError> {
     let malformed = |detail: String| UmbilicDecodeError::MalformedSection { line, detail };
 
@@ -294,10 +306,26 @@ fn parse_section(body: &str, line: usize) -> Result<UmbilicSection, UmbilicDecod
         let (key, value) = token
             .split_once('=')
             .ok_or_else(|| malformed(format!("expected key=value, got '{token}'")))?;
+        // A recognised key seen twice fails closed: the section drives the clearance
+        // envelope, so a duplicated typo (`jacket_w_mm=24 jacket_w_mm=240`) must not
+        // silently overwrite the earlier value.
         match key {
-            "jacket_w_mm" => jacket_w_mm = Some(parse_positive_mm(key, value, line)?),
-            "jacket_d_mm" => jacket_d_mm = Some(parse_positive_mm(key, value, line)?),
+            "jacket_w_mm" => {
+                if jacket_w_mm.is_some() {
+                    return Err(malformed(format!("duplicate {key}")));
+                }
+                jacket_w_mm = Some(parse_positive_mm(key, value, line)?);
+            }
+            "jacket_d_mm" => {
+                if jacket_d_mm.is_some() {
+                    return Err(malformed(format!("duplicate {key}")));
+                }
+                jacket_d_mm = Some(parse_positive_mm(key, value, line)?);
+            }
             "wire_layout" => {
+                if wire_layout.is_some() {
+                    return Err(malformed(format!("duplicate {key}")));
+                }
                 wire_layout = Some(match value {
                     "single_layer" => WireLayout::SingleLayer,
                     "two_layer" => WireLayout::TwoLayer,
@@ -305,11 +333,19 @@ fn parse_section(body: &str, line: usize) -> Result<UmbilicSection, UmbilicDecod
                 });
             }
             "wire_count" => {
+                if wire_count.is_some() {
+                    return Err(malformed(format!("duplicate {key}")));
+                }
                 let count: usize = value
                     .parse()
                     .map_err(|_| malformed(format!("wire_count '{value}' is not an integer")))?;
                 if count == 0 {
                     return Err(malformed("wire_count must be at least 1".to_string()));
+                }
+                if count > MAX_WIRE_COUNT {
+                    return Err(malformed(format!(
+                        "wire_count {count} exceeds maximum {MAX_WIRE_COUNT}"
+                    )));
                 }
                 wire_count = Some(count);
             }
@@ -528,6 +564,62 @@ mod tests {
         assert!(matches!(
             decode_umbilic_coil_txt(table, "x.txt"),
             Err(UmbilicDecodeError::MalformedSection { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_recognized_section_key() {
+        // jacket_w_mm given twice: last-wins would silently change the swept jacket
+        // (24 → 240 mm), so a duplicated recognised key fails closed.
+        let table = "\
+#UMBILIC_SECTION jacket_w_mm=24.0 jacket_w_mm=240.0 jacket_d_mm=7.0 wire_layout=single_layer wire_count=5
+1.0 0.0 0.0  0.0 1.0 0.0  1.0 0.0 0.0  0.0 0.0 1.0
+0.0 1.0 0.0  -1.0 0.0 0.0  0.0 1.0 0.0  0.0 0.0 1.0
+-1.0 0.0 0.0  0.0 -1.0 0.0  -1.0 0.0 0.0  0.0 0.0 1.0
+";
+        assert!(matches!(
+            decode_umbilic_coil_txt(table, "x.txt"),
+            Err(UmbilicDecodeError::MalformedSection { line: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_wire_count_above_maximum() {
+        // A huge wire_count would allocate one filament tube per strand in the render
+        // path; reject it at decode instead of exhausting memory.
+        let table = "\
+#UMBILIC_SECTION jacket_w_mm=24.0 jacket_d_mm=7.0 wire_layout=single_layer wire_count=1000000000
+1.0 0.0 0.0  0.0 1.0 0.0  1.0 0.0 0.0  0.0 0.0 1.0
+0.0 1.0 0.0  -1.0 0.0 0.0  0.0 1.0 0.0  0.0 0.0 1.0
+-1.0 0.0 0.0  0.0 -1.0 0.0  -1.0 0.0 0.0  0.0 0.0 1.0
+";
+        assert!(matches!(
+            decode_umbilic_coil_txt(table, "x.txt"),
+            Err(UmbilicDecodeError::MalformedSection { line: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn accepts_wire_count_at_maximum_and_rejects_one_above() {
+        let table = |count: usize| {
+            format!(
+                "#UMBILIC_SECTION jacket_w_mm=24.0 jacket_d_mm=7.0 wire_layout=single_layer wire_count={count}
+1.0 0.0 0.0  0.0 1.0 0.0  1.0 0.0 0.0  0.0 0.0 1.0
+0.0 1.0 0.0  -1.0 0.0 0.0  0.0 1.0 0.0  0.0 0.0 1.0
+-1.0 0.0 0.0  0.0 -1.0 0.0  -1.0 0.0 0.0  0.0 0.0 1.0
+"
+            )
+        };
+        let at_max = decode_umbilic_coil_txt(&table(MAX_WIRE_COUNT), "x.txt")
+            .expect("wire_count at the maximum is accepted");
+        assert_eq!(
+            at_max.coils[0].section.unwrap().wire_count,
+            MAX_WIRE_COUNT,
+            "the boundary value is retained, not clamped"
+        );
+        assert!(matches!(
+            decode_umbilic_coil_txt(&table(MAX_WIRE_COUNT + 1), "x.txt"),
+            Err(UmbilicDecodeError::MalformedSection { line: 1, .. })
         ));
     }
 }
