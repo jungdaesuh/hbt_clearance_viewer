@@ -910,9 +910,13 @@ fn spawn_legend(commands: &mut Commands) {
                 ShellLayout::Outboard5MmAt45Degrees.label(),
                 Action::SetShellLayout(ShellLayout::Outboard5MmAt45Degrees),
             ),
+            (
+                ShellLayout::Outboard10MmAt45Degrees.label(),
+                Action::SetShellLayout(ShellLayout::Outboard10MmAt45Degrees),
+            ),
         ],
     );
-    add_caption(commands, panel, "45 degrees: 5 mm total travel");
+    add_caption(commands, panel, "45 degrees: 5 mm travel increments");
     add_caption(commands, panel, "Reference");
     for group in [Group::FramePieces, Group::Sample, Group::Banana] {
         add_checkbox(commands, panel, group);

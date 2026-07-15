@@ -156,22 +156,33 @@ pub use hbt_clearance_core::ShellSegment;
 
 /// Selectable conducting-shell geometry for the scene and swept-solid reports.
 ///
-/// `Outboard5MmAt45Degrees` means each shell moves 5 mm along its nominal 45°
-/// movement vector — 5/√2 ≈ 3.54 mm radially outboard and 5/√2 mm vertically away
-/// from the midplane (upper shells up, lower shells down). This is a viewer
-/// scenario, not an actuator command.
+/// The outboard layouts move each shell along its nominal 45° movement vector.
+/// Every 5 mm of total travel contributes 5/√2 ≈ 3.54 mm radially outboard and
+/// 5/√2 mm vertically away from the midplane (upper shells up, lower shells
+/// down). These are viewer scenarios, not actuator commands.
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ShellLayout {
     #[default]
     Nominal,
     Outboard5MmAt45Degrees,
+    Outboard10MmAt45Degrees,
 }
 
 impl ShellLayout {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Nominal => "Nominal",
+            Self::Nominal => "Fully inserted",
             Self::Outboard5MmAt45Degrees => "+5 mm outboard",
+            Self::Outboard10MmAt45Degrees => "+10 mm outboard",
+        }
+    }
+
+    /// Number of 5 mm outboard-travel increments applied to the inserted mesh.
+    pub const fn displacement_factor(self) -> f32 {
+        match self {
+            Self::Nominal => 0.0,
+            Self::Outboard5MmAt45Degrees => 1.0,
+            Self::Outboard10MmAt45Degrees => 2.0,
         }
     }
 }
