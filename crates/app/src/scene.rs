@@ -316,7 +316,7 @@ fn spawn_gltf_nodes(
                 warn!("conducting-shell node '{name}' has no triangle surface");
                 continue;
             };
-            let shell_segments = shell_outboard_segments(shell_mesh.clone(), OUTBOARD_MOVE_M);
+            let shell_segments = shell_outboard_segments(shell_mesh.clone(), SHELL_TRAVEL_STEP_M);
             for (index, segment) in shell_segments.iter().enumerate() {
                 commands.spawn((
                     Mesh3d(render_assets.meshes.add(to_bevy_mesh(segment.mesh.clone()))),
@@ -409,22 +409,14 @@ struct ShellSegmentRender {
     outboard_translation: Vec3,
 }
 
-/// Total outboard shell displacement for the `Outboard5MmAt45Degrees` scenario,
-/// in metres — a distance measured along the shell's 45° outboard path. The
-/// split/translate geometry itself lives in `hbt_clearance_core::shell_layout`
-/// (shared with the headless audit CLIs, which take arbitrary travels).
-const OUTBOARD_MOVE_M: f32 = 0.005;
+/// One outboard shell-travel increment, in metres, measured along the shell's
+/// 45° path. The split/translate geometry itself lives in
+/// `hbt_clearance_core::shell_layout` (shared with the headless audit CLIs,
+/// which take arbitrary travels).
+const SHELL_TRAVEL_STEP_M: f32 = 0.005;
 
 fn shell_mesh_for_layout(segments: &[ShellSegment], layout: ShellLayout) -> geom::Mesh {
-    translated_fused_mesh(segments, shell_layout_factor(layout))
-}
-
-/// Fraction of each segment's outboard translation a layout applies.
-fn shell_layout_factor(layout: ShellLayout) -> f32 {
-    match layout {
-        ShellLayout::Nominal => 0.0,
-        ShellLayout::Outboard5MmAt45Degrees => 1.0,
-    }
+    translated_fused_mesh(segments, layout.displacement_factor())
 }
 
 fn rebuild_machine_shapes(machine_meshes: &mut MachineMeshes, layout: ShellLayout) {
@@ -458,7 +450,7 @@ fn sync_shell_layout(
         return;
     }
     for (segment, mut transform) in &mut shell_segments {
-        transform.translation = segment.outboard_translation * shell_layout_factor(*layout);
+        transform.translation = segment.outboard_translation * layout.displacement_factor();
     }
     rebuild_machine_shapes(&mut machine_meshes, *layout);
 }
@@ -2188,22 +2180,29 @@ mod tests {
     }
 
     /// The split/translate geometry is pinned in `hbt_clearance_core::shell_layout`
-    /// tests; here we pin the app's own contract — the scenario constant is 5 mm
-    /// and the layout mapping applies none of it (Nominal) or all of it.
+    /// tests; here we pin the app's own contract — layouts apply zero, one, or two
+    /// exact 5 mm increments to the inserted mesh.
     #[test]
-    fn shell_layout_applies_the_scenario_travel_exactly() {
-        let segments = shell_outboard_segments(cube_mesh([1.0, 0.0, 0.2], 0.05), OUTBOARD_MOVE_M);
+    fn shell_layout_applies_five_mm_increments_exactly() {
+        let segments =
+            shell_outboard_segments(cube_mesh([1.0, 0.0, 0.2], 0.05), SHELL_TRAVEL_STEP_M);
         assert_eq!(segments.len(), 1);
         let delta = Vec3::from_array(segments[0].outboard_translation);
-        assert!((delta.length() - OUTBOARD_MOVE_M).abs() < 1.0e-6, "5 mm total");
+        assert!(
+            (delta.length() - SHELL_TRAVEL_STEP_M).abs() < 1.0e-6,
+            "one increment is 5 mm total travel"
+        );
 
         let nominal = shell_mesh_for_layout(&segments, ShellLayout::Nominal);
         assert_eq!(nominal, segments[0].mesh, "nominal layout is bit-exact");
 
-        let moved = shell_mesh_for_layout(&segments, ShellLayout::Outboard5MmAt45Degrees);
+        let moved_5mm = shell_mesh_for_layout(&segments, ShellLayout::Outboard5MmAt45Degrees);
+        let moved_10mm = shell_mesh_for_layout(&segments, ShellLayout::Outboard10MmAt45Degrees);
         let first_nominal = Vec3::from_array(segments[0].mesh.positions[0]);
-        let first_moved = Vec3::from_array(moved.positions[0]);
-        assert!((first_moved - first_nominal - delta).length() < 1.0e-6);
+        let first_moved_5mm = Vec3::from_array(moved_5mm.positions[0]);
+        let first_moved_10mm = Vec3::from_array(moved_10mm.positions[0]);
+        assert!((first_moved_5mm - first_nominal - delta).length() < 1.0e-6);
+        assert!((first_moved_10mm - first_nominal - 2.0 * delta).length() < 1.0e-6);
     }
 
     #[test]
@@ -2215,7 +2214,7 @@ mod tests {
 
         // The control is usable while the GLB is still loading. Its changed tick is
         // consumed on this first frame, which has no shell entities yet.
-        *app.world_mut().resource_mut::<ShellLayout>() = ShellLayout::Outboard5MmAt45Degrees;
+        *app.world_mut().resource_mut::<ShellLayout>() = ShellLayout::Outboard10MmAt45Degrees;
         app.update();
 
         app.world_mut()
@@ -2238,7 +2237,7 @@ mod tests {
 
         assert_eq!(
             app.world().get::<Transform>(shell).unwrap().translation,
-            Vec3::new(0.005, 0.0, 0.005),
+            Vec3::new(0.010, 0.0, 0.010),
             "a preselected layout must apply after its shell geometry arrives"
         );
     }
