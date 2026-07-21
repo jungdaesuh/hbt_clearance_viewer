@@ -13,6 +13,7 @@ mod contact_status;
 pub mod csv_load;
 pub mod cutaway;
 pub mod materials;
+pub mod mounting;
 pub mod orient;
 pub mod palette;
 pub mod picking;
@@ -39,6 +40,7 @@ use coil_pairs::CoilPairsPlugin;
 use coils::CoilsPlugin;
 use csv_load::CsvPlugin;
 use cutaway::CutawayPlugin;
+use mounting::MountingPlugin;
 use orient::OrientPlugin;
 use picking::PickingPlugin;
 use scene::ScenePlugin;
@@ -94,6 +96,7 @@ pub fn build_app() -> App {
         ScenePlugin,
         CameraPlugin,
         CoilsPlugin,
+        MountingPlugin,
         CutawayPlugin,
         UiPlugin,
         PickingPlugin,
