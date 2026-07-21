@@ -10,8 +10,9 @@
 //! `ChildOf(MachineRoot)` and use `clip_material` so they inherit the Z-up→Y-up
 //! frame and honor the cutaway exactly like the coils.
 
+use crate::coils::point_to_vec3;
 use crate::materials::{clip_material, ClipMaterial};
-use crate::state::{trailing_number, Coils, MachineRoot};
+use crate::state::{trailing_number, Coils, CoilsChanged, MachineRoot};
 use bevy::prelude::*;
 use hbt_clearance_core::coils::{Coil, CoilFamily};
 
@@ -24,8 +25,15 @@ const POST_PAIRS: [(usize, usize); 5] = [(9, 8), (7, 0), (5, 2), (3, 4), (1, 6)]
 /// meaningful for exactly this many banana coils; other designs are left untouched.
 const BANANA_COIL_COUNT: usize = 10;
 
-const BAR_RADIUS_M: f32 = 0.012;
-const POST_RADIUS_M: f32 = 0.010;
+// SCHEMATIC display radii ONLY — deliberately thin so a strut reads as an
+// indicative rod, never as a hardware cross-section. These are NOT sourced from a
+// bar spec (the study SSOT `mounting_bars_viz.py` draws dimensionless lines, and the
+// real bar section is unspecified in this repo; the banana channel a bar must clear
+// is a ~46 mm Type-KK section, several times these). They carry NO clearance meaning
+// and must never be fed into an interference/keepout computation — the struts are a
+// visual overlay, so no clearance may be eyeballed against their fabricated surface.
+const BAR_RADIUS_M: f32 = 0.006;
+const POST_RADIUS_M: f32 = 0.005;
 
 /// Marker for every spawned bar/post entity (one despawn query, future toggle).
 #[derive(Component)]
@@ -35,14 +43,17 @@ pub struct MountingPlugin;
 
 impl Plugin for MountingPlugin {
     fn build(&self, app: &mut App) {
-        // Re-derive on every coil change (design load / reload); `Coils::is_changed`
-        // is true on first insert and on any mutation.
-        app.add_systems(Update, rebuild_mounting_hardware.run_if(coils_changed));
+        // Rebuild in lockstep with the coils themselves: same trigger `coils.rs`
+        // uses, so mounting hardware never reflects a coil set the meshes don't.
+        app.add_systems(Update, rebuild_mounting_hardware.run_if(needs_rebuild));
     }
 }
 
-fn coils_changed(coils: Option<Res<Coils>>) -> bool {
-    coils.map(|c| c.is_changed()).unwrap_or(false)
+/// Rebuild on the first frame the coils exist and whenever they change — the same
+/// `Coils::is_added() || CoilsChanged` signal `coils::needs_rebuild` keys off, so
+/// the overlay and the coil meshes rebuild on exactly the same frames.
+fn needs_rebuild(coils: Res<Coils>, mut changed: MessageReader<CoilsChanged>) -> bool {
+    coils.is_added() || changed.read().count() > 0
 }
 
 fn rebuild_mounting_hardware(
@@ -60,21 +71,14 @@ fn rebuild_mounting_hardware(
         commands.entity(entity).despawn();
     }
 
-    let mut bananas: Vec<&Coil> = coils
+    let bananas: Vec<&Coil> = coils
         .0
         .iter()
         .filter(|c| c.family() == CoilFamily::Banana)
         .collect();
-    // The pair table indexes 0..10; a non-banana design has no defined mounting.
-    if bananas.len() != BANANA_COIL_COUNT {
+    let Some(tips) = ordered_tips(&bananas) else {
         return;
-    }
-    // Index by the stable trailing-number id (the repo's cross-artifact
-    // correspondence rule, `state::trailing_number`), not raw iteration order, so
-    // the pairing stays correct even if a future artifact emits `coils[]` in a
-    // different order than the coil numbering.
-    bananas.sort_by_key(|c| trailing_number(&c.id));
-    let tips: Vec<(Vec3, Vec3)> = bananas.iter().map(|c| coil_tips(c)).collect();
+    };
 
     let bar_mat = materials.add(clip_material(bar_material()));
     let post_mat = materials.add(clip_material(post_material()));
@@ -104,6 +108,23 @@ fn rebuild_mounting_hardware(
     }
 }
 
+/// Per-coil `(upper tip, lower tip)` for the banana set, in canonical coil order —
+/// `None` unless there are exactly the [`BANANA_COIL_COUNT`] the pair tables index.
+///
+/// Ordering is by the stable trailing-number id (the repo's cross-artifact
+/// correspondence rule, [`trailing_number`]), NOT raw iteration order, so the
+/// pairing pins to physical coil identity (`banana_001` ↔ `banana_010`, …) even if
+/// an artifact ever emits `coils[]` in a different order than the coil numbering.
+/// Pure so the canonicalization is unit-testable without an ECS world.
+fn ordered_tips(bananas: &[&Coil]) -> Option<Vec<(Vec3, Vec3)>> {
+    if bananas.len() != BANANA_COIL_COUNT {
+        return None;
+    }
+    let mut ordered = bananas.to_vec();
+    ordered.sort_by_key(|c| trailing_number(&c.id));
+    Some(ordered.iter().map(|c| coil_tips(c)).collect())
+}
+
 /// Endpoints of a strut for one `(upper-tip coil, lower-tip coil)` pair: the
 /// UPPER tip of the first coil to the LOWER tip of the second — the join the
 /// study defines (`mounting_bars_viz.py`: `tips[tc][0] -> tips[bc][1]`).
@@ -127,11 +148,7 @@ fn coil_tips(coil: &Coil) -> (Vec3, Vec3) {
             lower = *p;
         }
     }
-    (zup_point(upper), zup_point(lower))
-}
-
-fn zup_point(p: [f64; 3]) -> Vec3 {
-    Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
+    (point_to_vec3(upper), point_to_vec3(lower))
 }
 
 /// Spawn one cylinder strut spanning `a`..`b` (both in the Z-up parent frame), as
@@ -224,6 +241,55 @@ mod tests {
             b, tips[9].0,
             "end must be the LOWER, not upper, tip of coil 9"
         );
+    }
+
+    #[test]
+    fn pairing_is_canonical_under_shuffled_input() {
+        // The pairing must key off coil identity (trailing-number id), not input
+        // array order. Build banana_001..banana_010, each tagged in x by its number,
+        // feed them in REVERSED order, and assert the canonical order is recovered —
+        // this is the regression a deleted `.sort_by_key` would slip past the other
+        // tests (which hand-build an already-ordered `tips`).
+        let coils: Vec<Coil> = (1..=10)
+            .map(|n| {
+                let f = n as f64;
+                // upper tip = max-z, lower tip = min-z; x carries the coil number.
+                Coil::new(format!("banana_{n:03}"), vec![[f, 0.0, f], [f, 0.0, -f]])
+            })
+            .collect();
+        let shuffled: Vec<&Coil> = coils.iter().rev().collect();
+
+        let tips = ordered_tips(&shuffled).expect("exactly ten bananas");
+        // Canonical: index 0 is banana_001 (x=1), index 9 is banana_010 (x=10),
+        // regardless of the reversed input order.
+        assert_eq!(tips[0].0.x, 1.0, "canonical index 0 must be banana_001");
+        assert_eq!(tips[9].0.x, 10.0, "canonical index 9 must be banana_010");
+        assert_ne!(
+            tips[0].0.x, 10.0,
+            "unsorted input would leave banana_010 at index 0"
+        );
+        // And the first bar, pair (0,9), joins banana_001's upper tip to banana_010's
+        // lower tip — the physical join, invariant to input order.
+        let (a, b) = strut_endpoints(&tips, BAR_PAIRS[0]);
+        assert_eq!(a, tips[0].0, "bar start = upper tip of banana_001");
+        assert_eq!(b, tips[9].1, "bar end = lower tip of banana_010");
+        assert!(b.z < 0.0, "banana_010 lower tip has min z");
+    }
+
+    #[test]
+    fn ordered_tips_requires_exactly_ten_bananas() {
+        // The pair tables index 0..10; any other count has no defined mounting.
+        let nine: Vec<Coil> = (1..=9)
+            .map(|n| {
+                Coil::new(
+                    format!("banana_{n:03}"),
+                    vec![[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]],
+                )
+            })
+            .collect();
+        let refs: Vec<&Coil> = nine.iter().collect();
+        assert!(ordered_tips(&refs).is_none(), "nine bananas: no mounting");
+        assert!(ordered_tips(&[]).is_none(), "empty: no mounting");
     }
 
     #[test]
