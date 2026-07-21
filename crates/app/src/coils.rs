@@ -843,8 +843,8 @@ fn draw_family_glyph_cap(
 }
 
 /// `[f64; 3]` metre point → `Vec3` (rendering is f32; sub-mm rounding is below any
-/// visible scale).
-fn point_to_vec3(p: [f64; 3]) -> Vec3 {
+/// visible scale). `pub(crate)` so the mounting overlay shares this one converter.
+pub(crate) fn point_to_vec3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
 }
 
