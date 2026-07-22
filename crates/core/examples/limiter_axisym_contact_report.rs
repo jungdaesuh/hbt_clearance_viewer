@@ -25,15 +25,12 @@
 //! Output: exactly one JSON object on stdout, same schema as hardware_contact_report,
 //! with `hardware_groups` extended by `"limiters-axisym"`.
 
-use hbt_clearance_core::{
-    hardware_violations, parse_boozer_render_artifact, HardwareGroup, HardwareSeverity,
-    HardwareTarget, Mesh,
-};
+mod hardware_example_support;
+
+use hardware_example_support::{load_hardware_targets, load_static_hardware, HARDWARE_GLB_PATH};
+use hbt_clearance_core::{hardware_violations, parse_boozer_render_artifact, HardwareSeverity};
 use serde_json::json;
 
-/// Canonical HBT static-hardware assembly (the 10 STATIC_HARDWARE groups), the
-/// same asset the production `hardware_contact_report` loads.
-const HARDWARE_GLB_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hbt_assembly.glb");
 /// Dedicated real-limiter asset (node `limiters_axisym`), built by
 /// `oracle_confirm/build_limiters_axisym_glb.py`.
 const LIMITER_AXISYM_GLB_PATH: &str =
@@ -82,12 +79,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // exactly as the production checker does, then the real-limiter target appended.
     let mut hardware = load_static_hardware(HARDWARE_GLB_PATH)
         .map_err(|e| format!("import hardware GLB '{HARDWARE_GLB_PATH}': {e}"))?;
-    hardware.push(
-        load_group_target(
+    hardware.extend(
+        load_hardware_targets(
             LIMITER_AXISYM_GLB_PATH,
-            LIMITER_AXISYM_KEY,
-            LIMITER_AXISYM_LABEL,
-            LIMITER_AXISYM_NODES,
+            [(
+                LIMITER_AXISYM_KEY,
+                LIMITER_AXISYM_LABEL,
+                LIMITER_AXISYM_NODES,
+            )],
         )
         .map_err(|e| format!("import limiter GLB '{LIMITER_AXISYM_GLB_PATH}': {e}"))?,
     );
@@ -135,9 +134,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn parse_f64(label: &str, value: &str) -> Result<f64, String> {
-    value
+    let parsed = value
         .parse::<f64>()
-        .map_err(|e| format!("parse {label} value '{value}' as f64: {e}"))
+        .map_err(|e| format!("parse {label} value '{value}' as f64: {e}"))?;
+    if !parsed.is_finite() {
+        return Err(format!("{label} must be finite, got '{value}'"));
+    }
+    Ok(parsed)
 }
 
 fn severity_name(severity: HardwareSeverity) -> &'static str {
@@ -148,107 +151,14 @@ fn severity_name(severity: HardwareSeverity) -> &'static str {
     }
 }
 
-// ── GLB harvest (self-contained; mirrors hardware_example_support so the shared
-//    module and the production hardware_contact_report binary stay untouched) ──
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Load the 10 `STATIC_HARDWARE` targets from `glb_path`, byte-for-byte the same
-/// harvest the production checker performs.
-fn load_static_hardware(glb_path: &str) -> Result<Vec<HardwareTarget>, gltf::Error> {
-    let (document, buffers, _images) = gltf::import(glb_path)?;
-    Ok(HardwareGroup::STATIC_HARDWARE
-        .iter()
-        .map(|group| {
-            HardwareTarget::new(
-                group.key(),
-                group.label(),
-                extract_meshes(&document, &buffers, group.exact_node_names()),
-            )
-        })
-        .collect())
-}
-
-/// Harvest a single group's node(s) from a dedicated GLB into a keyed target.
-fn load_group_target(
-    glb_path: &str,
-    key: &str,
-    label: &str,
-    node_names: &[&str],
-) -> Result<HardwareTarget, gltf::Error> {
-    let (document, buffers, _images) = gltf::import(glb_path)?;
-    let mesh = extract_meshes(&document, &buffers, node_names);
-    Ok(HardwareTarget::new(key, label, mesh))
-}
-
-fn extract_meshes(
-    document: &gltf::Document,
-    buffers: &[gltf::buffer::Data],
-    names: &[&str],
-) -> Mesh {
-    let mut out = Mesh {
-        positions: Vec::new(),
-        indices: Vec::new(),
-    };
-    let scene = document.default_scene().expect("default scene");
-    for node in scene.nodes() {
-        collect_named(&node, glam::Mat4::IDENTITY, buffers, names, &mut out);
-    }
-    assert!(
-        !out.positions.is_empty(),
-        "no vertices extracted for {names:?}"
-    );
-    out
-}
-
-fn collect_named(
-    node: &gltf::Node,
-    parent: glam::Mat4,
-    buffers: &[gltf::buffer::Data],
-    names: &[&str],
-    out: &mut Mesh,
-) {
-    let local = glam::Mat4::from_cols_array_2d(&node.transform().matrix());
-    let world = parent * local;
-    if node.name().is_some_and(|name| names.contains(&name)) {
-        append_node_meshes(node, parent, buffers, out);
-        return;
-    }
-    for child in node.children() {
-        collect_named(&child, world, buffers, names, out);
-    }
-}
-
-fn append_node_meshes(
-    node: &gltf::Node,
-    parent: glam::Mat4,
-    buffers: &[gltf::buffer::Data],
-    out: &mut Mesh,
-) {
-    let local = glam::Mat4::from_cols_array_2d(&node.transform().matrix());
-    let world = parent * local;
-    if let Some(mesh) = node.mesh() {
-        for primitive in mesh.primitives() {
-            let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(|d| &d.0[..]));
-            let positions: Vec<[f32; 3]> = reader
-                .read_positions()
-                .expect("primitive has POSITION")
-                .map(|position| {
-                    world
-                        .transform_point3(glam::Vec3::from(position))
-                        .to_array()
-                })
-                .collect();
-            let base = out.positions.len() as u32;
-            let indices: Vec<u32> = reader
-                .read_indices()
-                .expect("primitive has indices")
-                .into_u32()
-                .map(|index| index + base)
-                .collect();
-            out.positions.extend(positions);
-            out.indices.extend(indices);
-        }
-    }
-    for child in node.children() {
-        append_node_meshes(&child, world, buffers, out);
+    #[test]
+    fn bracket_override_rejects_non_finite_dimensions() {
+        let error = parse_f64("bracket-width-mm", "NaN")
+            .expect_err("NaN must not reach swept-solid geometry");
+        assert_eq!(error, "bracket-width-mm must be finite, got 'NaN'");
     }
 }

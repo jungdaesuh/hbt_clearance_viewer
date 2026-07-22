@@ -277,9 +277,13 @@ fn flag_value<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'a st
 }
 
 fn parse_f64(label: &str, value: &str) -> Result<f64, String> {
-    value
+    let parsed = value
         .parse::<f64>()
-        .map_err(|e| format!("parse {label} '{value}' as f64: {e}"))
+        .map_err(|e| format!("parse {label} '{value}' as f64: {e}"))?;
+    if !parsed.is_finite() {
+        return Err(format!("{label} must be finite, got '{value}'"));
+    }
+    Ok(parsed)
 }
 
 fn parse_sweep(spec: &str) -> Result<Sweep, String> {
@@ -1004,6 +1008,31 @@ fn shell_layout_note(scene: &Scene) -> String {
         format!(" — shells +{:.2} mm outboard-45°", scene.shell_shift_mm)
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cage_clock_rejects_non_finite_angles() {
+        let args = vec![
+            "bananas.json".to_string(),
+            "coil1.txt".to_string(),
+            "coil2.txt".to_string(),
+            "--cage-clock-deg".to_string(),
+            "NaN".to_string(),
+        ];
+
+        let error = match parse_cli(&args) {
+            Ok(_) => panic!("NaN must not reach geometry rotation"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("--cage-clock-deg must be finite"),
+            "unexpected error: {error}"
+        );
     }
 }
 
