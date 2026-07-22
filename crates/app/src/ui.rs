@@ -5428,16 +5428,22 @@ fn append_loaded_design(
             100.0 * retention
         ));
     }
-    // Force arrows are drawn for this design; the badge states their provenance so
-    // the arrows are never read as structural reactions or plasma-inclusive loads.
-    // Contract: `CoilForce` is vacuum-only by schema (see render_artifact.rs); the
+    // Force arrows draw ONLY for a mounting-eligible banana-tip design (the overlay
+    // skips forces on any other artifact — `mounting_source_is_eligible`). Gate the
+    // badge on that SAME eligibility so it never claims arrows for a design whose
+    // forces the overlay does not draw (a valid artifact may carry a forces map
+    // without the mounting layout). The badge states the arrows' provenance so they
+    // are never read as structural reactions or plasma-inclusive loads. Contract:
+    // `CoilForce` is vacuum-only by schema (see render_artifact.rs); the
     // "vacuum-only" wording is pinned to that. If `CoilForce` ever gains a scope
     // label, read it here so the badge cannot outlive the guarantee.
-    if let Some(forces) = &loaded_design.forces {
-        body.push_str(&format!(
-            "\nforces      {} coils · vacuum-only EM (schematic)",
-            forces.len()
-        ));
+    if loaded_design.supports_banana_tip_mounting() {
+        if let Some(forces) = &loaded_design.forces {
+            body.push_str(&format!(
+                "\nforces      {} coils · vacuum-only EM (schematic)",
+                forces.len()
+            ));
+        }
     }
     if let Some(message) = &load_status.message {
         match load_status.severity {
@@ -5570,13 +5576,35 @@ mod tests {
                 net_force_n: [0.0, 0.0, 0.0],
             })
             .collect();
-        let with_forces =
-            LoadedDesignInfo::csv("champion.viewer.json", 10).with_forces(Some(forces));
+        let eligible_with_forces = LoadedDesignInfo::csv("champion.viewer.json", 10)
+            .with_mounting_layout(Some(
+                hbt_clearance_core::BANANA_TIP_MOUNTING_LAYOUT.to_string(),
+            ))
+            .with_forces(Some(forces.clone()));
         let mut body = String::new();
-        append_loaded_design(&mut body, &with_forces, &DesignLoadStatus::default());
+        append_loaded_design(
+            &mut body,
+            &eligible_with_forces,
+            &DesignLoadStatus::default(),
+        );
         assert!(
             body.contains("forces      10 coils · vacuum-only EM (schematic)"),
             "force provenance line missing or mislabeled: {body}"
+        );
+
+        // A forces map WITHOUT the mounting layout: the overlay draws no arrows for
+        // it, so the badge must not claim arrows are drawn (else it lies).
+        let forces_but_ineligible =
+            LoadedDesignInfo::csv("plain.viewer.json", 10).with_forces(Some(forces));
+        let mut body = String::new();
+        append_loaded_design(
+            &mut body,
+            &forces_but_ineligible,
+            &DesignLoadStatus::default(),
+        );
+        assert!(
+            !body.contains("forces"),
+            "no forces badge when the design is not mounting-eligible (arrows are skipped): {body}"
         );
 
         let no_forces = LoadedDesignInfo::csv("plain.viewer.json", 10);
