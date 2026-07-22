@@ -7,6 +7,7 @@
 //! `App` so the binary and any headless harness share one wiring (SSOT).
 
 pub mod camera;
+pub mod coil_drag;
 pub mod coil_pairs;
 pub mod coils;
 mod contact_status;
@@ -37,6 +38,7 @@ use std::path::{Path, PathBuf};
 use materials::ClipMaterial;
 
 use camera::CameraPlugin;
+use coil_drag::CoilDragPlugin;
 use coil_pairs::CoilPairsPlugin;
 use coils::CoilsPlugin;
 use csv_load::CsvPlugin;
@@ -104,6 +106,7 @@ pub fn build_app() -> App {
         UiPlugin,
         PickingPlugin,
         SelectionPlugin,
+        CoilDragPlugin,
         OrientPlugin,
         CsvPlugin,
     ));

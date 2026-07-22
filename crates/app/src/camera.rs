@@ -42,6 +42,7 @@ use bevy_editor_cam::input::{
 };
 use bevy_editor_cam::prelude::*;
 
+use crate::coil_drag::CoilDrag;
 use crate::state::{CoilTag, FluxSurfaceTag, GroupTag, MachineMeshes};
 use crate::ui::PointerOverUi;
 
@@ -303,20 +304,24 @@ fn setup_camera(mut commands: Commands, fit: Res<CameraFit>) {
 /// Enable or disable the controller's pan/orbit/zoom from the SSOT [`PointerOverUi`]
 /// flag: while the pointer is over a UI panel every scene motion is off, so a
 /// drag or wheel that begins over a panel moves only the panel/UI; otherwise the
-/// three motions are on. Only writes on a state change so it never churns. This is
-/// the camera half of the scroll-vs-zoom mutual exclusion — `ui::scroll_panels`
-/// scrolls the panel in exactly the state this disables zoom.
+/// three motions are on. A live coil drag ([`CoilDrag::is_active`]) suspends them the
+/// same way, so an LMB drag that grabs a coil moves the coil instead of orbiting.
+/// Only writes on a state change so it never churns. This is the camera half of the
+/// scroll-vs-zoom mutual exclusion — `ui::scroll_panels` scrolls the panel in exactly
+/// the state this disables zoom.
 fn gate_camera_over_ui(
     over_ui: Res<PointerOverUi>,
     mode: Res<CameraMode>,
+    drag: Res<CoilDrag>,
     mut cameras: Query<&mut EditorCam, With<ViewerCamera>>,
 ) {
     let Ok(mut editor_cam) = cameras.single_mut() else {
         return;
     };
     // While flying, the CAD controller is unconditionally off — the fly systems own
-    // the transform and the (locked) pointer must never start an orbit/pan/zoom.
-    let enabled = !over_ui.0 && *mode == CameraMode::Cad;
+    // the transform and the (locked) pointer must never start an orbit/pan/zoom. A
+    // coil drag likewise owns the pointer for the drag's duration.
+    let enabled = !over_ui.0 && *mode == CameraMode::Cad && !drag.is_active();
     // `EnabledMotion` has no `PartialEq`; the three flags always move together here,
     // so one field comparison is the change guard.
     if editor_cam.enabled_motion.zoom != enabled {
@@ -941,6 +946,7 @@ mod tests {
             .init_resource::<CameraFocus>()
             .init_resource::<CameraFit>()
             .init_resource::<PointerOverUi>()
+            .init_resource::<CoilDrag>()
             .init_resource::<Time>()
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<AccumulatedMouseMotion>()
@@ -1093,6 +1099,7 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<PointerOverUi>();
         app.init_resource::<CameraMode>();
+        app.init_resource::<CoilDrag>();
         let camera = app
             .world_mut()
             .spawn((EditorCam::default(), ViewerCamera))
@@ -1116,6 +1123,37 @@ mod tests {
         // Fly mode must keep the CAD controller off even with the pointer off-UI —
         // the fly systems own the transform while flying.
         *app.world_mut().resource_mut::<CameraMode>() = CameraMode::Fly;
+        app.update();
+        let motion = app.world().entity(camera).get::<EditorCam>().unwrap();
+        assert!(!motion.enabled_motion.pan);
+        assert!(!motion.enabled_motion.orbit);
+        assert!(!motion.enabled_motion.zoom);
+    }
+
+    #[test]
+    fn gate_disables_scene_motion_while_a_coil_drag_is_active() {
+        // A live coil drag owns the pointer, so the gate must suspend all three CAD
+        // motions even with the pointer off-UI in CAD mode — otherwise the drag would
+        // also orbit the camera.
+        let mut app = App::new();
+        app.init_resource::<PointerOverUi>();
+        app.init_resource::<CameraMode>();
+        app.init_resource::<CoilDrag>();
+        let camera = app
+            .world_mut()
+            .spawn((EditorCam::default(), ViewerCamera))
+            .id();
+        app.add_systems(Update, gate_camera_over_ui);
+
+        // Off-UI, CAD mode, no drag: motions on.
+        app.update();
+        let motion = app.world().entity(camera).get::<EditorCam>().unwrap();
+        assert!(motion.enabled_motion.pan);
+        assert!(motion.enabled_motion.orbit);
+        assert!(motion.enabled_motion.zoom);
+
+        // A coil drag becomes active: all three suspended.
+        *app.world_mut().resource_mut::<CoilDrag>() = CoilDrag::active_for_test();
         app.update();
         let motion = app.world().entity(camera).get::<EditorCam>().unwrap();
         assert!(!motion.enabled_motion.pan);
