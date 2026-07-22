@@ -6,6 +6,7 @@
 # source_biot_savart_sha256: 49669b465f613488e2ec9aa8038489daa332b4577f70b703b9df3a17a8979c5e
 # source_git_hash: af298579
 # n_banana_coils: 10
+# mounting_layout: hbt_ep_banana_tip_v1
 # winding_surface_R0_m: 0.976000
 # winding_surface_a_m: 0.210000
 # tf_current_kA: -80

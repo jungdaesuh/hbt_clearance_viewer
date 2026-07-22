@@ -261,6 +261,7 @@ fn flux_surfaces_to_artifact(
             contract_family: "simsopt_surrogate_vacuum".to_string(),
             source_object_class: SURFACE_CLASS.to_string(),
             conversion_mode: "flux_surface_only".to_string(),
+            mounting_layout: None,
             source_commit: None,
             source_repo: None,
             vacuum_lineage_ok: false,

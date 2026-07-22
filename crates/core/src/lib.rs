@@ -47,14 +47,15 @@ pub use interference::{
     COIL_COIL_NEAR_MISS_MM, HARDWARE_NEAR_MISS_MM,
 };
 pub use params::Params;
-pub use shell_layout::{
-    shell_outboard_segments, split_at_midplane, split_shell_solids, translated_fused_mesh,
-    ShellSegment,
-};
 pub use render_artifact::{
     parse_boozer_render_artifact, BoozerRenderArtifact, BoozerRenderSource, FluxSurfaceMesh,
     RenderArtifactError, RenderValidationMetrics, RenderedCoil, RenderedMesh, WindingSurface,
-    ARTIFACT_TYPE, COORDINATE_FRAME, SCHEMA_VERSION,
+    ARTIFACT_TYPE, BANANA_TIP_MOUNTING_LAYOUT, BANANA_TIP_MOUNTING_LAYOUT_META_KEY,
+    COORDINATE_FRAME, SCHEMA_VERSION,
+};
+pub use shell_layout::{
+    shell_outboard_segments, split_at_midplane, split_shell_solids, translated_fused_mesh,
+    ShellSegment,
 };
 pub use surface_fourier::{
     decode_flux_surface_json, decode_flux_surface_render_artifact,

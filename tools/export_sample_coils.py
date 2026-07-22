@@ -82,6 +82,7 @@ def render_csv(bs_path: Path, run_id: str, date: str) -> str:
         ("source_biot_savart_sha256", _sha256(bs_path)),
         ("source_git_hash", git_hash if git_hash else "unavailable"),
         ("n_banana_coils", str(len(coils))),
+        ("mounting_layout", "hbt_ep_banana_tip_v1"),
         ("winding_surface_R0_m", f"{R0:.6f}"),
         ("winding_surface_a_m", f"{a:.6f}"),
     ]

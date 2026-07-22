@@ -548,13 +548,18 @@ fn load_umbilic_txt(
 fn load_coils(source_name: &str, text: &str, load: &mut DesignLoadParams) {
     match parse_coil_csv(text) {
         Ok(parsed) => {
+            let mounting_layout = parsed.meta.iter().find_map(|(key, value)| {
+                (key == hbt_clearance_core::BANANA_TIP_MOUNTING_LAYOUT_META_KEY)
+                    .then(|| value.clone())
+            });
             load.app_params
                 .0
                 .apply_meta(parsed.meta.iter().map(|(k, v)| (k.as_str(), v.as_str())));
             load.coils.0 = parsed.coils;
             clear_generated_meshes(&mut load.commands, &mut load.generated);
             *load.loaded_jsons = LoadedJsonDesigns::default();
-            *load.loaded_design = LoadedDesignInfo::csv(source_name, load.coils.0.len());
+            *load.loaded_design = LoadedDesignInfo::csv(source_name, load.coils.0.len())
+                .with_mounting_layout(mounting_layout);
             mark_loaded(
                 &format!(
                     "loaded {} coils from CSV '{}'",
@@ -1442,6 +1447,7 @@ fn loaded_info_from_artifact(
         contract_family: Some(artifact.source.contract_family.clone()),
         source_object_class: Some(artifact.source.source_object_class.clone()),
         conversion_mode: Some(artifact.source.conversion_mode.clone()),
+        mounting_layout: artifact.source.mounting_layout.clone(),
         source_sha256: Some(artifact.source.source_sha256.clone()),
         vacuum_lineage_ok: Some(artifact.source.vacuum_lineage_ok),
         finite_current_lineage_ok: Some(artifact.source.finite_current_lineage_ok),
@@ -1629,7 +1635,12 @@ mod tests {
 
     #[test]
     fn dropped_viewer_artifact_loads_coils_and_generated_meshes() {
-        let artifact_path = write_temp_design(BOOZER_ARTIFACT);
+        let artifact_text = BOOZER_ARTIFACT.replacen(
+            "\"conversion_mode\": \"generated_solid\",",
+            "\"conversion_mode\": \"generated_solid\",\n    \"mounting_layout\": \"hbt_ep_banana_tip_v1\",",
+            1,
+        );
+        let artifact_path = write_temp_design(&artifact_text);
         let mut app = drop_test_app();
         let window = app.world_mut().spawn_empty().id();
 
@@ -1656,6 +1667,7 @@ mod tests {
             loaded_design.conversion_mode.as_deref(),
             Some("generated_solid")
         );
+        assert!(loaded_design.supports_banana_tip_mounting());
 
         assert_eq!(app.world().resource::<Coils>().0.len(), 2);
         assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 1);
@@ -1675,6 +1687,62 @@ mod tests {
             .is_some_and(|message| message.contains("viewer artifact")));
 
         std::fs::remove_file(artifact_path).expect("temporary drop fixture should be removable");
+    }
+
+    #[test]
+    fn csv_mounting_capability_reaches_the_overlay() {
+        let eligible_path = write_temp_csv(&mounting_csv(true));
+        let mut eligible = drop_test_app();
+        eligible.add_plugins(crate::mounting::MountingPlugin);
+        let window = eligible.world_mut().spawn_empty().id();
+        eligible
+            .world_mut()
+            .write_message(FileDragAndDrop::DroppedFile {
+                window,
+                path_buf: eligible_path.clone(),
+            });
+        eligible.update();
+        eligible.update();
+
+        assert!(eligible
+            .world()
+            .resource::<LoadedDesignInfo>()
+            .supports_banana_tip_mounting());
+        let world = eligible.world_mut();
+        let mut meshes = world.query::<&Mesh3d>();
+        assert_eq!(
+            meshes.iter(world).count(),
+            10,
+            "typed CSV provenance must reach the observable mounting overlay"
+        );
+
+        let unrelated_path = write_temp_csv(&mounting_csv(false));
+        let mut unrelated = drop_test_app();
+        unrelated.add_plugins(crate::mounting::MountingPlugin);
+        let window = unrelated.world_mut().spawn_empty().id();
+        unrelated
+            .world_mut()
+            .write_message(FileDragAndDrop::DroppedFile {
+                window,
+                path_buf: unrelated_path.clone(),
+            });
+        unrelated.update();
+        unrelated.update();
+
+        assert!(!unrelated
+            .world()
+            .resource::<LoadedDesignInfo>()
+            .supports_banana_tip_mounting());
+        let world = unrelated.world_mut();
+        let mut meshes = world.query::<&Mesh3d>();
+        assert_eq!(
+            meshes.iter(world).count(),
+            0,
+            "the same canonical ten-coil CSV without typed provenance stays unmounted"
+        );
+
+        std::fs::remove_file(eligible_path).expect("eligible CSV fixture should be removable");
+        std::fs::remove_file(unrelated_path).expect("unrelated CSV fixture should be removable");
     }
 
     #[test]
@@ -2106,6 +2174,10 @@ mod tests {
         assert_eq!(
             loaded_design.conversion_mode.as_deref(),
             Some("centerline_with_flux_surfaces")
+        );
+        assert!(
+            loaded_design.supports_banana_tip_mounting(),
+            "the raw banana producer capability must survive artifact application"
         );
 
         assert_eq!(app.world().resource::<Coils>().0.len(), 10);
@@ -2737,6 +2809,29 @@ mod tests {
         ));
         std::fs::write(&path, text).expect("temporary drop fixture should be writable");
         path
+    }
+
+    fn write_temp_csv(text: &str) -> PathBuf {
+        let unique_id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "hbt_viewer_drop_fixture_{}_{}.csv",
+            std::process::id(),
+            unique_id
+        ));
+        std::fs::write(&path, text).expect("temporary CSV fixture should be writable");
+        path
+    }
+
+    fn mounting_csv(include_capability: bool) -> String {
+        let mut text = String::new();
+        if include_capability {
+            text.push_str("# mounting_layout: hbt_ep_banana_tip_v1\n");
+        }
+        text.push_str("coil_id,point_index,x_m,y_m,z_m,current_kA\n");
+        for n in 1..=10 {
+            text.push_str(&format!("{n},0,{n},0,1,1\n{n},1,{n},0,-1,1\n"));
+        }
+        text
     }
 
     fn write_temp_umbilic_txt(text: &str) -> PathBuf {

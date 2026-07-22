@@ -108,6 +108,9 @@ pub struct BoozerRenderSource {
     pub contract_family: String,
     pub source_object_class: String,
     pub conversion_mode: String,
+    /// Optional typed capability for render-only mounting geometry.
+    #[serde(default)]
+    pub mounting_layout: Option<String>,
     #[serde(default)]
     pub source_commit: Option<String>,
     #[serde(default)]
@@ -119,6 +122,11 @@ pub struct BoozerRenderSource {
     #[serde(default)]
     pub promotion_eligible: bool,
 }
+
+/// Contract value proving that a producer emitted the canonical ten-banana
+/// tip-mounting topology consumed by the viewer's mounting overlay.
+pub const BANANA_TIP_MOUNTING_LAYOUT: &str = "hbt_ep_banana_tip_v1";
+pub const BANANA_TIP_MOUNTING_LAYOUT_META_KEY: &str = "mounting_layout";
 
 /// Coil winding-surface dimensions in metres.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
