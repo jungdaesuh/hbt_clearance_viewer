@@ -56,8 +56,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let artifact_path = args
         .first()
         .ok_or("missing argument: <viewer-artifact.json> path")?;
-    let bracket_width_mm = args.get(1).map(|v| parse_f64("bracket-width-mm", v)).transpose()?;
-    let bracket_depth_mm = args.get(2).map(|v| parse_f64("bracket-depth-mm", v)).transpose()?;
+    let bracket_width_mm = args
+        .get(1)
+        .map(|v| parse_f64("bracket-width-mm", v))
+        .transpose()?;
+    let bracket_depth_mm = args
+        .get(2)
+        .map(|v| parse_f64("bracket-depth-mm", v))
+        .transpose()?;
 
     let text = std::fs::read_to_string(artifact_path)
         .map_err(|e| format!("read viewer artifact '{artifact_path}': {e}"))?;
@@ -173,7 +179,11 @@ fn load_group_target(
     Ok(HardwareTarget::new(key, label, mesh))
 }
 
-fn extract_meshes(document: &gltf::Document, buffers: &[gltf::buffer::Data], names: &[&str]) -> Mesh {
+fn extract_meshes(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    names: &[&str],
+) -> Mesh {
     let mut out = Mesh {
         positions: Vec::new(),
         indices: Vec::new(),
@@ -182,7 +192,10 @@ fn extract_meshes(document: &gltf::Document, buffers: &[gltf::buffer::Data], nam
     for node in scene.nodes() {
         collect_named(&node, glam::Mat4::IDENTITY, buffers, names, &mut out);
     }
-    assert!(!out.positions.is_empty(), "no vertices extracted for {names:?}");
+    assert!(
+        !out.positions.is_empty(),
+        "no vertices extracted for {names:?}"
+    );
     out
 }
 

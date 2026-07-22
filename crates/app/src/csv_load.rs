@@ -1855,8 +1855,14 @@ mod tests {
         let section = coil
             .section
             .expect("the #UMBILIC_SECTION survives ingest into the Coils resource");
-        assert!((section.jacket_w_m - 0.024).abs() < 1e-12, "24 mm jacket width");
-        assert!((section.jacket_d_m - 0.007).abs() < 1e-12, "7 mm jacket depth");
+        assert!(
+            (section.jacket_w_m - 0.024).abs() < 1e-12,
+            "24 mm jacket width"
+        );
+        assert!(
+            (section.jacket_d_m - 0.007).abs() < 1e-12,
+            "7 mm jacket depth"
+        );
         assert_eq!(
             section.wire_layout,
             hbt_clearance_core::WireLayout::SingleLayer
