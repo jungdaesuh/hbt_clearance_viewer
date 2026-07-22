@@ -101,7 +101,10 @@ impl BoozerRenderArtifact {
 }
 
 /// Provenance and contract summary from the producer/converter.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+// `PartialEq` only (not `Eq`): `retention_worst` is an `f64`, matching the
+// `PartialEq`-only convention of every other f64-bearing struct here (e.g.
+// `RenderValidationMetrics`) and the containing `BoozerRenderArtifact`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct BoozerRenderSource {
     pub display_name: String,
     pub source_sha256: String,
@@ -111,6 +114,12 @@ pub struct BoozerRenderSource {
     /// Optional typed capability for render-only mounting geometry.
     #[serde(default)]
     pub mounting_layout: Option<String>,
+    /// Worst-directed mounting-tolerance confinement-retention fraction (0..=1;
+    /// 1.0 = fully retained across the certified perturbation battery). A
+    /// precomputed static physics metric bundled by the producer — NOT a live or
+    /// clearance-responsive quantity. `None` when the producer emits no retention.
+    #[serde(default)]
+    pub retention_worst: Option<f64>,
     #[serde(default)]
     pub source_commit: Option<String>,
     #[serde(default)]
@@ -413,6 +422,16 @@ fn validate_source(source: &BoozerRenderSource) -> Result<(), RenderArtifactErro
             "unsupported conversion_mode '{}'",
             source.conversion_mode
         )));
+    }
+    // Retention is a fraction by definition; a non-finite or out-of-[0,1] value is a
+    // producer bug (a violated invariant), surfaced loudly rather than rendered as a
+    // nonsensical badge like "250%".
+    if let Some(retention) = source.retention_worst {
+        if !retention.is_finite() || !(0.0..=1.0).contains(&retention) {
+            return Err(RenderArtifactError::InvalidSource(format!(
+                "retention_worst {retention} is not a finite fraction in 0..=1"
+            )));
+        }
     }
     Ok(())
 }

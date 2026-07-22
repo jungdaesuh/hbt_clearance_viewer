@@ -5420,6 +5420,14 @@ fn append_loaded_design(
     ) {
         body.push_str(&format!("\nsource fit  {} / {} mm", mm(mean), mm(max),));
     }
+    // Precomputed mounting-tolerance confinement retention. "(precomputed)" marks
+    // it static so it is never read as a live/clearance-responsive quantity.
+    if let Some(retention) = loaded_design.retention_worst {
+        body.push_str(&format!(
+            "\nretention   {:.1}% (precomputed)",
+            100.0 * retention
+        ));
+    }
     if let Some(message) = &load_status.message {
         match load_status.severity {
             DesignLoadSeverity::Error => body.push_str(&format!("\n\nLast load error\n{message}")),
@@ -5515,6 +5523,29 @@ mod tests {
             depth_mm: None,
             lower_bound: false,
         }
+    }
+
+    #[test]
+    fn loaded_design_badge_shows_precomputed_retention_only_when_present() {
+        // The retention badge renders as a percentage flagged "(precomputed)" so it
+        // can never be read as a live/clearance-responsive value; a design carrying
+        // no retention adds no line at all.
+        let with_retention =
+            LoadedDesignInfo::csv("champion.viewer.json", 10).with_retention(Some(0.9976));
+        let mut body = String::new();
+        append_loaded_design(&mut body, &with_retention, &DesignLoadStatus::default());
+        assert!(
+            body.contains("retention   99.8% (precomputed)"),
+            "retention badge missing or mislabeled: {body}"
+        );
+
+        let no_retention = LoadedDesignInfo::csv("plain.viewer.json", 10);
+        let mut body = String::new();
+        append_loaded_design(&mut body, &no_retention, &DesignLoadStatus::default());
+        assert!(
+            !body.contains("retention"),
+            "no retention line when the design carries no retention: {body}"
+        );
     }
 
     #[test]

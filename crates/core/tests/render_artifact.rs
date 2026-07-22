@@ -68,6 +68,29 @@ fn unsupported_units_are_rejected() {
 }
 
 #[test]
+fn out_of_range_retention_is_rejected() {
+    // Retention is a fraction; a producer emitting >1 (or NaN/<0) is a bug surfaced
+    // loudly, never rendered as a nonsensical "250%" badge.
+    let mut payload = fixture_value();
+    payload["source"]["retention_worst"] = json!(2.5);
+
+    let err = parse_boozer_render_artifact(&payload.to_string()).unwrap_err();
+    assert!(
+        matches!(err, RenderArtifactError::InvalidSource(message) if message.contains("retention_worst"))
+    );
+}
+
+#[test]
+fn in_range_retention_round_trips() {
+    let mut payload = fixture_value();
+    payload["source"]["retention_worst"] = json!(0.9976);
+
+    let artifact =
+        parse_boozer_render_artifact(&payload.to_string()).expect("a 0..=1 retention parses");
+    assert_eq!(artifact.source.retention_worst, Some(0.9976));
+}
+
+#[test]
 fn duplicate_coil_ids_are_rejected() {
     let mut payload = fixture_value();
     payload["coils"][1]["id"] = json!("banana_001");

@@ -277,6 +277,9 @@ pub struct LoadedDesignInfo {
     pub promotion_eligible: Option<bool>,
     pub validation_mean_mm: Option<f64>,
     pub validation_max_mm: Option<f64>,
+    /// Worst-directed mounting-tolerance confinement-retention fraction (0..=1;
+    /// 1.0 = fully retained). Precomputed/static — not a live clearance quantity.
+    pub retention_worst: Option<f64>,
 }
 
 /// HUD/list label for the boot state, where no design has been loaded and the
@@ -314,6 +317,7 @@ impl LoadedDesignInfo {
             promotion_eligible: None,
             validation_mean_mm: None,
             validation_max_mm: None,
+            retention_worst: None,
         }
     }
 
@@ -335,6 +339,11 @@ impl LoadedDesignInfo {
         self
     }
 
+    pub fn with_retention(mut self, retention_worst: Option<f64>) -> Self {
+        self.retention_worst = retention_worst;
+        self
+    }
+
     pub fn csv(source_name: impl Into<String>, coil_count: usize) -> Self {
         Self {
             source_name: source_name.into(),
@@ -351,6 +360,7 @@ impl LoadedDesignInfo {
             promotion_eligible: None,
             validation_mean_mm: None,
             validation_max_mm: None,
+            retention_worst: None,
         }
     }
 }

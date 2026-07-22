@@ -189,6 +189,7 @@ pub fn decode_umbilic_coil_txt(
             source_object_class: "UmbilicCoilFrameTable".to_string(),
             conversion_mode: "supplied_frame".to_string(),
             mounting_layout: None,
+            retention_worst: None,
             source_commit: None,
             source_repo: None,
             vacuum_lineage_ok: false,
