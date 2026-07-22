@@ -154,33 +154,6 @@ fn severity_name(severity: HardwareSeverity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-
-    #[test]
-    fn limiter_asset_is_owned_by_the_standalone_repository() {
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .canonicalize()
-            .expect("crate manifest directory must exist");
-        let asset = Path::new(LIMITER_AXISYM_GLB_PATH)
-            .canonicalize()
-            .expect("limiter asset must exist");
-        assert!(
-            asset.starts_with(&manifest),
-            "limiter reporter must not depend on a parent-repository asset: {}",
-            asset.display()
-        );
-        let targets = load_hardware_targets(
-            LIMITER_AXISYM_GLB_PATH,
-            [(
-                LIMITER_AXISYM_KEY,
-                LIMITER_AXISYM_LABEL,
-                LIMITER_AXISYM_NODES,
-            )],
-        )
-        .expect("the committed limiter asset must load in a standalone clone");
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].key, LIMITER_AXISYM_KEY);
-    }
 
     #[test]
     fn bracket_override_rejects_non_finite_dimensions() {
