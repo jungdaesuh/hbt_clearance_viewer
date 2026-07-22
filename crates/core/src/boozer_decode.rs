@@ -258,6 +258,7 @@ pub fn decode_boozer_surface_json(
             conversion_mode: conversion_mode.to_string(),
             mounting_layout: Some(crate::BANANA_TIP_MOUNTING_LAYOUT.to_string()),
             retention_worst: None,
+            forces: None,
             source_commit: None,
             source_repo: None,
             vacuum_lineage_ok: !finite_i,

@@ -280,6 +280,10 @@ pub struct LoadedDesignInfo {
     /// Worst-directed mounting-tolerance confinement-retention fraction (0..=1;
     /// 1.0 = fully retained). Precomputed/static — not a live clearance quantity.
     pub retention_worst: Option<f64>,
+    /// Per-coil vacuum-only net EM loads bundled by the producer, paired to
+    /// geometry by canonical banana index. Precomputed/static — drives the force
+    /// arrows, never a live clearance-responsive quantity.
+    pub forces: Option<Vec<hbt_clearance_core::CoilForce>>,
 }
 
 /// HUD/list label for the boot state, where no design has been loaded and the
@@ -318,6 +322,7 @@ impl LoadedDesignInfo {
             validation_mean_mm: None,
             validation_max_mm: None,
             retention_worst: None,
+            forces: None,
         }
     }
 
@@ -344,6 +349,11 @@ impl LoadedDesignInfo {
         self
     }
 
+    pub fn with_forces(mut self, forces: Option<Vec<hbt_clearance_core::CoilForce>>) -> Self {
+        self.forces = forces;
+        self
+    }
+
     pub fn csv(source_name: impl Into<String>, coil_count: usize) -> Self {
         Self {
             source_name: source_name.into(),
@@ -361,6 +371,7 @@ impl LoadedDesignInfo {
             validation_mean_mm: None,
             validation_max_mm: None,
             retention_worst: None,
+            forces: None,
         }
     }
 }

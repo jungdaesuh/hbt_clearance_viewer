@@ -90,6 +90,78 @@ fn in_range_retention_round_trips() {
     assert_eq!(artifact.source.retention_worst, Some(0.9976));
 }
 
+/// Ten force entries whose `coil` indices are exactly `0..10`, each with a
+/// distinguishable vector, so a round-trip can prove the pairing key survives.
+fn ten_forces() -> Value {
+    Value::Array(
+        (0..10)
+            .map(|i| json!({ "coil": i, "net_force_n": [i as f64, 0.0, 0.0] }))
+            .collect(),
+    )
+}
+
+#[test]
+fn well_formed_forces_round_trip() {
+    let mut payload = fixture_value();
+    payload["source"]["forces"] = ten_forces();
+
+    let artifact = parse_boozer_render_artifact(&payload.to_string())
+        .expect("a full bijective force map parses");
+    let forces = artifact.source.forces.expect("forces present");
+    assert_eq!(forces.len(), 10);
+    // The pairing key must survive the round-trip, not be reordered into array
+    // position: coil 3 keeps its own vector.
+    let coil3 = forces.iter().find(|f| f.coil == 3).expect("coil 3 present");
+    assert_eq!(coil3.net_force_n, [3.0, 0.0, 0.0]);
+}
+
+#[test]
+fn forces_with_wrong_count_are_rejected() {
+    // Nine coils cannot cover the ten-banana topology; the overlay would leave a
+    // coil unpaired, so the artifact is rejected at the boundary.
+    let mut payload = fixture_value();
+    payload["source"]["forces"] = Value::Array(
+        (0..9)
+            .map(|i| json!({ "coil": i, "net_force_n": [0.0, 0.0, 0.0] }))
+            .collect(),
+    );
+
+    let err = parse_boozer_render_artifact(&payload.to_string()).unwrap_err();
+    assert!(
+        matches!(err, RenderArtifactError::InvalidSource(message) if message.contains("forces"))
+    );
+}
+
+#[test]
+fn forces_with_out_of_range_coil_index_are_rejected() {
+    // A coil index outside 0..10 cannot pair to any banana; caught, not silently
+    // dropped.
+    let mut payload = fixture_value();
+    let mut forces = ten_forces();
+    forces[9]["coil"] = json!(42);
+
+    payload["source"]["forces"] = forces;
+    let err = parse_boozer_render_artifact(&payload.to_string()).unwrap_err();
+    assert!(
+        matches!(err, RenderArtifactError::InvalidSource(message) if message.contains("42") && message.contains("outside"))
+    );
+}
+
+#[test]
+fn forces_with_duplicate_coil_index_are_rejected() {
+    // Two entries keyed to the same coil would double-load one banana and leave
+    // another unpaired — a broken bijection, rejected.
+    let mut payload = fixture_value();
+    let mut forces = ten_forces();
+    forces[9]["coil"] = json!(0);
+
+    payload["source"]["forces"] = forces;
+    let err = parse_boozer_render_artifact(&payload.to_string()).unwrap_err();
+    assert!(
+        matches!(err, RenderArtifactError::InvalidSource(message) if message.contains("duplicated"))
+    );
+}
+
 #[test]
 fn duplicate_coil_ids_are_rejected() {
     let mut payload = fixture_value();

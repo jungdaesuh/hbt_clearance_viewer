@@ -190,6 +190,7 @@ pub fn decode_umbilic_coil_txt(
             conversion_mode: "supplied_frame".to_string(),
             mounting_layout: None,
             retention_worst: None,
+            forces: None,
             source_commit: None,
             source_repo: None,
             vacuum_lineage_ok: false,

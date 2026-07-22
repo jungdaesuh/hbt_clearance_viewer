@@ -120,6 +120,12 @@ pub struct BoozerRenderSource {
     /// clearance-responsive quantity. `None` when the producer emits no retention.
     #[serde(default)]
     pub retention_worst: Option<f64>,
+    /// Per-coil vacuum-only net electromagnetic loads, one entry per banana coil,
+    /// bundled by the force-map producer for the mounting-examination overlay. A
+    /// precomputed static physics quantity — NOT live or clearance-responsive.
+    /// `None` when the producer emits no force map.
+    #[serde(default)]
+    pub forces: Option<Vec<CoilForce>>,
     #[serde(default)]
     pub source_commit: Option<String>,
     #[serde(default)]
@@ -136,6 +142,30 @@ pub struct BoozerRenderSource {
 /// tip-mounting topology consumed by the viewer's mounting overlay.
 pub const BANANA_TIP_MOUNTING_LAYOUT: &str = "hbt_ep_banana_tip_v1";
 pub const BANANA_TIP_MOUNTING_LAYOUT_META_KEY: &str = "mounting_layout";
+
+/// The number of banana coils the tip-mounting topology (and its bundled force
+/// map) is defined for — the single source of truth shared by the core schema
+/// validation and the viewer's mounting-strut and force-arrow overlays.
+pub const BANANA_TIP_MOUNTING_COIL_COUNT: usize = 10;
+
+/// One banana coil's net electromagnetic load, bundled by the force-map producer.
+/// `net_force_n` is the vacuum-only net force in newtons, in the same Z-up metre
+/// frame as the coil centerlines ([`RenderedCoil`]/`Coil::points`).
+///
+/// CONTRACT — `coil` is the canonical 0-based banana index (`trailing_number - 1`):
+/// the viewer pairs each entry to geometry by that index. [`validate_forces`]
+/// checks only that the indices are a bijection onto `0..COUNT`; it CANNOT verify
+/// that entry `i` is geometrically `banana_{i+1}` (the disambiguating tip
+/// coordinates are not carried here). The PRODUCER (the converter) is therefore
+/// responsible for emitting `coil` in canonical order and MUST enforce it at emit
+/// time — e.g. assert each entry's force-map tip matches the geometry of
+/// `banana_{coil+1}`. A permuted-but-bijective map would pass validation yet
+/// silently misattach every arrow.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+pub struct CoilForce {
+    pub coil: u32,
+    pub net_force_n: [f64; 3],
+}
 
 /// Coil winding-surface dimensions in metres.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -432,6 +462,50 @@ fn validate_source(source: &BoozerRenderSource) -> Result<(), RenderArtifactErro
                 "retention_worst {retention} is not a finite fraction in 0..=1"
             )));
         }
+    }
+    // A bundled force map must cover exactly the ten banana coils once each with
+    // finite vectors, so the overlay pairs every coil to a load and never indexes a
+    // missing or duplicated coil.
+    if let Some(forces) = &source.forces {
+        validate_forces(forces)?;
+    }
+    Ok(())
+}
+
+/// Enforce the force-map invariant: exactly [`BANANA_TIP_MOUNTING_COIL_COUNT`]
+/// entries whose `coil` indices form a bijection onto `0..COUNT`. A violated
+/// invariant is a producer bug surfaced loudly, not rendered.
+///
+/// Finiteness is intentionally NOT checked: a non-finite `net_force_n` cannot
+/// survive the only construction path (JSON deserialization), because this
+/// `serde_json` rejects out-of-range/`NaN`/`Infinity` numbers with a parse error
+/// before an artifact is ever built. Adding a finiteness guard here would be
+/// unreachable dead code.
+fn validate_forces(forces: &[CoilForce]) -> Result<(), RenderArtifactError> {
+    if forces.len() != BANANA_TIP_MOUNTING_COIL_COUNT {
+        return Err(RenderArtifactError::InvalidSource(format!(
+            "forces must carry exactly {BANANA_TIP_MOUNTING_COIL_COUNT} banana coils, got {}",
+            forces.len()
+        )));
+    }
+    let mut seen = [false; BANANA_TIP_MOUNTING_COIL_COUNT];
+    for force in forces {
+        let index = usize::try_from(force.coil)
+            .ok()
+            .filter(|&index| index < BANANA_TIP_MOUNTING_COIL_COUNT)
+            .ok_or_else(|| {
+                RenderArtifactError::InvalidSource(format!(
+                    "forces coil index {} is outside 0..{BANANA_TIP_MOUNTING_COIL_COUNT}",
+                    force.coil
+                ))
+            })?;
+        if seen[index] {
+            return Err(RenderArtifactError::InvalidSource(format!(
+                "forces coil index {} is duplicated",
+                force.coil
+            )));
+        }
+        seen[index] = true;
     }
     Ok(())
 }

@@ -27,7 +27,11 @@ const POST_PAIRS: [(usize, usize); 5] = [(9, 8), (7, 0), (5, 2), (3, 4), (1, 6)]
 
 /// The banana configuration this overlay is defined for. Mounting hardware is only
 /// meaningful for exactly this many banana coils; other designs are left untouched.
-const BANANA_COIL_COUNT: usize = 10;
+/// Sourced from the core SSOT so the schema's force-map validation (exactly this
+/// many entries, bijective onto `0..COUNT`) and this overlay's coil pairing can
+/// never disagree on "ten". (Distinct from `boozer_decode`'s banana count, whose
+/// authority is the optimization profile, not the viewer overlay.)
+const BANANA_COIL_COUNT: usize = hbt_clearance_core::BANANA_TIP_MOUNTING_COIL_COUNT;
 
 // SCHEMATIC display radii ONLY — deliberately thin so a strut reads as an
 // indicative rod, never as a hardware cross-section. These are NOT sourced from a
@@ -129,13 +133,15 @@ fn rebuild_mounting_hardware(
     }
 }
 
-/// Per-coil `(upper tip, lower tip)` for the banana set, in canonical coil order —
-/// `None` unless there are exactly the [`BANANA_COIL_COUNT`] the pair tables index.
+/// The banana coils in canonical order — index `i` is the coil whose
+/// `trailing_number == i + 1`. `None` unless there are exactly the
+/// [`BANANA_COIL_COUNT`] the pair tables index, covering 1..=10 once each.
 ///
-/// Stable trailing numbers must cover 1 through 10 exactly once. Callers first
-/// group coils by source design, then independently check that design's typed
-/// mounting capability.
-fn ordered_tips(bananas: &[&Coil]) -> Option<Vec<(Vec3, Vec3)>> {
+/// Callers first group coils by source design, then independently check that
+/// design's typed mounting capability. Reached through [`banana_scope_groups`],
+/// which both the mounting struts and the force-arrow overlay consume, so both
+/// pair coils to the canonical index identically.
+fn ordered_bananas<'a>(bananas: &[&'a Coil]) -> Option<Vec<&'a Coil>> {
     if bananas.len() != BANANA_COIL_COUNT {
         return None;
     }
@@ -154,11 +160,11 @@ fn ordered_tips(bananas: &[&Coil]) -> Option<Vec<(Vec3, Vec3)>> {
     {
         return None;
     }
-    Some(ordered.iter().map(|(_, coil)| coil_tips(coil)).collect())
+    Some(ordered.into_iter().map(|(_, coil)| coil).collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MountingScope {
+pub(crate) enum MountingScope {
     Csv,
     Json(LoadedDesignId),
 }
@@ -178,8 +184,12 @@ fn mounting_scope(id: &str) -> (MountingScope, &str) {
     }
 }
 
-fn mounting_tip_sets(bananas: &[&Coil]) -> Vec<(MountingScope, Vec<(Vec3, Vec3)>)> {
-    let mut groups: Vec<(MountingScope, Vec<&Coil>)> = Vec::new();
+/// Group bananas by their source design (scope), each group in canonical
+/// ten-coil order; groups that are not a complete canonical ten are dropped, so
+/// struts and force arrows never connect coils across different designs. Shared
+/// by the mounting-strut and force-arrow overlays.
+pub(crate) fn banana_scope_groups<'a>(bananas: &[&'a Coil]) -> Vec<(MountingScope, Vec<&'a Coil>)> {
+    let mut groups: Vec<(MountingScope, Vec<&'a Coil>)> = Vec::new();
     for &coil in bananas {
         let (scope, _) = mounting_scope(&coil.id);
         if let Some((_, coils)) = groups.iter_mut().find(|(candidate, _)| *candidate == scope) {
@@ -190,11 +200,18 @@ fn mounting_tip_sets(bananas: &[&Coil]) -> Vec<(MountingScope, Vec<(Vec3, Vec3)>
     }
     groups
         .into_iter()
-        .filter_map(|(scope, coils)| ordered_tips(&coils).map(|tips| (scope, tips)))
+        .filter_map(|(scope, coils)| ordered_bananas(&coils).map(|ordered| (scope, ordered)))
         .collect()
 }
 
-fn mounting_source_is_eligible(
+fn mounting_tip_sets(bananas: &[&Coil]) -> Vec<(MountingScope, Vec<(Vec3, Vec3)>)> {
+    banana_scope_groups(bananas)
+        .into_iter()
+        .map(|(scope, coils)| (scope, coils.iter().map(|&coil| coil_tips(coil)).collect()))
+        .collect()
+}
+
+pub(crate) fn mounting_source_is_eligible(
     scope: MountingScope,
     loaded_design: &LoadedDesignInfo,
     loaded_jsons: &LoadedJsonDesigns,
@@ -558,7 +575,8 @@ mod tests {
         let coils = ten_banana_coils("");
         let shuffled: Vec<&Coil> = coils.iter().rev().collect();
 
-        let tips = ordered_tips(&shuffled).expect("exactly ten bananas");
+        let ordered = ordered_bananas(&shuffled).expect("exactly ten bananas");
+        let tips: Vec<(Vec3, Vec3)> = ordered.iter().map(|&coil| coil_tips(coil)).collect();
         // Canonical: index 0 is banana_001 (x=1), index 9 is banana_010 (x=10),
         // regardless of the reversed input order.
         assert_eq!(tips[0].0.x, 1.0, "canonical index 0 must be banana_001");
@@ -576,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn ordered_tips_requires_exactly_ten_bananas() {
+    fn ordered_bananas_requires_exactly_ten_bananas() {
         // The pair tables index 0..10; any other count has no defined mounting.
         let nine: Vec<Coil> = (1..=9)
             .map(|n| {
@@ -587,8 +605,11 @@ mod tests {
             })
             .collect();
         let refs: Vec<&Coil> = nine.iter().collect();
-        assert!(ordered_tips(&refs).is_none(), "nine bananas: no mounting");
-        assert!(ordered_tips(&[]).is_none(), "empty: no mounting");
+        assert!(
+            ordered_bananas(&refs).is_none(),
+            "nine bananas: no mounting"
+        );
+        assert!(ordered_bananas(&[]).is_none(), "empty: no mounting");
     }
 
     #[test]

@@ -263,6 +263,7 @@ fn flux_surfaces_to_artifact(
             conversion_mode: "flux_surface_only".to_string(),
             mounting_layout: None,
             retention_worst: None,
+            forces: None,
             source_commit: None,
             source_repo: None,
             vacuum_lineage_ok: false,
