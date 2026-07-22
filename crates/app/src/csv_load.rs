@@ -1458,6 +1458,7 @@ fn loaded_info_from_artifact(
         validation_max_mm: artifact
             .validation
             .and_then(|validation| validation.max_surface_offset_mm),
+        retention_worst: artifact.source.retention_worst,
     }
 }
 
@@ -1668,6 +1669,9 @@ mod tests {
             Some("generated_solid")
         );
         assert!(loaded_design.supports_banana_tip_mounting());
+        // Back-compat: an artifact whose source omits `retention_worst` loads with
+        // no retention (the `#[serde(default)]` field), never a parse failure.
+        assert_eq!(loaded_design.retention_worst, None);
 
         assert_eq!(app.world().resource::<Coils>().0.len(), 2);
         assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 1);
@@ -1685,6 +1689,33 @@ mod tests {
             .message
             .as_deref()
             .is_some_and(|message| message.contains("viewer artifact")));
+
+        std::fs::remove_file(artifact_path).expect("temporary drop fixture should be removable");
+    }
+
+    #[test]
+    fn viewer_artifact_threads_retention_to_loaded_design() {
+        // A producer-emitted `retention_worst` on the source block flows to the
+        // loaded design's `retention_worst` (the value the retention badge reads).
+        let artifact_text = BOOZER_ARTIFACT.replacen(
+            "\"conversion_mode\": \"generated_solid\",",
+            "\"conversion_mode\": \"generated_solid\",\n    \"retention_worst\": 0.9976,",
+            1,
+        );
+        let artifact_path = write_temp_design(&artifact_text);
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: artifact_path.clone(),
+        });
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<LoadedDesignInfo>().retention_worst,
+            Some(0.9976)
+        );
 
         std::fs::remove_file(artifact_path).expect("temporary drop fixture should be removable");
     }
