@@ -55,7 +55,11 @@ fn rotate_vec_z(v: [f64; 3], cos: f64, sin: f64) -> [f64; 3] {
 }
 fn clock_umbilic(coil: &Coil, deg: f64) -> Coil {
     let (sin, cos) = deg.to_radians().sin_cos();
-    let points = coil.points.iter().map(|&p| rotate_point_z(p, cos, sin)).collect();
+    let points = coil
+        .points
+        .iter()
+        .map(|&p| rotate_point_z(p, cos, sin))
+        .collect();
     let frames = coil.frames.as_ref().map(|fr| {
         fr.iter()
             .map(|f| Frame {
@@ -125,13 +129,33 @@ fn readout(pairs: &[PairContact]) -> Readout {
             umb = umb.min(signed_mm(p));
         } else if banana && a1 {
             let s = signed_mm(p);
-            if s < f1 { f1 = s; f1b = if p.a == "coil1" { p.b.clone() } else { p.a.clone() }; }
+            if s < f1 {
+                f1 = s;
+                f1b = if p.a == "coil1" {
+                    p.b.clone()
+                } else {
+                    p.a.clone()
+                };
+            }
         } else if banana && a2 {
             let s = signed_mm(p);
-            if s < f2 { f2 = s; f2b = if p.a == "coil2" { p.b.clone() } else { p.a.clone() }; }
+            if s < f2 {
+                f2 = s;
+                f2b = if p.a == "coil2" {
+                    p.b.clone()
+                } else {
+                    p.a.clone()
+                };
+            }
         }
     }
-    Readout { f1, f1_banana: f1b, f2, f2_banana: f2b, umb_umb: umb }
+    Readout {
+        f1,
+        f1_banana: f1b,
+        f2,
+        f2_banana: f2b,
+        umb_umb: umb,
+    }
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -145,9 +169,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--grid" => { i += 1; grid = parse_sweep(&args[i])?; }
-            "--csv" => { i += 1; csv_path = Some(args[i].clone()); }
-            "--percoil" => { i += 1; percoil_path = Some(args[i].clone()); }
+            "--grid" => {
+                i += 1;
+                grid = parse_sweep(&args[i])?;
+            }
+            "--csv" => {
+                i += 1;
+                csv_path = Some(args[i].clone());
+            }
+            "--percoil" => {
+                i += 1;
+                percoil_path = Some(args[i].clone());
+            }
             "--verify" => verify = true,
             "--static-check" => static_check = true,
             s if s.starts_with("--") => return Err(format!("unknown flag {s}").into()),
@@ -170,27 +203,48 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let coil1 = load_umbilic(&pos[1])?;
     let coil2 = load_umbilic(&pos[2])?;
     if coil1.id != "coil1" || coil2.id != "coil2" {
-        eprintln!("warn: umbilic ids are {}/{} (expected coil1/coil2)", coil1.id, coil2.id);
+        eprintln!(
+            "warn: umbilic ids are {}/{} (expected coil1/coil2)",
+            coil1.id, coil2.id
+        );
     }
-    let scene = Scene { banana_meshes, coil1, coil2, params };
+    let scene = Scene {
+        banana_meshes,
+        coil1,
+        coil2,
+        params,
+    };
 
     let angles = grid_angles(grid);
-    eprintln!("2D grid {}×{} = {} scenes", angles.len(), angles.len(), angles.len() * angles.len());
+    eprintln!(
+        "2D grid {}×{} = {} scenes",
+        angles.len(),
+        angles.len(),
+        angles.len() * angles.len()
+    );
 
     // Per-coil 1D curves (f1 depends only on φ1, f2 only on φ2) — computed once by
     // holding the other coil at 0 (its position cannot affect a cross-family pair).
     let mut f1_curve: Vec<(f64, f32, String)> = Vec::new();
     let mut f2_curve: Vec<(f64, f32, String)> = Vec::new();
     for &phi in &angles {
-        let r1 = readout(&coil_pair_contacts_with_coil_meshes(&scene.meshes(phi, 0.0)));
+        let r1 = readout(&coil_pair_contacts_with_coil_meshes(
+            &scene.meshes(phi, 0.0),
+        ));
         f1_curve.push((phi, r1.f1, r1.f1_banana));
-        let r2 = readout(&coil_pair_contacts_with_coil_meshes(&scene.meshes(0.0, phi)));
+        let r2 = readout(&coil_pair_contacts_with_coil_meshes(
+            &scene.meshes(0.0, phi),
+        ));
         f2_curve.push((phi, r2.f2, r2.f2_banana));
     }
     if let Some(p) = percoil_path.as_deref() {
         let mut w = open_csv(p, "phi_deg,coil1_cross_min_mm,coil1_binding_banana,coil2_cross_min_mm,coil2_binding_banana\n")?;
         for k in 0..angles.len() {
-            let _ = writeln!(w, "{:.3},{:.4},{},{:.4},{}", angles[k], f1_curve[k].1, f1_curve[k].2, f2_curve[k].1, f2_curve[k].2);
+            let _ = writeln!(
+                w,
+                "{:.3},{:.4},{},{:.4},{}",
+                angles[k], f1_curve[k].1, f1_curve[k].2, f2_curve[k].1, f2_curve[k].2
+            );
         }
         w.flush()?;
     }
@@ -206,34 +260,73 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for (i1, &phi1) in angles.iter().enumerate() {
         for (i2, &phi2) in angles.iter().enumerate() {
             // umb_umb is the only quantity needing the joint scene.
-            let r = readout(&coil_pair_contacts_with_coil_meshes(&scene.meshes(phi1, phi2)));
+            let r = readout(&coil_pair_contacts_with_coil_meshes(
+                &scene.meshes(phi1, phi2),
+            ));
             // Separability check: f1,f2 from the joint scene must match the 1D curves.
-            sep_max_abs_err = sep_max_abs_err.max((r.f1 - f1_curve[i1].1).abs()).max((r.f2 - f2_curve[i2].1).abs());
+            sep_max_abs_err = sep_max_abs_err
+                .max((r.f1 - f1_curve[i1].1).abs())
+                .max((r.f2 - f2_curve[i2].1).abs());
             let (cross_min, coil, banana) = if f1_curve[i1].1 <= f2_curve[i2].1 {
                 (f1_curve[i1].1, "coil1", &f1_curve[i1].2)
             } else {
                 (f2_curve[i2].1, "coil2", &f2_curve[i2].2)
             };
             umb_min = umb_min.min(r.umb_umb);
-            if cross_min > best.0 { best = (cross_min, phi1, phi2); }
+            if cross_min > best.0 {
+                best = (cross_min, phi1, phi2);
+            }
             if let Some(w) = grid_csv.as_mut() {
-                let _ = writeln!(w, "{phi1:.3},{phi2:.3},{cross_min:.4},{coil},{banana},{:.4},{:.4},{:.4}", f1_curve[i1].1, f2_curve[i2].1, r.umb_umb);
+                let _ = writeln!(
+                    w,
+                    "{phi1:.3},{phi2:.3},{cross_min:.4},{coil},{banana},{:.4},{:.4},{:.4}",
+                    f1_curve[i1].1, f2_curve[i2].1, r.umb_umb
+                );
             }
         }
     }
-    if let Some(w) = grid_csv.as_mut() { w.flush()?; }
+    if let Some(w) = grid_csv.as_mut() {
+        w.flush()?;
+    }
 
     // Best possible independent-clocking point (separable optimum).
-    let f1_best = f1_curve.iter().map(|x| (x.1, x.0)).fold((f32::NEG_INFINITY, 0.0), |a, b| if b.0 > a.0 { b } else { a });
-    let f2_best = f2_curve.iter().map(|x| (x.1, x.0)).fold((f32::NEG_INFINITY, 0.0), |a, b| if b.0 > a.0 { b } else { a });
+    let f1_best = f1_curve
+        .iter()
+        .map(|x| (x.1, x.0))
+        .fold(
+            (f32::NEG_INFINITY, 0.0),
+            |a, b| if b.0 > a.0 { b } else { a },
+        );
+    let f2_best = f2_curve
+        .iter()
+        .map(|x| (x.1, x.0))
+        .fold(
+            (f32::NEG_INFINITY, 0.0),
+            |a, b| if b.0 > a.0 { b } else { a },
+        );
     let closest = f1_best.0.min(f2_best.0);
     println!("=== independent (Δφ1,Δφ2) 2D clocking scan ===");
-    println!("grid {}×{}; separability max |Δ| between joint and 1D f1/f2: {:.2e} mm", angles.len(), angles.len(), sep_max_abs_err);
-    println!("coil1 best f1 = {:.3} mm @ φ1={:.1}°   coil2 best f2 = {:.3} mm @ φ2={:.1}°", f1_best.0, f1_best.1, f2_best.0, f2_best.1);
+    println!(
+        "grid {}×{}; separability max |Δ| between joint and 1D f1/f2: {:.2e} mm",
+        angles.len(),
+        angles.len(),
+        sep_max_abs_err
+    );
+    println!(
+        "coil1 best f1 = {:.3} mm @ φ1={:.1}°   coil2 best f2 = {:.3} mm @ φ2={:.1}°",
+        f1_best.0, f1_best.1, f2_best.0, f2_best.1
+    );
     println!("CLOSEST APPROACH (Δφ1={:.1}, Δφ2={:.1}): cross-family = {:.3} mm  -> clears >=0? {}   >=+2? {}",
         f1_best.1, f2_best.1, closest, yn(closest >= 0.0), yn(closest >= 2.0));
-    println!("umbilic⇄umbilic minimum over whole grid: {:.3} mm  (clear? {})", umb_min, yn(umb_min > 0.0));
-    println!("2D best cross-min {:.3} mm @ (φ1={:.1}, φ2={:.1})", best.0, best.1, best.2);
+    println!(
+        "umbilic⇄umbilic minimum over whole grid: {:.3} mm  (clear? {})",
+        umb_min,
+        yn(umb_min > 0.0)
+    );
+    println!(
+        "2D best cross-min {:.3} mm @ (φ1={:.1}, φ2={:.1})",
+        best.0, best.1, best.2
+    );
 
     if verify {
         // Independent recomputation at 3 asymmetric points: build the full audit and
@@ -242,7 +335,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let r = readout(&coil_pair_contacts_with_coil_meshes(&scene.meshes(p1, p2)));
             let joint = r.f1.min(r.f2);
             let sep = curve_at(&f1_curve, p1).min(curve_at(&f2_curve, p2));
-            println!("verify ({p1},{p2}): joint cross {:.4} vs separable min(f1,f2) {:.4}  Δ={:.2e}", joint, sep, (joint - sep).abs());
+            println!(
+                "verify ({p1},{p2}): joint cross {:.4} vs separable min(f1,f2) {:.4}  Δ={:.2e}",
+                joint,
+                sep,
+                (joint - sep).abs()
+            );
         }
     }
 
@@ -256,19 +354,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn coil1_static_min(scene: &Scene, hw: &[hbt_clearance_core::HardwareTarget], phi1: f64, phi2: f64) -> f32 {
+fn coil1_static_min(
+    scene: &Scene,
+    hw: &[hbt_clearance_core::HardwareTarget],
+    phi1: f64,
+    phi2: f64,
+) -> f32 {
     let meshes = vec![scene.umbilic_mesh(1, phi1), scene.umbilic_mesh(2, phi2)];
     let violations = hardware_violations_with_coil_meshes(&meshes, hw, STATIC_NEAR_MM);
     violations
         .iter()
         .filter(|v| v.coil == "coil1")
         .flat_map(|v| v.targets.iter())
-        .map(|t| if t.contact.overlapping { -t.deepest_mm().unwrap_or(0.0) } else { t.contact.gap_mm })
+        .map(|t| {
+            if t.contact.overlapping {
+                -t.deepest_mm().unwrap_or(0.0)
+            } else {
+                t.contact.gap_mm
+            }
+        })
         .fold(f32::INFINITY, f32::min)
 }
 
 fn curve_at(curve: &[(f64, f32, String)], phi: f64) -> f32 {
-    curve.iter().min_by(|a, b| (a.0 - phi).abs().total_cmp(&(b.0 - phi).abs())).map(|x| x.1).unwrap_or(f32::NAN)
+    curve
+        .iter()
+        .min_by(|a, b| (a.0 - phi).abs().total_cmp(&(b.0 - phi).abs()))
+        .map(|x| x.1)
+        .unwrap_or(f32::NAN)
 }
 
 fn grid_angles((a, b, s): (f64, f64, f64)) -> Vec<f64> {
@@ -277,18 +390,27 @@ fn grid_angles((a, b, s): (f64, f64, f64)) -> Vec<f64> {
 }
 fn parse_sweep(spec: &str) -> Result<(f64, f64, f64), String> {
     let p: Vec<&str> = spec.split(':').collect();
-    if p.len() != 3 { return Err(format!("--grid expects A:B:S, got '{spec}'")); }
+    if p.len() != 3 {
+        return Err(format!("--grid expects A:B:S, got '{spec}'"));
+    }
     let f = |x: &str| x.parse::<f64>().map_err(|e| format!("{e}"));
     Ok((f(p[0])?, f(p[1])?, f(p[2])?))
 }
 fn basename(path: &str) -> &str {
-    std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path)
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
 }
 fn load_umbilic(path: &str) -> Result<Coil, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?;
     decode_umbilic_coil_txt(&text, basename(path))
         .map_err(|e| format!("decode '{path}': {e}"))?
-        .to_coil_set().iter().next().cloned().ok_or_else(|| format!("'{path}' no coils"))
+        .to_coil_set()
+        .iter()
+        .next()
+        .cloned()
+        .ok_or_else(|| format!("'{path}' no coils"))
 }
 fn open_csv(path: &str, header: &str) -> Result<std::io::BufWriter<std::fs::File>, String> {
     if let Some(parent) = std::path::Path::new(path).parent() {
@@ -296,8 +418,17 @@ fn open_csv(path: &str, header: &str) -> Result<std::io::BufWriter<std::fs::File
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
         }
     }
-    let mut w = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("create '{path}': {e}"))?);
-    w.write_all(header.as_bytes()).map_err(|e| format!("write: {e}"))?;
+    let mut w = std::io::BufWriter::new(
+        std::fs::File::create(path).map_err(|e| format!("create '{path}': {e}"))?,
+    );
+    w.write_all(header.as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
     Ok(w)
 }
-fn yn(b: bool) -> &'static str { if b { "YES" } else { "NO" } }
+fn yn(b: bool) -> &'static str {
+    if b {
+        "YES"
+    } else {
+        "NO"
+    }
+}

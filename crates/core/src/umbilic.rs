@@ -366,10 +366,12 @@ fn parse_section(body: &str, line: usize) -> Result<UmbilicSection, UmbilicDecod
 
 /// Parse a strictly-positive, finite millimetre dimension for `key`.
 fn parse_positive_mm(key: &str, value: &str, line: usize) -> Result<f64, UmbilicDecodeError> {
-    let mm: f64 = value.parse().map_err(|_| UmbilicDecodeError::MalformedSection {
-        line,
-        detail: format!("{key} '{value}' is not a number"),
-    })?;
+    let mm: f64 = value
+        .parse()
+        .map_err(|_| UmbilicDecodeError::MalformedSection {
+            line,
+            detail: format!("{key} '{value}' is not a number"),
+        })?;
     if !(mm.is_finite() && mm > 0.0) {
         return Err(UmbilicDecodeError::MalformedSection {
             line,
@@ -523,8 +525,14 @@ mod tests {
         let artifact =
             decode_umbilic_coil_txt(SECTION_TABLE, "floor143_coil1.txt").expect("decode");
         let section = artifact.coils[0].section.expect("section header decoded");
-        assert!((section.jacket_w_m - 0.024).abs() < 1e-12, "24 mm width → metres");
-        assert!((section.jacket_d_m - 0.007).abs() < 1e-12, "7 mm depth → metres");
+        assert!(
+            (section.jacket_w_m - 0.024).abs() < 1e-12,
+            "24 mm width → metres"
+        );
+        assert!(
+            (section.jacket_d_m - 0.007).abs() < 1e-12,
+            "7 mm depth → metres"
+        );
         assert_eq!(section.wire_layout, WireLayout::SingleLayer);
         assert_eq!(
             section.wire_count, 5,

@@ -162,10 +162,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             }
             "--cage-clock-deg" => {
                 i += 1;
-                let d = parse_f64(
-                    "--cage-clock-deg",
-                    flag_value(args, i, "--cage-clock-deg")?,
-                )?;
+                let d = parse_f64("--cage-clock-deg", flag_value(args, i, "--cage-clock-deg")?)?;
                 if d.abs() > 360.0 {
                     return Err(format!(
                         "--cage-clock-deg {d} outside the plausible clocking range [-360, 360]"
@@ -188,10 +185,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "--no-static" => do_static = false,
             "--shell-shift-mm" => {
                 i += 1;
-                shell_shift_mm = parse_f64(
-                    "--shell-shift-mm",
-                    flag_value(args, i, "--shell-shift-mm")?,
-                )?;
+                shell_shift_mm =
+                    parse_f64("--shell-shift-mm", flag_value(args, i, "--shell-shift-mm")?)?;
                 if !(0.0..=40.0).contains(&shell_shift_mm) {
                     return Err(format!(
                         "--shell-shift-mm {shell_shift_mm} outside the shells' physical \
@@ -211,7 +206,10 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             }
             "--umb-jacket-w-mm" => {
                 i += 1;
-                let w = parse_f64("--umb-jacket-w-mm", flag_value(args, i, "--umb-jacket-w-mm")?)?;
+                let w = parse_f64(
+                    "--umb-jacket-w-mm",
+                    flag_value(args, i, "--umb-jacket-w-mm")?,
+                )?;
                 if !(10.0..=60.0).contains(&w) {
                     return Err(format!(
                         "--umb-jacket-w-mm {w} outside the plausible jacket range [10, 60] mm"
@@ -221,7 +219,10 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             }
             "--umb-jacket-d-mm" => {
                 i += 1;
-                let d = parse_f64("--umb-jacket-d-mm", flag_value(args, i, "--umb-jacket-d-mm")?)?;
+                let d = parse_f64(
+                    "--umb-jacket-d-mm",
+                    flag_value(args, i, "--umb-jacket-d-mm")?,
+                )?;
                 if !(5.0..=25.0).contains(&d) {
                     return Err(format!(
                         "--umb-jacket-d-mm {d} outside the plausible jacket range [5, 25] mm"
@@ -592,10 +593,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .iter_mut()
                 .find(|target| target.key == HardwareGroup::Shells.key())
                 .ok_or("assembly has no conducting-shell static target")?;
-            let segments = shell_outboard_segments(
-                shells.mesh.clone(),
-                (cli.shell_shift_mm / 1000.0) as f32,
-            );
+            let segments =
+                shell_outboard_segments(shells.mesh.clone(), (cli.shell_shift_mm / 1000.0) as f32);
             if segments.len() != PHYSICAL_SHELL_COUNT {
                 return Err(format!(
                     "shell node split into {} solids, expected {PHYSICAL_SHELL_COUNT} — \
@@ -707,7 +706,14 @@ fn run_sweep(scene: &Scene, cli: &Cli, sweep: Sweep) -> Result<(), Box<dyn std::
 
     let mut records: Vec<AngleRecord> = Vec::new();
     for deg in sweep.angles() {
-        let record = audit_angle(scene, deg, cli, &mut pair_csv, static_csv.as_mut(), static_every);
+        let record = audit_angle(
+            scene,
+            deg,
+            cli,
+            &mut pair_csv,
+            static_csv.as_mut(),
+            static_every,
+        );
         eprintln!(
             "  clock {:7.3}°  cross min {:8.3} mm ({} hit/{} near of {})  {}",
             deg,
@@ -716,7 +722,10 @@ fn run_sweep(scene: &Scene, cli: &Cli, sweep: Sweep) -> Result<(), Box<dyn std::
             record.cross.near,
             record.cross.total,
             match &record.stat {
-                Some(s) => format!("umbilic static min {:8.3} mm (shell {:8.3})", s.min_signed_mm, s.shell_min_signed_mm),
+                Some(s) => format!(
+                    "umbilic static min {:8.3} mm (shell {:8.3})",
+                    s.min_signed_mm, s.shell_min_signed_mm
+                ),
                 None => String::new(),
             }
         );
@@ -741,8 +750,14 @@ fn run_sweep(scene: &Scene, cli: &Cli, sweep: Sweep) -> Result<(), Box<dyn std::
             };
             let mut fine_records = Vec::new();
             for deg in fine.angles() {
-                let record =
-                    audit_angle(scene, deg, cli, &mut pair_csv, static_csv.as_mut(), static_every);
+                let record = audit_angle(
+                    scene,
+                    deg,
+                    cli,
+                    &mut pair_csv,
+                    static_csv.as_mut(),
+                    static_every,
+                );
                 fine_records.push(record);
             }
             refined = fine_records
@@ -881,7 +896,10 @@ fn print_single_report(
             continue;
         }
         any_near = true;
-        println!("  {:>10} ⇄ {:<10}  gap {:.3} mm", pair.a, pair.b, pair.contact.gap_mm);
+        println!(
+            "  {:>10} ⇄ {:<10}  gap {:.3} mm",
+            pair.a, pair.b, pair.contact.gap_mm
+        );
     }
     if !any_near {
         println!("  (none)");
@@ -1024,8 +1042,8 @@ impl CsvWriter {
                             .map_err(|e| format!("create CSV dir '{}': {e}", parent.display()))?;
                     }
                 }
-                let file = std::fs::File::create(path)
-                    .map_err(|e| format!("create CSV '{path}': {e}"))?;
+                let file =
+                    std::fs::File::create(path).map_err(|e| format!("create CSV '{path}': {e}"))?;
                 let mut writer = std::io::BufWriter::new(file);
                 writer
                     .write_all(header.as_bytes())
@@ -1040,7 +1058,12 @@ impl CsvWriter {
         })
     }
 
-    fn write_pair<F: Fn(&str) -> CoilFamily>(&mut self, deg: f64, pair: &PairContact, family_of: &F) {
+    fn write_pair<F: Fn(&str) -> CoilFamily>(
+        &mut self,
+        deg: f64,
+        pair: &PairContact,
+        family_of: &F,
+    ) {
         let Some((writer, path)) = self.sink.as_mut() else {
             return;
         };

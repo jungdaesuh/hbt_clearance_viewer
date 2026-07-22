@@ -125,7 +125,11 @@ fn rotate_vec_z(v: [f64; 3], cos: f64, sin: f64) -> [f64; 3] {
 /// A rigidly z-clocked copy of an umbilic coil (points + supplied frames).
 fn clock_umbilic(coil: &Coil, deg: f64) -> Coil {
     let (sin, cos) = deg.to_radians().sin_cos();
-    let points = coil.points.iter().map(|&p| rotate_point_z(p, cos, sin)).collect();
+    let points = coil
+        .points
+        .iter()
+        .map(|&p| rotate_point_z(p, cos, sin))
+        .collect();
     let frames = coil.frames.as_ref().map(|frames| {
         frames
             .iter()
@@ -305,7 +309,13 @@ fn umbilic_relief_mesh(coil: &Coil, delta_m: &[f64], face: Face, kind: Kind) -> 
 }
 
 /// A per-ring δ (metres) plan for one umbilic coil of `n` rings.
-fn relief_plan(n: usize, mode: Mode, delta_m: f64, centers: &[usize], halfwidth: usize) -> Vec<f64> {
+fn relief_plan(
+    n: usize,
+    mode: Mode,
+    delta_m: f64,
+    centers: &[usize],
+    halfwidth: usize,
+) -> Vec<f64> {
     match mode {
         Mode::Uniform => vec![delta_m; n],
         Mode::Local => {
@@ -350,24 +360,46 @@ impl Scene {
 
     /// Build the full 12-coil envelope set at clocking `deg` with the given relief
     /// applied to each umbilic coil (`face`, `mode`, `delta_m`, `halfwidth`).
-    fn coil_meshes(&self, deg: f64, mode: Mode, delta_m: f64, halfwidth: usize, face: Face, kind: Kind) -> Vec<(String, Mesh)> {
+    fn coil_meshes(
+        &self,
+        deg: f64,
+        mode: Mode,
+        delta_m: f64,
+        halfwidth: usize,
+        face: Face,
+        kind: Kind,
+    ) -> Vec<(String, Mesh)> {
         let mut meshes = self.banana_meshes.clone();
         for u in &self.umbilic {
             let clocked = clock_umbilic(&u.coil, deg);
             let plan = relief_plan(clocked.points.len(), mode, delta_m, &u.centers, halfwidth);
-            meshes.push((clocked.id.clone(), umbilic_relief_mesh(&clocked, &plan, face, kind)));
+            meshes.push((
+                clocked.id.clone(),
+                umbilic_relief_mesh(&clocked, &plan, face, kind),
+            ));
         }
         meshes
     }
 
     /// Only the two relieved+clocked umbilic envelopes, for the static audit.
-    fn umbilic_meshes(&self, deg: f64, mode: Mode, delta_m: f64, halfwidth: usize, face: Face, kind: Kind) -> Vec<(String, Mesh)> {
+    fn umbilic_meshes(
+        &self,
+        deg: f64,
+        mode: Mode,
+        delta_m: f64,
+        halfwidth: usize,
+        face: Face,
+        kind: Kind,
+    ) -> Vec<(String, Mesh)> {
         self.umbilic
             .iter()
             .map(|u| {
                 let clocked = clock_umbilic(&u.coil, deg);
                 let plan = relief_plan(clocked.points.len(), mode, delta_m, &u.centers, halfwidth);
-                (clocked.id.clone(), umbilic_relief_mesh(&clocked, &plan, face, kind))
+                (
+                    clocked.id.clone(),
+                    umbilic_relief_mesh(&clocked, &plan, face, kind),
+                )
             })
             .collect()
     }
@@ -432,7 +464,11 @@ fn audit(pairs: &[PairContact], scene: &Scene) -> AuditRow {
     }
     cross.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (cross_min_mm, binding, binding_depth_mm) = match cross.first() {
-        Some((s, p)) => (*s, (p.a.clone(), p.b.clone()), p.deepest_mm().unwrap_or(0.0)),
+        Some((s, p)) => (
+            *s,
+            (p.a.clone(), p.b.clone()),
+            p.deepest_mm().unwrap_or(0.0),
+        ),
         None => (f32::INFINITY, (String::new(), String::new()), 0.0),
     };
     let (second_min_mm, second) = match cross.get(1) {
@@ -496,7 +532,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // representative maps to the nearest umbilic ring index.
     let mut umbilic: Vec<UmbilicCoil> = Vec::new();
     for (k, coil) in umbilic_coils.into_iter().enumerate() {
-        let override_centers = if k == 0 { &cli.crossings_coil1 } else { &cli.crossings_coil2 };
+        let override_centers = if k == 0 {
+            &cli.crossings_coil1
+        } else {
+            &cli.crossings_coil2
+        };
         let centers = match override_centers {
             Some(c) => c.clone(),
             None => measure_centers(&coil, &banana_meshes),
@@ -554,7 +594,11 @@ fn measure_centers(coil: &Coil, banana_meshes: &[(String, Mesh)]) -> Vec<usize> 
     idxs
 }
 
-fn run_delta_sweep(scene: &Scene, cli: &Cli, _params: &Params) -> Result<(), Box<dyn std::error::Error>> {
+fn run_delta_sweep(
+    scene: &Scene,
+    cli: &Cli,
+    _params: &Params,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut csv = CsvWriter::open(
         cli.csv_path.as_deref(),
         "clocking_deg,mode,face,window_halfwidth,delta_mm,cross_min_signed_mm,binding_a,binding_b,\
@@ -577,20 +621,43 @@ fn run_delta_sweep(scene: &Scene, cli: &Cli, _params: &Params) -> Result<(), Box
         None
     };
 
-    let base_mode = match cli.mode { Mode::Uniform => "uniform", Mode::Local => "local" };
-    let kind_name = match cli.kind { Kind::Depth => "depth", Kind::Width => "width", Kind::Both => "both", Kind::Centerline => "centerline" };
+    let base_mode = match cli.mode {
+        Mode::Uniform => "uniform",
+        Mode::Local => "local",
+    };
+    let kind_name = match cli.kind {
+        Kind::Depth => "depth",
+        Kind::Width => "width",
+        Kind::Both => "both",
+        Kind::Centerline => "centerline",
+    };
     let mode_name = format!("{base_mode}-{kind_name}");
-    let face_name = match cli.face { Face::Inboard => "inboard", Face::Symmetric => "symmetric" };
+    let face_name = match cli.face {
+        Face::Inboard => "inboard",
+        Face::Symmetric => "symmetric",
+    };
 
     // Track the binding pair at the smallest δ per clocking, to flag NEW bindings.
     for &deg in &cli.clockings {
         let mut prev_binding: Option<(String, String)> = None;
         for &delta_mm in &cli.deltas {
-            let meshes = scene.coil_meshes(deg, cli.mode, delta_mm / M_TO_MM, cli.halfwidth, cli.face, cli.kind);
+            let meshes = scene.coil_meshes(
+                deg,
+                cli.mode,
+                delta_mm / M_TO_MM,
+                cli.halfwidth,
+                cli.face,
+                cli.kind,
+            );
             let pairs = coil_pair_contacts_with_coil_meshes(&meshes);
             let row = audit(&pairs, scene);
 
-            let g = |a: &str, b: &str| row.tracked.get(&tracked_key(a, b)).copied().unwrap_or(f32::NAN);
+            let g = |a: &str, b: &str| {
+                row.tracked
+                    .get(&tracked_key(a, b))
+                    .copied()
+                    .unwrap_or(f32::NAN)
+            };
             csv.write(format_args!(
                 "{deg:.3},{mode_name},{face_name},{},{delta_mm:.3},{:.4},{},{},{:.4},{:.4},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
                 cli.halfwidth,
@@ -604,14 +671,28 @@ fn run_delta_sweep(scene: &Scene, cli: &Cli, _params: &Params) -> Result<(), Box
             let new_binding = prev_binding.as_ref().is_some_and(|p| p != &row.binding);
             eprintln!(
                 "  clock {deg:6.2}  δ {delta_mm:5.2}  cross-min {:8.3} @ {}⇄{}{}  umb⇄umb {:8.3}",
-                row.cross_min_mm, row.binding.0, row.binding.1,
-                if new_binding { "  [NEW BINDING]" } else { "" }, row.umb_umb_min_mm,
+                row.cross_min_mm,
+                row.binding.0,
+                row.binding.1,
+                if new_binding { "  [NEW BINDING]" } else { "" },
+                row.umb_umb_min_mm,
             );
             prev_binding = Some(row.binding.clone());
 
             if let (Some(hw), Some(scsv)) = (hardware.as_ref(), static_csv.as_mut()) {
-                if cli.static_deltas.iter().any(|d| (d - delta_mm).abs() < 1e-9) {
-                    let umb = scene.umbilic_meshes(deg, cli.mode, delta_mm / M_TO_MM, cli.halfwidth, cli.face, cli.kind);
+                if cli
+                    .static_deltas
+                    .iter()
+                    .any(|d| (d - delta_mm).abs() < 1e-9)
+                {
+                    let umb = scene.umbilic_meshes(
+                        deg,
+                        cli.mode,
+                        delta_mm / M_TO_MM,
+                        cli.halfwidth,
+                        cli.face,
+                        cli.kind,
+                    );
                     let violations = hardware_violations_with_coil_meshes(&umb, hw, STATIC_NEAR_MM);
                     for v in &violations {
                         for t in &v.targets {
@@ -632,7 +713,9 @@ fn run_delta_sweep(scene: &Scene, cli: &Cli, _params: &Params) -> Result<(), Box
     }
 
     csv.finish()?;
-    if let Some(s) = static_csv { s.finish()?; }
+    if let Some(s) = static_csv {
+        s.finish()?;
+    }
     println!("delta sweep complete: mode={mode_name} face={face_name} halfwidth={} deltas={} clockings={:?}",
         cli.halfwidth, cli.deltas.len(), cli.clockings);
     Ok(())
@@ -671,11 +754,20 @@ fn run_span_probe(scene: &Scene, cli: &Cli) -> Result<(), Box<dyn std::error::Er
                 for (kk, uu) in scene.umbilic.iter().enumerate() {
                     let clocked = clock_umbilic(&uu.coil, 0.0);
                     let plan = if kk == k {
-                        relief_plan(clocked.points.len(), Mode::Local, delta_mm / M_TO_MM, &[center], hw)
+                        relief_plan(
+                            clocked.points.len(),
+                            Mode::Local,
+                            delta_mm / M_TO_MM,
+                            &[center],
+                            hw,
+                        )
                     } else {
                         vec![0.0; clocked.points.len()]
                     };
-                    meshes.push((clocked.id.clone(), umbilic_relief_mesh(&clocked, &plan, cli.face, cli.kind)));
+                    meshes.push((
+                        clocked.id.clone(),
+                        umbilic_relief_mesh(&clocked, &plan, cli.face, cli.kind),
+                    ));
                 }
                 let pairs = coil_pair_contacts_with_coil_meshes(&meshes);
                 // This coil's worst cross-family pair.
@@ -708,7 +800,10 @@ fn run_span_probe(scene: &Scene, cli: &Cli) -> Result<(), Box<dyn std::error::Er
 // ------------------------------------------------------------------------ helpers
 
 fn basename(path: &str) -> &str {
-    std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path)
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
 }
 
 fn load_umbilic(path: &str) -> Result<Coil, String> {
@@ -743,27 +838,85 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     while i < args.len() {
         let a = &args[i];
         match a.as_str() {
-            "--mode" => { i += 1; mode = match val(args, i, a)? { "uniform" => Mode::Uniform, "local" => Mode::Local, o => return Err(format!("bad --mode '{o}'")) }; }
-            "--window-halfwidth" => { i += 1; halfwidth = val(args, i, a)?.parse().map_err(|e| format!("--window-halfwidth: {e}"))?; }
-            "--face" => { i += 1; face = match val(args, i, a)? { "inboard" => Face::Inboard, "symmetric" => Face::Symmetric, o => return Err(format!("bad --face '{o}'")) }; }
-            "--kind" => { i += 1; kind = match val(args, i, a)? { "depth" => Kind::Depth, "width" => Kind::Width, "both" => Kind::Both, "centerline" => Kind::Centerline, o => return Err(format!("bad --kind '{o}'")) }; }
-            "--delta-mm" => { i += 1; deltas = Some(vec![parse_f64("--delta-mm", val(args, i, a)?)?]); }
-            "--delta-sweep" => { i += 1; deltas = Some(parse_sweep(val(args, i, a)?)?); }
-            "--clockings" => { i += 1; clockings = parse_list(val(args, i, a)?)?; }
-            "--static-deltas" => { i += 1; static_deltas = parse_list(val(args, i, a)?)?; }
-            "--crossings-coil1" => { i += 1; crossings_coil1 = Some(parse_usize_list(val(args, i, a)?)?); }
-            "--crossings-coil2" => { i += 1; crossings_coil2 = Some(parse_usize_list(val(args, i, a)?)?); }
+            "--mode" => {
+                i += 1;
+                mode = match val(args, i, a)? {
+                    "uniform" => Mode::Uniform,
+                    "local" => Mode::Local,
+                    o => return Err(format!("bad --mode '{o}'")),
+                };
+            }
+            "--window-halfwidth" => {
+                i += 1;
+                halfwidth = val(args, i, a)?
+                    .parse()
+                    .map_err(|e| format!("--window-halfwidth: {e}"))?;
+            }
+            "--face" => {
+                i += 1;
+                face = match val(args, i, a)? {
+                    "inboard" => Face::Inboard,
+                    "symmetric" => Face::Symmetric,
+                    o => return Err(format!("bad --face '{o}'")),
+                };
+            }
+            "--kind" => {
+                i += 1;
+                kind = match val(args, i, a)? {
+                    "depth" => Kind::Depth,
+                    "width" => Kind::Width,
+                    "both" => Kind::Both,
+                    "centerline" => Kind::Centerline,
+                    o => return Err(format!("bad --kind '{o}'")),
+                };
+            }
+            "--delta-mm" => {
+                i += 1;
+                deltas = Some(vec![parse_f64("--delta-mm", val(args, i, a)?)?]);
+            }
+            "--delta-sweep" => {
+                i += 1;
+                deltas = Some(parse_sweep(val(args, i, a)?)?);
+            }
+            "--clockings" => {
+                i += 1;
+                clockings = parse_list(val(args, i, a)?)?;
+            }
+            "--static-deltas" => {
+                i += 1;
+                static_deltas = parse_list(val(args, i, a)?)?;
+            }
+            "--crossings-coil1" => {
+                i += 1;
+                crossings_coil1 = Some(parse_usize_list(val(args, i, a)?)?);
+            }
+            "--crossings-coil2" => {
+                i += 1;
+                crossings_coil2 = Some(parse_usize_list(val(args, i, a)?)?);
+            }
             "--span-probe" => span_probe = true,
-            "--csv" => { i += 1; csv_path = Some(val(args, i, a)?.to_string()); }
-            "--static-csv" => { i += 1; static_csv_path = Some(val(args, i, a)?.to_string()); }
-            "--span-csv" => { i += 1; span_csv_path = Some(val(args, i, a)?.to_string()); }
+            "--csv" => {
+                i += 1;
+                csv_path = Some(val(args, i, a)?.to_string());
+            }
+            "--static-csv" => {
+                i += 1;
+                static_csv_path = Some(val(args, i, a)?.to_string());
+            }
+            "--span-csv" => {
+                i += 1;
+                span_csv_path = Some(val(args, i, a)?.to_string());
+            }
             _ if a.starts_with("--") => return Err(format!("unknown flag: {a}")),
             _ => positional.push(a.clone()),
         }
         i += 1;
     }
     if positional.len() != 3 {
-        return Err(format!("expected 3 positional args <bananas.json> <u1.txt> <u2.txt>, got {}", positional.len()));
+        return Err(format!(
+            "expected 3 positional args <bananas.json> <u1.txt> <u2.txt>, got {}",
+            positional.len()
+        ));
     }
     if matches!(mode, Mode::Local) && halfwidth == 0 && !span_probe {
         return Err("--mode local requires --window-halfwidth > 0".to_string());
@@ -773,28 +926,57 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         banana_path: positional[0].clone(),
         umbilic1_path: positional[1].clone(),
         umbilic2_path: positional[2].clone(),
-        mode, halfwidth, face, kind, deltas, clockings, static_deltas,
-        crossings_coil1, crossings_coil2, span_probe, csv_path, static_csv_path, span_csv_path,
+        mode,
+        halfwidth,
+        face,
+        kind,
+        deltas,
+        clockings,
+        static_deltas,
+        crossings_coil1,
+        crossings_coil2,
+        span_probe,
+        csv_path,
+        static_csv_path,
+        span_csv_path,
     })
 }
 
 fn val<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str, String> {
-    args.get(i).map(String::as_str).ok_or_else(|| format!("{flag} requires a value"))
+    args.get(i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
 }
 fn parse_f64(label: &str, v: &str) -> Result<f64, String> {
     v.parse().map_err(|e| format!("parse {label} '{v}': {e}"))
 }
 fn parse_list(spec: &str) -> Result<Vec<f64>, String> {
-    spec.split(',').map(|s| parse_f64("list", s.trim())).collect()
+    spec.split(',')
+        .map(|s| parse_f64("list", s.trim()))
+        .collect()
 }
 fn parse_usize_list(spec: &str) -> Result<Vec<usize>, String> {
-    spec.split(',').map(|s| s.trim().parse::<usize>().map_err(|e| format!("usize '{s}': {e}"))).collect()
+    spec.split(',')
+        .map(|s| {
+            s.trim()
+                .parse::<usize>()
+                .map_err(|e| format!("usize '{s}': {e}"))
+        })
+        .collect()
 }
 fn parse_sweep(spec: &str) -> Result<Vec<f64>, String> {
     let p: Vec<&str> = spec.split(':').collect();
-    if p.len() != 3 { return Err(format!("--delta-sweep expects A:B:S, got '{spec}'")); }
-    let (a, b, s) = (parse_f64("A", p[0])?, parse_f64("B", p[1])?, parse_f64("S", p[2])?);
-    if s <= 0.0 || b < a { return Err("--delta-sweep needs S>0 and B>=A".to_string()); }
+    if p.len() != 3 {
+        return Err(format!("--delta-sweep expects A:B:S, got '{spec}'"));
+    }
+    let (a, b, s) = (
+        parse_f64("A", p[0])?,
+        parse_f64("B", p[1])?,
+        parse_f64("S", p[2])?,
+    );
+    if s <= 0.0 || b < a {
+        return Err("--delta-sweep needs S>0 and B>=A".to_string());
+    }
     let n = ((b - a) / s).round() as i64;
     Ok((0..=n.max(0)).map(|k| a + s * k as f64).collect())
 }
@@ -811,22 +993,32 @@ impl CsvWriter {
             Some(p) => {
                 if let Some(parent) = std::path::Path::new(p).parent() {
                     if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir '{}': {e}", parent.display()))?;
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("mkdir '{}': {e}", parent.display()))?;
                     }
                 }
-                let mut w = std::io::BufWriter::new(std::fs::File::create(p).map_err(|e| format!("create '{p}': {e}"))?);
-                w.write_all(header.as_bytes()).map_err(|e| format!("write header '{p}': {e}"))?;
+                let mut w = std::io::BufWriter::new(
+                    std::fs::File::create(p).map_err(|e| format!("create '{p}': {e}"))?,
+                );
+                w.write_all(header.as_bytes())
+                    .map_err(|e| format!("write header '{p}': {e}"))?;
                 Some((w, p.to_string()))
             }
             None => None,
         };
-        Ok(CsvWriter { sink, buf: String::new() })
+        Ok(CsvWriter {
+            sink,
+            buf: String::new(),
+        })
     }
     fn write(&mut self, args: std::fmt::Arguments) {
-        let Some((w, path)) = self.sink.as_mut() else { return; };
+        let Some((w, path)) = self.sink.as_mut() else {
+            return;
+        };
         self.buf.clear();
         let _ = self.buf.write_fmt(args);
-        w.write_all(self.buf.as_bytes()).unwrap_or_else(|e| panic!("write '{path}': {e}"));
+        w.write_all(self.buf.as_bytes())
+            .unwrap_or_else(|e| panic!("write '{path}': {e}"));
     }
     fn finish(mut self) -> Result<(), String> {
         if let Some((w, path)) = self.sink.as_mut() {
@@ -855,10 +1047,26 @@ mod tests {
                 [0.0, -1.0, 0.0],
             ],
             frames: Some(vec![
-                Frame { tangent: [0.0, 1.0, 0.0], radial: [1.0, 0.0, 0.0], tangential: [0.0, 0.0, 1.0] },
-                Frame { tangent: [-1.0, 0.0, 0.0], radial: [0.0, 1.0, 0.0], tangential: [0.0, 0.0, 1.0] },
-                Frame { tangent: [0.0, -1.0, 0.0], radial: [-1.0, 0.0, 0.0], tangential: [0.0, 0.0, 1.0] },
-                Frame { tangent: [1.0, 0.0, 0.0], radial: [0.0, -1.0, 0.0], tangential: [0.0, 0.0, 1.0] },
+                Frame {
+                    tangent: [0.0, 1.0, 0.0],
+                    radial: [1.0, 0.0, 0.0],
+                    tangential: [0.0, 0.0, 1.0],
+                },
+                Frame {
+                    tangent: [-1.0, 0.0, 0.0],
+                    radial: [0.0, 1.0, 0.0],
+                    tangential: [0.0, 0.0, 1.0],
+                },
+                Frame {
+                    tangent: [0.0, -1.0, 0.0],
+                    radial: [-1.0, 0.0, 0.0],
+                    tangential: [0.0, 0.0, 1.0],
+                },
+                Frame {
+                    tangent: [1.0, 0.0, 0.0],
+                    radial: [0.0, -1.0, 0.0],
+                    tangential: [0.0, 0.0, 1.0],
+                },
             ]),
             section: Some(UmbilicSection {
                 jacket_w_m: 0.024,

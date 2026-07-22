@@ -263,7 +263,10 @@ fn spawn_machine_when_loaded(
 /// settled and must keep [`spawn_machine_when_loaded`] waiting.
 fn gltf_settled(asset_server: &AssetServer, handle: &Handle<Gltf>) -> bool {
     asset_server.is_loaded_with_dependencies(handle)
-        || matches!(asset_server.load_state(handle), bevy::asset::LoadState::Failed(_))
+        || matches!(
+            asset_server.load_state(handle),
+            bevy::asset::LoadState::Failed(_)
+        )
 }
 
 fn spawn_gltf_nodes(
