@@ -30,9 +30,9 @@ use bevy::prelude::*;
 use bevy::window::WindowFocused;
 use std::collections::HashMap;
 
-use hbt_clearance_core::{Coil, CoilSet};
+use hbt_clearance_core::{Coil, CoilFamily, CoilSet};
 
-use crate::state::{CoilTag, Coils, CoilsChanged};
+use crate::state::{coil_id_for_solid, CoilSolidTag, CoilTag, Coils, CoilsChanged};
 
 /// Wires the perturbation state, the coil-drag observers, the frame external-change
 /// sync, the keyboard mode/axis/reset controls, the focus-loss cancel, and the HUD.
@@ -61,6 +61,7 @@ impl Plugin for CoilDragPlugin {
                     cancel_drag_on_focus_loss,
                     move_coil_key_input,
                     end_drag,
+                    sync_generated_solid_offsets,
                     sync_perturbation_hud,
                 )
                     .chain(),
@@ -343,6 +344,7 @@ fn on_coil_press(
     mode: Res<MoveCoilMode>,
     axis: Res<PerturbAxis>,
     perturbation: Res<CoilPerturbation>,
+    coils: Res<Coils>,
     coils_q: Query<&CoilTag>,
     mut drag: ResMut<CoilDrag>,
 ) {
@@ -352,6 +354,12 @@ fn on_coil_press(
     let Ok(tag) = coils_q.get(press.entity) else {
         return;
     };
+    let Some(coil) = coils.0.get(&tag.id) else {
+        return;
+    };
+    if coil.family() != CoilFamily::Banana {
+        return;
+    }
     // Refine an existing offset only when it is on the same axis; switching axis
     // starts fresh at zero (a coil carries one axis at a time).
     let start_steps = perturbation
@@ -425,6 +433,41 @@ fn end_drag(
         }
     }
     rebuild(&mut perturbation, &mut coils, &mut coils_changed);
+}
+
+/// Keep each loaded design's generated solid on the exact translation applied to
+/// its swept clearance geometry. Dynamic generated meshes are spawned at identity
+/// under `MachineRoot`, with their vertices already in the machine Z-up frame, so
+/// their local translation is the same Z-up offset used by [`translate_coil`].
+/// Built-in GLB solids have `design_id == None` and may carry authored node
+/// transforms; they are deliberately left untouched.
+fn sync_generated_solid_offsets(
+    perturbation: Res<CoilPerturbation>,
+    mut solids: Query<(&CoilSolidTag, &mut Transform)>,
+) {
+    if !perturbation.is_changed() {
+        return;
+    }
+    for (solid, mut transform) in &mut solids {
+        if solid.design_id.is_none() {
+            continue;
+        }
+        let translation = coil_id_for_solid(&perturbation.pristine, solid)
+            .and_then(|coil_id| {
+                perturbation
+                    .offsets
+                    .get(coil_id)
+                    .zip(perturbation.pristine.get(coil_id))
+            })
+            .map(|(offset, coil)| {
+                let [x, y, z] = offset.zup_vector(coil);
+                Vec3::new(x as f32, y as f32, z as f32)
+            })
+            .unwrap_or(Vec3::ZERO);
+        if transform.translation != translation {
+            transform.translation = translation;
+        }
+    }
 }
 
 /// Cancel an in-progress gesture when the window loses focus (mirrors
@@ -544,7 +587,7 @@ fn hud_text(
     let mut lines = Vec::new();
     if mode.0 {
         lines.push(format!(
-            "MOVE-COIL ON — drag a coil, snaps ±0.25/0.5 mm along {}",
+            "MOVE-COIL ON — drag a banana coil, snaps ±0.25/0.5 mm along {}",
             axis.label()
         ));
         lines.push("M: exit · X: axis · Backspace: reset".to_string());
@@ -571,6 +614,9 @@ fn hud_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::camera::NormalizedRenderTarget;
+    use bevy::picking::backend::HitData;
+    use bevy::picking::pointer::{Location, PointerId};
     use hbt_clearance_core::{compute, Params};
 
     fn coil(id: &str, points: Vec<[f64; 3]>) -> Coil {
@@ -651,6 +697,51 @@ mod tests {
     }
 
     #[test]
+    fn move_mode_does_not_start_a_banana_mount_nudge_on_an_umbilic() {
+        let umbilic = Coil {
+            id: "coil1".to_string(),
+            points: vec![[1.0, 0.0, 0.0]],
+            frames: Some(Vec::new()),
+            section: None,
+        };
+        let mut app = App::new();
+        app.insert_resource(MoveCoilMode(true))
+            .insert_resource(PerturbAxis::R)
+            .init_resource::<CoilPerturbation>()
+            .init_resource::<CoilDrag>()
+            .insert_resource(Coils(CoilSet::from_coils(vec![umbilic])))
+            .add_observer(on_coil_press);
+        let entity = app
+            .world_mut()
+            .spawn(CoilTag {
+                id: "coil1".to_string(),
+                kind: crate::state::CoilKind::Tube,
+            })
+            .id();
+
+        app.world_mut().trigger(Pointer::new(
+            PointerId::Mouse,
+            Location {
+                target: NormalizedRenderTarget::None {
+                    width: 0,
+                    height: 0,
+                },
+                position: Vec2::ZERO,
+            },
+            Press {
+                button: PointerButton::Primary,
+                hit: HitData::new(Entity::PLACEHOLDER, 0.0, None, None),
+            },
+            entity,
+        ));
+
+        assert!(
+            !app.world().resource::<CoilDrag>().is_active(),
+            "the banana mounting-tolerance grid must not perturb umbilic geometry"
+        );
+    }
+
+    #[test]
     fn perturbing_a_coil_changes_the_analytic_clearance_report() {
         // Two single-point coils 10 mm apart in z; +0.5 mm along z on the upper one
         // opens the coil↔coil gap to 10.5 mm.
@@ -720,6 +811,62 @@ mod tests {
         assert_eq!(
             app.world().resource::<CoilPerturbation>().applied,
             coils_now
+        );
+    }
+
+    #[test]
+    fn end_drag_moves_the_loaded_design_solid_with_its_clearance_geometry() {
+        let pristine = CoilSet::from_coils(vec![coil("json1:banana_001", vec![[1.0, 0.0, 0.010]])]);
+        let mut app = perturbed_app(pristine, HashMap::new());
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.add_plugins(CoilDragPlugin);
+        app.world_mut().resource_mut::<CoilDrag>().active = Some(ActiveDrag {
+            coil_id: "json1:banana_001".to_string(),
+            axis: PerturbAxis::Z,
+            start_steps: 0,
+            pending_steps: 2,
+            moved: true,
+        });
+        let solid = app
+            .world_mut()
+            .spawn((
+                crate::state::CoilSolidTag {
+                    mesh_id: "generated_coil_001".to_string(),
+                    design_id: Some(0),
+                    fallback_group: crate::state::Group::GeneratedCoil,
+                },
+                Transform::default(),
+            ))
+            .id();
+
+        app.update();
+
+        let translation = app
+            .world()
+            .entity(solid)
+            .get::<Transform>()
+            .unwrap()
+            .translation;
+        assert_eq!(
+            translation,
+            Vec3::new(0.0, 0.0, 0.5e-3),
+            "visible generated solid must follow the same exact translation as the swept clearance geometry"
+        );
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Backspace);
+        app.update();
+        let reset_translation = app
+            .world()
+            .entity(solid)
+            .get::<Transform>()
+            .unwrap()
+            .translation;
+        assert_eq!(
+            reset_translation,
+            Vec3::ZERO,
+            "reset must restore the generated solid together with the pristine clearance geometry"
         );
     }
 
