@@ -4,8 +4,8 @@
 //! static hardware set has ONE extra target appended: the `limiters-axisym`
 //! group, the real machine limiter as the surface of revolution of the
 //! `HBT.limiter` contour (four plasma-facing wall runs revolved into watertight
-//! slabs), harvested from a dedicated `limiters_axisym.glb` next to
-//! `hbt_assembly.glb`.
+//! slabs), harvested from the dedicated, committed
+//! `crates/core/assets/limiters_axisym.glb`.
 //!
 //! This exists so the swept-solid parry3d oracle can be pointed at the real
 //! limiter for the a0.145 keepout backfill confirmation WITHOUT disturbing the
@@ -34,7 +34,7 @@ use serde_json::json;
 /// Dedicated real-limiter asset (node `limiters_axisym`), built by
 /// `oracle_confirm/build_limiters_axisym_glb.py`.
 const LIMITER_AXISYM_GLB_PATH: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/../../../limiters_axisym.glb");
+    concat!(env!("CARGO_MANIFEST_DIR"), "/assets/limiters_axisym.glb");
 /// Registration of the confirmation-only real-limiter group (mirrors the
 /// key/label/node convention of the shared `HardwareGroup` inventory).
 const LIMITER_AXISYM_KEY: &str = "limiters-axisym";
@@ -154,6 +154,33 @@ fn severity_name(severity: HardwareSeverity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn limiter_asset_is_owned_by_the_standalone_repository() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .expect("crate manifest directory must exist");
+        let asset = Path::new(LIMITER_AXISYM_GLB_PATH)
+            .canonicalize()
+            .expect("limiter asset must exist");
+        assert!(
+            asset.starts_with(&manifest),
+            "limiter reporter must not depend on a parent-repository asset: {}",
+            asset.display()
+        );
+        let targets = load_hardware_targets(
+            LIMITER_AXISYM_GLB_PATH,
+            [(
+                LIMITER_AXISYM_KEY,
+                LIMITER_AXISYM_LABEL,
+                LIMITER_AXISYM_NODES,
+            )],
+        )
+        .expect("the committed limiter asset must load in a standalone clone");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].key, LIMITER_AXISYM_KEY);
+    }
 
     #[test]
     fn bracket_override_rejects_non_finite_dimensions() {
