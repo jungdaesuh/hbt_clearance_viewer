@@ -48,10 +48,10 @@ pub use interference::{
 };
 pub use params::Params;
 pub use render_artifact::{
-    parse_boozer_render_artifact, BoozerRenderArtifact, BoozerRenderSource, FluxSurfaceMesh,
-    RenderArtifactError, RenderValidationMetrics, RenderedCoil, RenderedMesh, WindingSurface,
-    ARTIFACT_TYPE, BANANA_TIP_MOUNTING_LAYOUT, BANANA_TIP_MOUNTING_LAYOUT_META_KEY,
-    COORDINATE_FRAME, SCHEMA_VERSION,
+    parse_boozer_render_artifact, BoozerRenderArtifact, BoozerRenderSource, CoilForce,
+    FluxSurfaceMesh, RenderArtifactError, RenderValidationMetrics, RenderedCoil, RenderedMesh,
+    WindingSurface, ARTIFACT_TYPE, BANANA_TIP_MOUNTING_COIL_COUNT, BANANA_TIP_MOUNTING_LAYOUT,
+    BANANA_TIP_MOUNTING_LAYOUT_META_KEY, COORDINATE_FRAME, SCHEMA_VERSION,
 };
 pub use shell_layout::{
     shell_outboard_segments, split_at_midplane, split_shell_solids, translated_fused_mesh,

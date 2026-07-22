@@ -1459,6 +1459,7 @@ fn loaded_info_from_artifact(
             .validation
             .and_then(|validation| validation.max_surface_offset_mm),
         retention_worst: artifact.source.retention_worst,
+        forces: artifact.source.forces.clone(),
     }
 }
 
@@ -1669,9 +1670,10 @@ mod tests {
             Some("generated_solid")
         );
         assert!(loaded_design.supports_banana_tip_mounting());
-        // Back-compat: an artifact whose source omits `retention_worst` loads with
-        // no retention (the `#[serde(default)]` field), never a parse failure.
+        // Back-compat: an artifact whose source omits `retention_worst`/`forces`
+        // loads with neither (the `#[serde(default)]` fields), never a parse failure.
         assert_eq!(loaded_design.retention_worst, None);
+        assert_eq!(loaded_design.forces, None);
 
         assert_eq!(app.world().resource::<Coils>().0.len(), 2);
         assert_eq!(app.world().resource::<LoadedJsonDesigns>().designs.len(), 1);
@@ -1715,6 +1717,44 @@ mod tests {
         assert_eq!(
             app.world().resource::<LoadedDesignInfo>().retention_worst,
             Some(0.9976)
+        );
+
+        std::fs::remove_file(artifact_path).expect("temporary drop fixture should be removable");
+    }
+
+    #[test]
+    fn viewer_artifact_threads_forces_to_loaded_design() {
+        // A producer-emitted `forces` block on the source flows to the loaded
+        // design's `forces` (the values the force arrows read), pairing key intact.
+        let forces_json = (0..10)
+            .map(|i| format!("{{\"coil\": {i}, \"net_force_n\": [{i}.0, 0.0, 0.0]}}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let artifact_text = BOOZER_ARTIFACT.replacen(
+            "\"conversion_mode\": \"generated_solid\",",
+            &format!("\"conversion_mode\": \"generated_solid\",\n    \"forces\": [{forces_json}],"),
+            1,
+        );
+        let artifact_path = write_temp_design(&artifact_text);
+        let mut app = drop_test_app();
+        let window = app.world_mut().spawn_empty().id();
+
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: artifact_path.clone(),
+        });
+        app.update();
+
+        let forces = app
+            .world()
+            .resource::<LoadedDesignInfo>()
+            .forces
+            .clone()
+            .expect("forces threaded onto the loaded design");
+        assert_eq!(forces.len(), 10);
+        assert_eq!(
+            forces.iter().find(|f| f.coil == 4).unwrap().net_force_n,
+            [4.0, 0.0, 0.0]
         );
 
         std::fs::remove_file(artifact_path).expect("temporary drop fixture should be removable");

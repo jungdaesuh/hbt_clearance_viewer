@@ -12,6 +12,7 @@ pub mod coils;
 mod contact_status;
 pub mod csv_load;
 pub mod cutaway;
+pub mod forces;
 pub mod materials;
 pub mod mounting;
 pub mod orient;
@@ -40,6 +41,7 @@ use coil_pairs::CoilPairsPlugin;
 use coils::CoilsPlugin;
 use csv_load::CsvPlugin;
 use cutaway::CutawayPlugin;
+use forces::ForceArrowsPlugin;
 use mounting::MountingPlugin;
 use orient::OrientPlugin;
 use picking::PickingPlugin;
@@ -97,6 +99,7 @@ pub fn build_app() -> App {
         CameraPlugin,
         CoilsPlugin,
         MountingPlugin,
+        ForceArrowsPlugin,
         CutawayPlugin,
         UiPlugin,
         PickingPlugin,

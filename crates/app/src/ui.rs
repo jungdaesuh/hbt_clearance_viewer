@@ -5428,6 +5428,17 @@ fn append_loaded_design(
             100.0 * retention
         ));
     }
+    // Force arrows are drawn for this design; the badge states their provenance so
+    // the arrows are never read as structural reactions or plasma-inclusive loads.
+    // Contract: `CoilForce` is vacuum-only by schema (see render_artifact.rs); the
+    // "vacuum-only" wording is pinned to that. If `CoilForce` ever gains a scope
+    // label, read it here so the badge cannot outlive the guarantee.
+    if let Some(forces) = &loaded_design.forces {
+        body.push_str(&format!(
+            "\nforces      {} coils · vacuum-only EM (schematic)",
+            forces.len()
+        ));
+    }
     if let Some(message) = &load_status.message {
         match load_status.severity {
             DesignLoadSeverity::Error => body.push_str(&format!("\n\nLast load error\n{message}")),
@@ -5545,6 +5556,35 @@ mod tests {
         assert!(
             !body.contains("retention"),
             "no retention line when the design carries no retention: {body}"
+        );
+    }
+
+    #[test]
+    fn loaded_design_badge_states_vacuum_force_provenance_only_when_present() {
+        // When force arrows are drawn, the badge names their coil count and marks
+        // them vacuum-only/schematic so they are never read as structural or
+        // plasma-inclusive loads; a design carrying no forces adds no line.
+        let forces: Vec<hbt_clearance_core::CoilForce> = (0..10)
+            .map(|coil| hbt_clearance_core::CoilForce {
+                coil,
+                net_force_n: [0.0, 0.0, 0.0],
+            })
+            .collect();
+        let with_forces =
+            LoadedDesignInfo::csv("champion.viewer.json", 10).with_forces(Some(forces));
+        let mut body = String::new();
+        append_loaded_design(&mut body, &with_forces, &DesignLoadStatus::default());
+        assert!(
+            body.contains("forces      10 coils · vacuum-only EM (schematic)"),
+            "force provenance line missing or mislabeled: {body}"
+        );
+
+        let no_forces = LoadedDesignInfo::csv("plain.viewer.json", 10);
+        let mut body = String::new();
+        append_loaded_design(&mut body, &no_forces, &DesignLoadStatus::default());
+        assert!(
+            !body.contains("forces"),
+            "no forces line when the design carries no force map: {body}"
         );
     }
 
