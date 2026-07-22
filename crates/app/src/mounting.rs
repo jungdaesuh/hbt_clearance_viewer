@@ -1,10 +1,10 @@
 //! Mounting-hardware overlay: the 5 diagonal bars + 5 posts that hold the banana
 //! coil tips next to the spools (the "banana-coil tip mounting concept").
 //!
-//! Geometry is the single source of truth from the study `mounting_bars_viz.py`:
-//! each banana coil contributes an upper tip (max-Z centerline point) and a lower
-//! tip (min-Z). A bar joins the upper tip of one coil to the lower tip of the
-//! partner coil; a post joins the inner-tip crossing pair. We render each as a
+//! The preserved design-study topology uses each banana coil's upper tip (max-Z
+//! centerline point) and lower tip (min-Z). A bar joins the upper tip of one coil
+//! to the lower tip of the partner coil; a post joins the inner-tip crossing pair.
+//! We render each as a
 //! `Cylinder` between the two tip points, so the overlay is derived entirely from
 //! the loaded coil geometry — no external artifact needed. Bars/posts are spawned
 //! `ChildOf(MachineRoot)` and use `clip_material` so they inherit the Z-up→Y-up
@@ -12,12 +12,16 @@
 
 use crate::coils::point_to_vec3;
 use crate::materials::{clip_material, ClipMaterial};
-use crate::state::{trailing_number, Coils, CoilsChanged, MachineRoot};
+use crate::state::{
+    split_scene_coil_id, trailing_number, Coils, CoilsChanged, LoadedDesignId, LoadedDesignInfo,
+    LoadedJsonDesigns, MachineRoot,
+};
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use hbt_clearance_core::coils::{Coil, CoilFamily};
 
 /// Bar/post partner pairs, `(upper-tip coil, lower-tip coil)`, indexed into the
-/// ordered banana-coil list. From `mounting_bars_viz.py` (`BAR_PAIRS`/`POST_PAIRS`).
+/// ordered banana-coil list, preserved from the mounting design study.
 const BAR_PAIRS: [(usize, usize); 5] = [(0, 9), (2, 7), (4, 5), (6, 3), (8, 1)];
 const POST_PAIRS: [(usize, usize); 5] = [(9, 8), (7, 0), (5, 2), (3, 4), (1, 6)];
 
@@ -27,8 +31,8 @@ const BANANA_COIL_COUNT: usize = 10;
 
 // SCHEMATIC display radii ONLY — deliberately thin so a strut reads as an
 // indicative rod, never as a hardware cross-section. These are NOT sourced from a
-// bar spec (the study SSOT `mounting_bars_viz.py` draws dimensionless lines, and the
-// real bar section is unspecified in this repo; the banana channel a bar must clear
+// bar spec (the design study used dimensionless lines, and the real bar section is
+// unspecified in this repo; the banana channel a bar must clear
 // is a ~46 mm Type-KK section, several times these). They carry NO clearance meaning
 // and must never be fed into an interference/keepout computation — the struts are a
 // visual overlay, so no clearance may be eyeballed against their fabricated surface.
@@ -56,9 +60,16 @@ fn needs_rebuild(coils: Res<Coils>, mut changed: MessageReader<CoilsChanged>) ->
     coils.is_added() || changed.read().count() > 0
 }
 
+#[derive(SystemParam)]
+struct MountingSources<'w> {
+    coils: Res<'w, Coils>,
+    loaded_design: Res<'w, LoadedDesignInfo>,
+    loaded_jsons: Res<'w, LoadedJsonDesigns>,
+}
+
 fn rebuild_mounting_hardware(
     mut commands: Commands,
-    coils: Res<Coils>,
+    sources: MountingSources,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ClipMaterial>>,
     existing: Query<Entity, With<MountingHardware>>,
@@ -71,63 +82,138 @@ fn rebuild_mounting_hardware(
         commands.entity(entity).despawn();
     }
 
-    let bananas: Vec<&Coil> = coils
+    let bananas: Vec<&Coil> = sources
+        .coils
         .0
         .iter()
         .filter(|c| c.family() == CoilFamily::Banana)
         .collect();
-    let Some(tips) = ordered_tips(&bananas) else {
+    let eligible_tip_sets: Vec<Vec<(Vec3, Vec3)>> = mounting_tip_sets(&bananas)
+        .into_iter()
+        .filter_map(|(scope, tips)| {
+            mounting_source_is_eligible(scope, &sources.loaded_design, &sources.loaded_jsons)
+                .then_some(tips)
+        })
+        .collect();
+    if eligible_tip_sets.is_empty() {
         return;
-    };
+    }
 
     let bar_mat = materials.add(clip_material(bar_material()));
     let post_mat = materials.add(clip_material(post_material()));
-    for &pair in &BAR_PAIRS {
-        let (a, b) = strut_endpoints(&tips, pair);
-        spawn_strut(
-            &mut commands,
-            &mut meshes,
-            bar_mat.clone(),
-            root,
-            a,
-            b,
-            BAR_RADIUS_M,
-        );
-    }
-    for &pair in &POST_PAIRS {
-        let (a, b) = strut_endpoints(&tips, pair);
-        spawn_strut(
-            &mut commands,
-            &mut meshes,
-            post_mat.clone(),
-            root,
-            a,
-            b,
-            POST_RADIUS_M,
-        );
+    for tips in eligible_tip_sets {
+        for &pair in &BAR_PAIRS {
+            let (a, b) = strut_endpoints(&tips, pair);
+            spawn_strut(
+                &mut commands,
+                &mut meshes,
+                bar_mat.clone(),
+                root,
+                a,
+                b,
+                BAR_RADIUS_M,
+            );
+        }
+        for &pair in &POST_PAIRS {
+            let (a, b) = strut_endpoints(&tips, pair);
+            spawn_strut(
+                &mut commands,
+                &mut meshes,
+                post_mat.clone(),
+                root,
+                a,
+                b,
+                POST_RADIUS_M,
+            );
+        }
     }
 }
 
 /// Per-coil `(upper tip, lower tip)` for the banana set, in canonical coil order —
 /// `None` unless there are exactly the [`BANANA_COIL_COUNT`] the pair tables index.
 ///
-/// Ordering is by the stable trailing-number id (the repo's cross-artifact
-/// correspondence rule, [`trailing_number`]), NOT raw iteration order, so the
-/// pairing pins to physical coil identity (`banana_001` ↔ `banana_010`, …) even if
-/// an artifact ever emits `coils[]` in a different order than the coil numbering.
-/// Pure so the canonicalization is unit-testable without an ECS world.
+/// Stable trailing numbers must cover 1 through 10 exactly once. Callers first
+/// group coils by source design, then independently check that design's typed
+/// mounting capability.
 fn ordered_tips(bananas: &[&Coil]) -> Option<Vec<(Vec3, Vec3)>> {
     if bananas.len() != BANANA_COIL_COUNT {
         return None;
     }
-    let mut ordered = bananas.to_vec();
-    ordered.sort_by_key(|c| trailing_number(&c.id));
-    Some(ordered.iter().map(|c| coil_tips(c)).collect())
+    let mut ordered: Vec<(usize, &Coil)> = bananas
+        .iter()
+        .map(|&coil| {
+            let (_, number) = mounting_identity(&coil.id)?;
+            Some((number, coil))
+        })
+        .collect::<Option<_>>()?;
+    ordered.sort_by_key(|(number, _)| *number);
+    if !ordered
+        .iter()
+        .enumerate()
+        .all(|(index, (number, _))| *number == index + 1)
+    {
+        return None;
+    }
+    Some(ordered.iter().map(|(_, coil)| coil_tips(coil)).collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MountingScope {
+    Csv,
+    Json(LoadedDesignId),
+}
+
+fn mounting_identity(id: &str) -> Option<(MountingScope, usize)> {
+    let (scope, local_id) = mounting_scope(id);
+    let number = usize::try_from(trailing_number(local_id)?).ok()?;
+    (1..=BANANA_COIL_COUNT)
+        .contains(&number)
+        .then_some((scope, number))
+}
+
+fn mounting_scope(id: &str) -> (MountingScope, &str) {
+    match split_scene_coil_id(id) {
+        Some((design_id, local_id)) => (MountingScope::Json(design_id), local_id),
+        None => (MountingScope::Csv, id),
+    }
+}
+
+fn mounting_tip_sets(bananas: &[&Coil]) -> Vec<(MountingScope, Vec<(Vec3, Vec3)>)> {
+    let mut groups: Vec<(MountingScope, Vec<&Coil>)> = Vec::new();
+    for &coil in bananas {
+        let (scope, _) = mounting_scope(&coil.id);
+        if let Some((_, coils)) = groups.iter_mut().find(|(candidate, _)| *candidate == scope) {
+            coils.push(coil);
+        } else {
+            groups.push((scope, vec![coil]));
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|(scope, coils)| ordered_tips(&coils).map(|tips| (scope, tips)))
+        .collect()
+}
+
+fn mounting_source_is_eligible(
+    scope: MountingScope,
+    loaded_design: &LoadedDesignInfo,
+    loaded_jsons: &LoadedJsonDesigns,
+) -> bool {
+    match scope {
+        MountingScope::Csv => {
+            loaded_jsons.is_empty() && loaded_design.supports_banana_tip_mounting()
+        }
+        MountingScope::Json(design_id) => loaded_jsons
+            .designs
+            .iter()
+            .find(|design| design.id == design_id && design.visible)
+            .is_some_and(|design| design.info.supports_banana_tip_mounting()),
+    }
 }
 
 /// Endpoints of a strut for one `(upper-tip coil, lower-tip coil)` pair: the
 /// UPPER tip of the first coil to the LOWER tip of the second — the join the
-/// study defines (`mounting_bars_viz.py`: `tips[tc][0] -> tips[bc][1]`).
+/// preserved design-study topology defines.
 fn strut_endpoints(tips: &[(Vec3, Vec3)], pair: (usize, usize)) -> (Vec3, Vec3) {
     let (upper_coil, lower_coil) = pair;
     (tips[upper_coil].0, tips[lower_coil].1)
@@ -210,6 +296,225 @@ fn post_material() -> StandardMaterial {
 mod tests {
     use super::*;
 
+    fn ten_banana_coils(id_prefix: &str) -> Vec<Coil> {
+        (1..=BANANA_COIL_COUNT)
+            .map(|n| {
+                let x = n as f64;
+                Coil::new(
+                    format!("{id_prefix}banana_{n:03}"),
+                    vec![[x, 0.0, 1.0], [x, 0.0, -1.0]],
+                )
+            })
+            .collect()
+    }
+
+    fn ten_numbered_csv_coils() -> Vec<Coil> {
+        (1..=BANANA_COIL_COUNT)
+            .map(|n| {
+                Coil::new(
+                    n.to_string(),
+                    vec![[n as f64, 0.0, 1.0], [n as f64, 0.0, -1.0]],
+                )
+            })
+            .collect()
+    }
+
+    fn eligible_info(source_name: &str) -> LoadedDesignInfo {
+        LoadedDesignInfo::csv(source_name, BANANA_COIL_COUNT).with_mounting_layout(Some(
+            hbt_clearance_core::BANANA_TIP_MOUNTING_LAYOUT.to_string(),
+        ))
+    }
+
+    fn mounting_test_app(info: LoadedDesignInfo, coils: Vec<Coil>) -> App {
+        mounting_test_app_with_jsons(info, coils, LoadedJsonDesigns::default())
+    }
+
+    fn mounting_test_app_with_jsons(
+        info: LoadedDesignInfo,
+        coils: Vec<Coil>,
+        loaded_jsons: LoadedJsonDesigns,
+    ) -> App {
+        let mut app = App::new();
+        app.add_message::<CoilsChanged>()
+            .insert_resource(Coils(hbt_clearance_core::CoilSet::from_coils(coils)))
+            .insert_resource(info)
+            .insert_resource(loaded_jsons)
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<ClipMaterial>::default())
+            .add_plugins(MountingPlugin);
+        app.world_mut().spawn(MachineRoot);
+        app
+    }
+
+    fn mounting_entity_count(app: &mut App) -> usize {
+        app.update();
+        let world = app.world_mut();
+        let mut query = world.query_filtered::<Entity, With<MountingHardware>>();
+        query.iter(world).count()
+    }
+
+    #[test]
+    fn mounting_requires_explicit_single_design_provenance() {
+        let mut bundled = mounting_test_app(
+            LoadedDesignInfo::bundled_default(BANANA_COIL_COUNT),
+            ten_banana_coils(""),
+        );
+        assert_eq!(
+            mounting_entity_count(&mut bundled),
+            0,
+            "the bundled ten-coil reference scene must not acquire mounting hardware"
+        );
+
+        let mut unrelated = mounting_test_app(
+            LoadedDesignInfo::csv("unrelated.csv", BANANA_COIL_COUNT),
+            ten_numbered_csv_coils(),
+        );
+        assert_eq!(
+            mounting_entity_count(&mut unrelated),
+            0,
+            "an unrelated external ten-coil design has no mounting provenance"
+        );
+
+        let all_coils = ten_banana_coils("");
+        let (first_five, second_five) = all_coils.split_at(5);
+        let mut jsons = LoadedJsonDesigns::default();
+        jsons.add(
+            eligible_info("first-half.viewer.json"),
+            hbt_clearance_core::Params::default(),
+            hbt_clearance_core::CoilSet::from_coils(first_five.to_vec()),
+            None,
+        );
+        jsons.add(
+            eligible_info("second-half.viewer.json"),
+            hbt_clearance_core::Params::default(),
+            hbt_clearance_core::CoilSet::from_coils(second_five.to_vec()),
+            None,
+        );
+        let aggregate = jsons.visible_coils().iter().cloned().collect();
+        let mut split_across_designs = mounting_test_app_with_jsons(
+            LoadedDesignInfo::csv("aggregate", BANANA_COIL_COUNT),
+            aggregate,
+            jsons,
+        );
+        assert_eq!(
+            mounting_entity_count(&mut split_across_designs),
+            0,
+            "mounting must never connect coils belonging to different JSON designs"
+        );
+
+        let mut canonical = mounting_test_app(
+            eligible_info("ten-banana-design.csv"),
+            ten_numbered_csv_coils(),
+        );
+        assert_eq!(
+            mounting_entity_count(&mut canonical),
+            BAR_PAIRS.len() + POST_PAIRS.len(),
+            "an explicitly eligible ten-banana design renders all five bars and five posts"
+        );
+
+        let mut jsons = LoadedJsonDesigns::default();
+        jsons.add(
+            eligible_info("eligible.viewer.json"),
+            hbt_clearance_core::Params::default(),
+            hbt_clearance_core::CoilSet::default(),
+            None,
+        );
+        let mut eligible_json = mounting_test_app_with_jsons(
+            LoadedDesignInfo::csv("unrelated-last-load", BANANA_COIL_COUNT),
+            ten_banana_coils("json1:"),
+            jsons,
+        );
+        assert_eq!(
+            mounting_entity_count(&mut eligible_json),
+            10,
+            "JSON eligibility comes from the scoped design, not last-loaded global provenance"
+        );
+
+        let mut jsons = LoadedJsonDesigns::default();
+        jsons.add(
+            LoadedDesignInfo::csv("unrelated.viewer.json", BANANA_COIL_COUNT),
+            hbt_clearance_core::Params::default(),
+            hbt_clearance_core::CoilSet::default(),
+            None,
+        );
+        let mut unrelated_json = mounting_test_app_with_jsons(
+            eligible_info("eligible-last-load"),
+            ten_banana_coils("json1:"),
+            jsons,
+        );
+        assert_eq!(
+            mounting_entity_count(&mut unrelated_json),
+            0,
+            "global eligibility cannot authorize an unrelated scoped JSON design"
+        );
+
+        let mut jsons = LoadedJsonDesigns::default();
+        jsons.add(
+            eligible_info("eligible.viewer.json"),
+            hbt_clearance_core::Params::default(),
+            hbt_clearance_core::CoilSet::from_coils(ten_banana_coils("")),
+            None,
+        );
+        jsons.add(
+            LoadedDesignInfo::csv("additional-unrelated.viewer.json", 1),
+            hbt_clearance_core::Params::default(),
+            hbt_clearance_core::CoilSet::from_coils(vec![Coil::new(
+                "banana_001".to_string(),
+                vec![[20.0, 0.0, 1.0], [20.0, 0.0, -1.0]],
+            )]),
+            None,
+        );
+        let aggregate = jsons.visible_coils().iter().cloned().collect();
+        let mut eligible_plus_unrelated =
+            mounting_test_app_with_jsons(LoadedDesignInfo::csv("aggregate", 11), aggregate, jsons);
+        assert_eq!(
+            mounting_entity_count(&mut eligible_plus_unrelated),
+            10,
+            "an additional visible design must not suppress an eligible design's mounting"
+        );
+
+        let mut jsons = LoadedJsonDesigns::default();
+        for name in ["first.viewer.json", "second.viewer.json"] {
+            jsons.add(
+                eligible_info(name),
+                hbt_clearance_core::Params::default(),
+                hbt_clearance_core::CoilSet::from_coils(ten_banana_coils("")),
+                None,
+            );
+        }
+        let aggregate = jsons.visible_coils().iter().cloned().collect();
+        let mut two_eligible =
+            mounting_test_app_with_jsons(LoadedDesignInfo::csv("aggregate", 20), aggregate, jsons);
+        assert_eq!(
+            mounting_entity_count(&mut two_eligible),
+            20,
+            "each eligible visible design receives its own ten mounting struts"
+        );
+    }
+
+    #[test]
+    fn mounting_plugin_tracks_real_to_bundled_to_real_transitions() {
+        let mut app =
+            mounting_test_app(eligible_info("ten-banana-design.csv"), ten_banana_coils(""));
+        assert_eq!(mounting_entity_count(&mut app), 10);
+
+        app.insert_resource(LoadedDesignInfo::bundled_default(BANANA_COIL_COUNT));
+        app.world_mut().write_message(CoilsChanged);
+        assert_eq!(
+            mounting_entity_count(&mut app),
+            0,
+            "returning to the bundled scene despawns existing mounting hardware"
+        );
+
+        app.insert_resource(eligible_info("ten-banana-design.csv"));
+        app.world_mut().write_message(CoilsChanged);
+        assert_eq!(
+            mounting_entity_count(&mut app),
+            10,
+            "loading the canonical design again restores mounting hardware"
+        );
+    }
+
     #[test]
     fn coil_tips_pick_extreme_z() {
         let coil = Coil::new(
@@ -250,13 +555,7 @@ mod tests {
         // feed them in REVERSED order, and assert the canonical order is recovered —
         // this is the regression a deleted `.sort_by_key` would slip past the other
         // tests (which hand-build an already-ordered `tips`).
-        let coils: Vec<Coil> = (1..=10)
-            .map(|n| {
-                let f = n as f64;
-                // upper tip = max-z, lower tip = min-z; x carries the coil number.
-                Coil::new(format!("banana_{n:03}"), vec![[f, 0.0, f], [f, 0.0, -f]])
-            })
-            .collect();
+        let coils = ten_banana_coils("");
         let shuffled: Vec<&Coil> = coils.iter().rev().collect();
 
         let tips = ordered_tips(&shuffled).expect("exactly ten bananas");

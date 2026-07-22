@@ -270,6 +270,7 @@ pub struct LoadedDesignInfo {
     pub contract_family: Option<String>,
     pub source_object_class: Option<String>,
     pub conversion_mode: Option<String>,
+    pub mounting_layout: Option<String>,
     pub source_sha256: Option<String>,
     pub vacuum_lineage_ok: Option<bool>,
     pub finite_current_lineage_ok: Option<bool>,
@@ -306,6 +307,7 @@ impl LoadedDesignInfo {
             contract_family: None,
             source_object_class: None,
             conversion_mode: None,
+            mounting_layout: None,
             source_sha256: None,
             vacuum_lineage_ok: None,
             finite_current_lineage_ok: None,
@@ -322,6 +324,17 @@ impl LoadedDesignInfo {
         self.source_kind == BUNDLED_DEFAULT_SOURCE_KIND
     }
 
+    pub fn supports_banana_tip_mounting(&self) -> bool {
+        !self.is_bundled_default()
+            && self.mounting_layout.as_deref()
+                == Some(hbt_clearance_core::BANANA_TIP_MOUNTING_LAYOUT)
+    }
+
+    pub fn with_mounting_layout(mut self, mounting_layout: Option<String>) -> Self {
+        self.mounting_layout = mounting_layout;
+        self
+    }
+
     pub fn csv(source_name: impl Into<String>, coil_count: usize) -> Self {
         Self {
             source_name: source_name.into(),
@@ -331,6 +344,7 @@ impl LoadedDesignInfo {
             contract_family: None,
             source_object_class: None,
             conversion_mode: None,
+            mounting_layout: None,
             source_sha256: None,
             vacuum_lineage_ok: None,
             finite_current_lineage_ok: None,
@@ -546,12 +560,20 @@ pub fn scene_coil_id(design_id: LoadedDesignId, coil_id: &str) -> String {
     format!("json{}:{}", design_id + 1, coil_id)
 }
 
+/// Split a scene-unique coil id into its loaded-design id and exact local coil id.
+/// Uses the first `:` emitted by [`scene_coil_id`], preserving any later delimiters
+/// in the local id instead of silently changing its identity.
+pub fn split_scene_coil_id(id: &str) -> Option<(LoadedDesignId, &str)> {
+    let (scope, local_id) = id.strip_prefix("json")?.split_once(':')?;
+    let human_index: LoadedDesignId = scope.parse().ok()?;
+    Some((human_index.checked_sub(1)?, local_id))
+}
+
 /// Recover the `LoadedDesignId` from a scene coil id produced by [`scene_coil_id`].
 /// Returns `None` for ids not in that scheme (e.g. raw CSV coil ids), so callers
 /// naturally skip non-design coils.
 pub fn design_id_of_scene_coil(id: &str) -> Option<LoadedDesignId> {
-    let n: LoadedDesignId = id.strip_prefix("json")?.split_once(':')?.0.parse().ok()?;
-    n.checked_sub(1)
+    split_scene_coil_id(id).map(|(design_id, _)| design_id)
 }
 
 /// Trailing numeric suffix of a coil or mesh id (`banana_006` → 6,
@@ -1312,6 +1334,11 @@ mod tests {
         assert_eq!(design_id_of_scene_coil("json5:c"), Some(4));
         // Raw CSV ids carry no design prefix, so the rollup skips them.
         assert_eq!(design_id_of_scene_coil("banana_001"), None);
+        assert_eq!(
+            split_scene_coil_id("json1:other:banana_001"),
+            Some((0, "other:banana_001")),
+            "local-id delimiters remain part of the local identity"
+        );
         assert_eq!(design_id_of_scene_coil("json:notanumber"), None);
     }
 
@@ -1559,6 +1586,11 @@ mod tests {
         assert_eq!(
             sample.source_git_hash,
             meta_value(&parsed.meta, "source_git_hash")
+        );
+        assert_eq!(
+            meta_value(&parsed.meta, "mounting_layout"),
+            hbt_clearance_core::BANANA_TIP_MOUNTING_LAYOUT,
+            "the checked-in sample and its exporter carry the typed mounting capability"
         );
     }
 
