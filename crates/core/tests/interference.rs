@@ -1239,6 +1239,8 @@ const GENERATED_GLB_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../app/assets/bananas_generated.glb"
 );
+const LIMITER_AXISYM_GLB_PATH: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/assets/limiters_axisym.glb");
 const FRAME_CONTRACT_JSON: &str = include_str!("../../app/assets/frame_contract.json");
 const COILS_JSON: &str = include_str!("golden/coils.json");
 const BOOZER_ARTIFACT_JSON: &str = include_str!("fixtures/boozer_render_artifact.json");
@@ -1388,6 +1390,29 @@ fn assert_bbox_in_metre_machine_band(label: &str, points: &[[f32; 3]]) {
     assert!(
         (0.05..=2.0).contains(&max_abs_component),
         "{label} max coordinate {max_abs_component} m should be HBT metre-scale"
+    );
+}
+
+#[test]
+fn limiter_asset_is_owned_by_the_standalone_repository() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .expect("crate manifest directory must exist");
+    let asset = std::path::Path::new(LIMITER_AXISYM_GLB_PATH)
+        .canonicalize()
+        .expect("limiter asset must exist");
+    assert!(
+        asset.starts_with(&manifest),
+        "limiter reporter must not depend on a parent-repository asset: {}",
+        asset.display()
+    );
+
+    let (document, buffers, _images) =
+        gltf::import(&asset).expect("the committed limiter asset must load in a standalone clone");
+    let limiter = extract_meshes(&document, &buffers, &["limiters_axisym"]);
+    assert!(
+        !limiter.indices.is_empty(),
+        "limiters_axisym must contain indexed surface geometry"
     );
 }
 
