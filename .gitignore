@@ -13,3 +13,6 @@ __pycache__/
 # Working design docs and implementation plans — kept local-only, not published.
 /docs/
 /IMPLEMENTATION_PLAN.md
+
+# Local resumption handoffs (not shared)
+.handoffs/
