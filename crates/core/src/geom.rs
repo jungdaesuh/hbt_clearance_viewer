@@ -446,17 +446,8 @@ pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
 /// clearance never disagree on outer size.
 fn coil_outer_half_extents(coil: &Coil, params: &Params) -> (f64, f64) {
     if coil.is_umbilic() {
-        let section = umbilic_section(coil);
-        (
-            params
-                .umb_jacket_w_mm
-                .map_or(section.jacket_w_m, |mm| mm / 1000.0)
-                / 2.0,
-            params
-                .umb_jacket_d_mm
-                .map_or(section.jacket_d_m, |mm| mm / 1000.0)
-                / 2.0,
-        )
+        let section = resolved_umbilic_section(coil, params);
+        (section.jacket_w_m / 2.0, section.jacket_d_m / 2.0)
     } else {
         (params.bracket_w_mm / 2000.0, params.bracket_d_mm / 2000.0)
     }
@@ -467,6 +458,19 @@ fn coil_outer_half_extents(coil: &Coil, params: &Params) -> (f64, f64) {
 /// meaningful for umbilic coils; callers gate on [`Coil::is_umbilic`] first.
 fn umbilic_section(coil: &Coil) -> UmbilicSection {
     coil.section.unwrap_or(LEGACY_UMBILIC_SECTION)
+}
+
+/// The effective umbilic section for the current audit: preserve the coil's
+/// supplied wire topology while applying any what-if outer-jacket dimensions.
+fn resolved_umbilic_section(coil: &Coil, params: &Params) -> UmbilicSection {
+    let mut section = umbilic_section(coil);
+    if let Some(width_mm) = params.umb_jacket_w_mm {
+        section.jacket_w_m = width_mm / 1000.0;
+    }
+    if let Some(depth_mm) = params.umb_jacket_d_mm {
+        section.jacket_d_m = depth_mm / 1000.0;
+    }
+    section
 }
 
 /// [`u_channel_from_params`] resolving both the frame (via [`coil_frames`]) and the
@@ -610,12 +614,13 @@ fn umbilic_pack_with_frames(coil: &[Point], fr: &[Frame], section: UmbilicSectio
 /// banana/CSV coil gets the filled rectangular bracket at the `Params` size and the
 /// winding-axis frame, identical to [`winding_pack_from_params`]; an umbilic coil
 /// gets its full [`umbilic_pack_with_frames`] cross-section (hollow jacket +
-/// wall-inset cavity + `wire_count` filaments, from its [`UmbilicSection`]) swept
-/// with its supplied design frame. The As-built display sweep for every coil.
+/// wall-inset cavity + `wire_count` filaments, from its resolved
+/// [`UmbilicSection`]) swept with its supplied design frame. The As-built display
+/// sweep for every coil.
 pub fn winding_pack_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
     let fr = coil_frames(coil, params.winding_r0);
     if coil.is_umbilic() {
-        umbilic_pack_with_frames(&coil.points, &fr, umbilic_section(coil))
+        umbilic_pack_with_frames(&coil.points, &fr, resolved_umbilic_section(coil, params))
     } else {
         let (half_w, half_d) = coil_outer_half_extents(coil, params);
         winding_pack_with_frames(&coil.points, &fr, half_w, half_d)

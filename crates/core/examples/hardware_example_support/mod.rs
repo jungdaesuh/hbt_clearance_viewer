@@ -4,15 +4,24 @@ pub const HARDWARE_GLB_PATH: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hbt_assembly.glb");
 
 pub fn load_static_hardware(glb_path: &str) -> Result<Vec<HardwareTarget>, gltf::Error> {
+    load_hardware_targets(
+        glb_path,
+        HardwareGroup::STATIC_HARDWARE
+            .iter()
+            .map(|group| (group.key(), group.label(), group.exact_node_names())),
+    )
+}
+
+/// Load named GLB node groups into keyed contact targets in input order.
+pub fn load_hardware_targets<'a>(
+    glb_path: &str,
+    groups: impl IntoIterator<Item = (&'a str, &'a str, &'a [&'a str])>,
+) -> Result<Vec<HardwareTarget>, gltf::Error> {
     let (document, buffers, _images) = gltf::import(glb_path)?;
-    Ok(HardwareGroup::STATIC_HARDWARE
-        .iter()
-        .map(|group| {
-            HardwareTarget::new(
-                group.key(),
-                group.label(),
-                extract_meshes(&document, &buffers, group.exact_node_names()),
-            )
+    Ok(groups
+        .into_iter()
+        .map(|(key, label, node_names)| {
+            HardwareTarget::new(key, label, extract_meshes(&document, &buffers, node_names))
         })
         .collect())
 }

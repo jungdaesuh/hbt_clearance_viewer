@@ -535,6 +535,42 @@ fn supplied_section_drives_the_swept_envelope_not_the_legacy_jacket() {
 }
 
 #[test]
+fn params_override_takes_precedence_over_the_supplied_umbilic_section() {
+    let section = UmbilicSection {
+        jacket_w_m: 0.024,
+        jacket_d_m: 0.007,
+        wire_layout: WireLayout::SingleLayer,
+        wire_count: 5,
+    };
+    let coil = umbilic_coil_with_section(section);
+    let params = Params {
+        umb_jacket_w_mm: Some(41.0),
+        umb_jacket_d_mm: Some(11.3),
+        ..Params::default()
+    };
+
+    let clearance = u_channel_from_params_framed(&coil, &params);
+    assert!(
+        (max_abs_x(&clearance) - 0.0205).abs() < 1e-6,
+        "what-if width override must replace the file-supplied 24 mm section"
+    );
+    assert!(
+        (max_abs_axis(&clearance, 1) - 0.00565).abs() < 1e-6,
+        "what-if depth override must replace the file-supplied 7 mm section"
+    );
+
+    let pack = winding_pack_from_params_framed(&coil, &params);
+    assert!(
+        (max_abs_x(&pack) - 0.0205).abs() < 1e-6,
+        "display pack and clearance envelope must share the width override"
+    );
+    assert!(
+        (max_abs_axis(&pack, 1) - 0.00565).abs() < 1e-6,
+        "display pack and clearance envelope must share the depth override"
+    );
+}
+
+#[test]
 fn banana_relief_probe_matches_legacy_centerline_sweep() {
     let params = Params::default();
     let banana = Coil::new("banana_test".to_string(), coil10());
