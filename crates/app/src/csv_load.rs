@@ -361,19 +361,17 @@ fn read_dropped_design_file(path: &Path) -> Result<DroppedDesignFile, String> {
 fn read_design_path(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path)
         .map_err(|err| format!("could not read design file '{}': {err}", path.display()))?;
-    decode_design_bytes(&bytes).map_err(|err| {
-        format!("could not decode design file '{}': {err}", path.display())
-    })
+    decode_design_bytes(bytes)
+        .map_err(|err| format!("could not decode design file '{}': {err}", path.display()))
 }
 
 /// Decode design-file bytes to UTF-8 text. Strips a leading UTF-8 BOM when present
 /// (Windows Notepad and some CAD exporters). Shared by drag-drop and the file dialog.
-fn decode_design_bytes(bytes: &[u8]) -> Result<String, String> {
-    let bytes = match bytes {
-        [0xEF, 0xBB, 0xBF, rest @ ..] => rest,
-        other => other,
-    };
-    String::from_utf8(bytes.to_vec()).map_err(|err| format!("not valid UTF-8: {err}"))
+fn decode_design_bytes(mut bytes: Vec<u8>) -> Result<String, String> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        bytes.drain(..3);
+    }
+    String::from_utf8(bytes).map_err(|err| format!("not valid UTF-8: {err}"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -483,7 +481,7 @@ fn design_file_dialog() -> rfd::AsyncFileDialog {
 
 #[cfg(target_arch = "wasm32")]
 fn decode_dialog_file(source_name: String, bytes: Vec<u8>) -> LoadedDesignResult {
-    match decode_design_bytes(&bytes) {
+    match decode_design_bytes(bytes) {
         Ok(text) => LoadedDesignResult::Loaded {
             source_name,
             source_path: None,
@@ -1666,16 +1664,19 @@ mod tests {
         // Windows Notepad / some exporters prefix UTF-8 with EF BB BF.
         let with_bom = b"\xEF\xBB\xBF{\"coils\":[]}";
         assert_eq!(
-            decode_design_bytes(with_bom).unwrap(),
+            decode_design_bytes(with_bom.to_vec()).unwrap(),
             "{\"coils\":[]}"
         );
-        assert_eq!(decode_design_bytes(b"plain").unwrap(), "plain");
+        assert_eq!(decode_design_bytes(b"plain".to_vec()).unwrap(), "plain");
     }
 
     #[test]
     fn source_name_keeps_extension_for_kind_inference() {
         // Use host-native separators so Path::file_name works on Linux CI and Windows.
-        let win_style = std::path::PathBuf::from("C:").join("Users").join("x").join("banana_01.json");
+        let win_style = std::path::PathBuf::from("C:")
+            .join("Users")
+            .join("x")
+            .join("banana_01.json");
         assert_eq!(source_name_for_path(&win_style), "banana_01.json");
         assert_eq!(
             source_name_for_path(std::path::Path::new("/tmp/umbilic_coil.txt")),

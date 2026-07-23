@@ -46,7 +46,8 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
 
-/// The one MIME type we accept: a newline-separated list of `file://` URIs.
+/// Canonical drop MIME: a newline-separated list of `file://` URIs. Parameterized
+/// variants of it are accepted too — see [`pick_uri_list_mime`].
 const URI_LIST: &str = "text/uri-list";
 
 /// Whether `HBT_WAYLAND_DND_DEBUG` is set — gates the per-event `[wl-dnd]` trace used to
@@ -123,11 +124,14 @@ struct DndState {
     seat: Option<WlSeat>,
     manager: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
-    /// The offer for the in-flight drag (set on `data_offer`/`enter`, cleared on leave/drop).
+    /// The offer for the in-flight drag (set on `enter`, destroyed+cleared on leave/drop).
     offer: Option<WlDataOffer>,
     /// Serial from the last `enter`, needed to re-`accept` on motion (accept has no serial
     /// of its own; it references the enter that started the drag).
     enter_serial: u32,
+    /// Whether the compositor delivered a usable `wl_data_offer.action` for the drag in
+    /// flight. `finish` without it is a protocol error — fatal on the shared connection.
+    action_negotiated: bool,
     /// File paths extracted on `drop`, drained into [`FileDragAndDrop`] by [`drive_wayland_dnd`].
     dropped: Vec<PathBuf>,
     /// Pending hover affordance: `Some(true)` = enter, `Some(false)` = leave/cancel.
@@ -351,10 +355,11 @@ impl Dispatch<WlDataDevice, ()> for DndState {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            // A new drag introduces its offer before `enter`; remember it.
+            // Introduces the offer for an upcoming `enter` (drag) or `selection`
+            // (clipboard). Not stored: `enter` carries the drag offer itself, and caching
+            // here would let a clipboard offer clobber an in-flight drag's offer.
             wl_data_device::Event::DataOffer { id } => {
                 trace_dnd!("data_offer (new offer v{})", id.version());
-                state.offer = Some(id);
             }
             // Drag entered our surface: accept `text/uri-list` so the compositor allows a drop.
             wl_data_device::Event::Enter {
@@ -366,8 +371,8 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                     .data::<OfferMimes>()
                     .map(OfferMimes::snapshot)
                     .unwrap_or_default();
-                // Some portals advertise `text/uri-list` with charset params or as
-                // `text/x-moz-url`; accept any URI-list-ish type so Nautilus/Dolphin drops land.
+                // Some portals advertise `text/uri-list` with charset params; accept any
+                // URI-list variant so Nautilus/Dolphin drops land.
                 let accepted_mime = pick_uri_list_mime(&mimes);
                 let wants = accepted_mime.is_some();
                 trace_dnd!(
@@ -386,6 +391,7 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                     offer.accept(serial, None);
                 }
                 state.enter_serial = serial;
+                state.action_negotiated = false;
                 state.offer = Some(offer);
                 // Flush now: the compositor must see our `accept` while the pointer is still
                 // over the window, or it shows the "no-drop" cursor and never sends `drop`.
@@ -410,7 +416,10 @@ impl Dispatch<WlDataDevice, ()> for DndState {
             }
             wl_data_device::Event::Leave => {
                 trace_dnd!("LEAVE (drag left window / cancelled)");
-                state.offer = None;
+                // Spec: "The client must destroy the wl_data_offer introduced at enter time."
+                if let Some(offer) = state.offer.take() {
+                    offer.destroy();
+                }
                 state.hover = Some(false);
             }
             wl_data_device::Event::Drop => {
@@ -419,25 +428,34 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                         .data::<OfferMimes>()
                         .map(OfferMimes::snapshot)
                         .unwrap_or_default();
-                    let mime = pick_uri_list_mime(&mimes).unwrap_or(URI_LIST);
-                    trace_dnd!("DROP → receiving {mime}");
-                    match receive_uri_list(conn, &offer, mime) {
-                        Some(text) => {
-                            let paths = parse_uri_list(&text);
-                            trace_dnd!(
-                                "received {} byte(s), parsed {} path(s): {paths:?}",
-                                text.len(),
-                                paths.len()
-                            );
-                            state.dropped.extend(paths);
+                    match pick_uri_list_mime(&mimes) {
+                        Some(mime) => {
+                            trace_dnd!("DROP → receiving {mime}");
+                            match receive_uri_list(conn, &offer, mime) {
+                                Some(text) => {
+                                    let paths = parse_uri_list(&text);
+                                    trace_dnd!(
+                                        "received {} byte(s), parsed {} path(s): {paths:?}",
+                                        text.len(),
+                                        paths.len()
+                                    );
+                                    state.dropped.extend(paths);
+                                }
+                                None => trace_dnd!("DROP receive failed (empty/timeout/non-utf8)"),
+                            }
+                            // `finish` is only legal after a non-NULL `accept` *and* a
+                            // received `wl_data_offer.action`; violating either is a
+                            // protocol error, fatal for the whole shared winit connection.
+                            if offer.version() >= 3 && state.action_negotiated {
+                                offer.finish();
+                            }
                         }
-                        None => trace_dnd!("DROP receive failed (empty/timeout/non-utf8)"),
+                        // We accepted NULL at enter (nothing usable advertised), yet the
+                        // compositor dropped anyway: nothing to receive, `finish` illegal.
+                        None => trace_dnd!("DROP without accepted mime; mimes={mimes:?}"),
                     }
                     // Drop ends the hover (csv_load clears DropHover on DroppedFile too).
                     state.hover = Some(false);
-                    if offer.version() >= 3 {
-                        offer.finish();
-                    }
                     offer.destroy();
                 } else {
                     trace_dnd!("DROP with no active offer (missed enter?)");
@@ -458,40 +476,51 @@ impl Dispatch<WlDataDevice, ()> for DndState {
 
 impl Dispatch<WlDataOffer, OfferMimes> for DndState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &WlDataOffer,
         event: wl_data_offer::Event,
         data: &OfferMimes,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event {
-            trace_dnd!("offer advertises mime: {mime_type}");
-            if let Ok(mut mimes) = data.0.lock() {
-                mimes.push(mime_type);
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
+                trace_dnd!("offer advertises mime: {mime_type}");
+                if let Ok(mut mimes) = data.0.lock() {
+                    mimes.push(mime_type);
+                }
             }
+            // Dnd-action negotiation result (drag offers only); prerequisite for `finish`.
+            wl_data_offer::Event::Action { dnd_action } => {
+                let negotiated = dnd_action
+                    .into_result()
+                    .is_ok_and(|action| !action.is_empty());
+                trace_dnd!("offer action negotiated: {dnd_action:?} (usable={negotiated})");
+                state.action_negotiated = negotiated;
+            }
+            _ => {}
         }
     }
 }
 
-/// Prefer plain `text/uri-list`; accept common portal variants so desktop file managers work.
+/// Choose the advertised mime we `accept`/`receive`, echoing the source's exact spelling
+/// (sources match the accepted string verbatim). Prefer plain `text/uri-list`, then any
+/// parameterized variant some portals advertise (e.g. `text/uri-list;charset=utf-8`).
+///
+/// `text/x-moz-url` is deliberately rejected: its payload is UTF-16, which
+/// [`parse_uri_list`] (UTF-8, `file://`-only) can never extract a path from, so accepting
+/// it would advertise a drop the viewer then silently ignores.
 fn pick_uri_list_mime(mimes: &[String]) -> Option<&str> {
-    const CANDIDATES: &[&str] = &[
-        URI_LIST,
-        "text/uri-list;charset=utf-8",
-        "text/x-moz-url",
-    ];
-    for candidate in CANDIDATES {
-        if mimes.iter().any(|m| m.eq_ignore_ascii_case(candidate)) {
-            return Some(*candidate);
-        }
+    fn is_uri_list_variant(mime: &str) -> bool {
+        let bytes = mime.as_bytes();
+        bytes.len() > URI_LIST.len()
+            && bytes[..URI_LIST.len()].eq_ignore_ascii_case(URI_LIST.as_bytes())
+            && bytes[URI_LIST.len()] == b';'
     }
     mimes
         .iter()
-        .find(|m| {
-            let lower = m.to_ascii_lowercase();
-            lower == URI_LIST || lower.starts_with("text/uri-list;")
-        })
+        .find(|m| m.eq_ignore_ascii_case(URI_LIST))
+        .or_else(|| mimes.iter().find(|m| is_uri_list_variant(m)))
         .map(String::as_str)
 }
 
@@ -617,6 +646,29 @@ mod tests {
             "text/uri-list".into(),
         ];
         assert_eq!(pick_uri_list_mime(&mimes), Some("text/uri-list"));
-        assert_eq!(pick_uri_list_mime(&["application/octet-stream".into()]), None);
+        assert_eq!(
+            pick_uri_list_mime(&["application/octet-stream".into()]),
+            None
+        );
+    }
+
+    #[test]
+    fn pick_uri_list_mime_echoes_the_advertised_spelling() {
+        // Sources compare the accepted string verbatim; echo their case, not ours.
+        assert_eq!(
+            pick_uri_list_mime(&["Text/URI-List".into()]),
+            Some("Text/URI-List")
+        );
+        assert_eq!(
+            pick_uri_list_mime(&["text/URI-list;charset=utf-8".into()]),
+            Some("text/URI-list;charset=utf-8")
+        );
+    }
+
+    #[test]
+    fn pick_uri_list_mime_rejects_utf16_moz_url() {
+        // text/x-moz-url bodies are UTF-16: parse_uri_list can never yield a path, so
+        // accepting it would show a droppable cursor for a drop that goes nowhere.
+        assert_eq!(pick_uri_list_mime(&["text/x-moz-url".into()]), None);
     }
 }

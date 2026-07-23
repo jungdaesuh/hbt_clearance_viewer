@@ -20,7 +20,14 @@ default = ["wayland_dnd"]
 #   Linux Wayland — this feature enables the wl_data_device bridge (winit has no Wayland DnD)
 # Disable only if a compositor races badly with the bridge; then use Load design / L
 # or HBT_FORCE_X11=1 (XWayland XDND; may be unstable on some NVIDIA stacks).
-wayland_dnd = []
+# The dep: entries only exist under the Linux target table, so the feature is a
+# no-op (module and deps both absent) on every other platform.
+wayland_dnd = [
+    "dep:raw-window-handle",
+    "dep:rustix",
+    "dep:wayland-backend",
+    "dep:wayland-client",
+]
 
 [dependencies]
 # Default features include the WebGL2 backend (kept for the eventual wasm build);
@@ -35,10 +42,10 @@ serde_json = { workspace = true }
 # Linux native only: experimental wl_data_device listener (feature wayland_dnd).
 # system/client_system wrap winit's live libwayland display so drops hit our window.
 [target.'cfg(all(target_os = "linux", not(target_arch = "wasm32")))'.dependencies]
-raw-window-handle = "0.6"
-rustix = { version = "1", features = ["event", "pipe"] }
-wayland-backend = { version = "0.3", features = ["client_system"] }
-wayland-client = { version = "0.31", features = ["system"] }
+raw-window-handle = { version = "0.6", optional = true }
+rustix = { version = "1", features = ["event", "pipe"], optional = true }
+wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+wayland-client = { version = "0.31", features = ["system"], optional = true }
 
 # Web (wasm32) build only — never compiled into the native binary.
 #   console_error_panic_hook: readable panic messages in the browser console.

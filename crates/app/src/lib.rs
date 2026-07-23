@@ -184,7 +184,7 @@ fn macos_bundle_assets_path(executable: &Path) -> Option<PathBuf> {
     (executable_dir.file_name()? == "MacOS"
         && contents.file_name()? == "Contents"
         && app_bundle.extension().is_some_and(|ext| ext == "app"))
-        .then(|| contents.join("Resources").join("assets"))
+    .then(|| contents.join("Resources").join("assets"))
 }
 
 /// The HTML lighting rig, in Bevy-appropriate (physically-based) magnitudes that
