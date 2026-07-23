@@ -605,13 +605,14 @@ fn cursor_hover_state(
     (hovered_selectable, hovered_movable_coil)
 }
 
-/// Drive the primary window's [`CursorIcon`] from the live move-coil state
-/// and authoritative picking hover ([`move_coil_cursor`]). This queues its write in
-/// [`PostUpdate`]: Bevy flushes the command after selection's direct hover write and
-/// before winit consumes cursor changes in [`Last`]. It checks every frame because
-/// selection is another producer; only the final icon write is conditional, so
-/// stable frames do not churn the window component or winit. A bare `App` with no
-/// primary window simply no-ops.
+/// Drive the primary window's [`CursorIcon`] from the live move-coil state and
+/// authoritative picking hover ([`move_coil_cursor`]). coil_drag is the sole cursor
+/// authority — its combined hover/move policy also covers the plain pointer/arrow the
+/// selection plugin used to write. The write is queued in [`PostUpdate`] as a
+/// component entry so it inserts the icon when the window has none yet and otherwise
+/// mutates only on a real change, so stable frames do not churn the window component
+/// or winit (which consumes the icon in [`Last`]). It recomputes every frame because
+/// the hover state is external. A bare `App` with no primary window simply no-ops.
 fn sync_move_coil_cursor(
     mode: Res<MoveCoilMode>,
     drag: Res<CoilDrag>,
@@ -634,10 +635,11 @@ fn sync_move_coil_cursor(
     }
 }
 
-/// Queue the equality check as well as the cursor mutation. The command observes
-/// the value after every direct `PostUpdate` writer has run, so arbitration remains
-/// correct regardless of the systems' execution order without marking an unchanged
-/// icon as changed every frame.
+/// Queue the cursor write as an idempotent component entry: insert it when the window
+/// has none, and mutate only when the value actually differs. The `and_modify` closure
+/// reads the live component at command-apply time, so the write stays correct even if a
+/// later `PostUpdate` system also touched the cursor, without marking an unchanged icon
+/// as changed every frame.
 fn queue_cursor_update(commands: &mut Commands, window: Entity, desired: CursorIcon) {
     commands
         .entity(window)
@@ -1189,7 +1191,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_cursor_arbitration_overrides_a_later_direct_hover_write() {
+    fn queued_cursor_write_reconciles_against_a_later_direct_write() {
         let mut world = World::new();
         let window = world.spawn(CursorIcon::System(SystemCursorIcon::Grab)).id();
         let mut queue = CommandQueue::default();
@@ -1211,7 +1213,8 @@ mod tests {
         assert_eq!(
             world.entity(window).get::<CursorIcon>(),
             Some(&CursorIcon::System(SystemCursorIcon::Grab)),
-            "deferred arbitration must compare after direct PostUpdate writers"
+            "the queued entry must compare against the live value at apply time, so it \
+             stays correct even if another PostUpdate system writes the cursor first"
         );
     }
 }

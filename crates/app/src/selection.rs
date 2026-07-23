@@ -14,7 +14,6 @@
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
 
 use hbt_clearance_core::{HardwareSeverity, HardwareViolation};
 
@@ -50,8 +49,10 @@ impl Plugin for SelectionPlugin {
             // `PostUpdate`: after the coil recolour (`coils::apply_color`) and the
             // hardware tint (`scene::tint_hardware_on_violations`) have written the
             // base emissive this frame, so the pop is layered on top of their value
-            // and re-captured if they overwrote it (no cross-plugin clobber).
-            .add_systems(PostUpdate, (apply_emphasis, apply_hover_cursor));
+            // and re-captured if they overwrote it (no cross-plugin clobber). The
+            // window cursor is owned solely by `coil_drag::sync_move_coil_cursor`,
+            // whose combined hover/move policy subsumes the old pointer affordance.
+            .add_systems(PostUpdate, apply_emphasis);
     }
 }
 
@@ -465,9 +466,10 @@ type SelectableHover<'w, 's> = Query<
     )>,
 >;
 
-/// Track the hovered selectable entity so [`apply_emphasis`] can pop it and
-/// [`apply_hover_cursor`] can switch the pointer. Only meshes that carry a
-/// `CoilTag` / `GroupTag` / `ViolationMarker` count as hover targets.
+/// Track the hovered selectable entity so [`apply_emphasis`] can pop it. Only meshes
+/// that carry a `CoilTag` / `GroupTag` / `ViolationMarker` count as hover targets. The
+/// hover *cursor* is driven separately by `coil_drag` from the raw picking
+/// [`HoverMap`], so it is not a consumer of this tracker.
 fn on_hover_enter(
     over: On<Pointer<Over>>,
     selectable: SelectableHover,
@@ -756,28 +758,6 @@ fn add(base: LinearRgba, pop: LinearRgba) -> LinearRgba {
         (base.green + pop.green).min(1.0),
         (base.blue + pop.blue).min(1.0),
     )
-}
-
-/// Switch the window cursor to a pointer while hovering a selectable mesh, and back
-/// to the default otherwise — the standard "this is clickable" affordance.
-fn apply_hover_cursor(
-    hovered: Res<Hovered>,
-    mut windows: Query<&mut CursorIcon, With<PrimaryWindow>>,
-) {
-    if !hovered.is_changed() {
-        return;
-    }
-    let Ok(mut cursor) = windows.single_mut() else {
-        return;
-    };
-    let icon = if hovered.0.is_some() {
-        CursorIcon::System(SystemCursorIcon::Pointer)
-    } else {
-        CursorIcon::System(SystemCursorIcon::Default)
-    };
-    if *cursor != icon {
-        *cursor = icon;
-    }
 }
 
 #[cfg(test)]
