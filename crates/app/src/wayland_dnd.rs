@@ -12,10 +12,10 @@
 //! dragged over, so a fresh connection would never see drops on winit's window. Instead we
 //! wrap winit's live `wl_display` (obtained via [`RawHandleWrapper::get_display_handle`])
 //! with [`Backend::from_foreign_display`] and open a **second event queue on the same
-//! connection**. libwayland is the single authority: when winit reads the socket each
-//! frame, it routes events for *our* proxies (registry/seat/data-device/offers) into *our*
-//! queue; we drain it with [`EventQueue::dispatch_pending`] from a main-thread Bevy system.
-//! We never read the socket or disconnect the display ourselves — winit owns that.
+//! connection**. When winit (or our optional self-read) reads the socket, libwayland
+//! routes events for *our* proxies into *our* queue; we drain it with
+//! [`EventQueue::dispatch_pending`] from a main-thread Bevy system. Self-read is
+//! prepare_read → poll(fd, 0) → read only if ready (never disconnects the display).
 //!
 //! # Status: prototype
 //!
@@ -202,16 +202,11 @@ fn drive_wayland_dnd(
     let _ = conn.flush();
 
     // If winit isn't pumping our queue (e.g. window unfocused mid-drag), read the socket
-    // ourselves. `prepare_read` returns None when events are still pending; non-blocking.
+    // ourselves. Official wayland-client pattern: prepare_read → poll fd (timeout 0) →
+    // only then read; dropping the guard cancels a prepared read when the fd is idle.
+    // Calling `read()` without polling can block the Bevy main thread (Codex P1 / libwayland).
     if self_read_enabled() {
-        if let Some(guard) = conn.prepare_read() {
-            if guard.read().is_ok() {
-                match queue.dispatch_pending(state) {
-                    Ok(n) if n > 0 => trace_dnd!("self-read dispatched {n} event(s)"),
-                    _ => {}
-                }
-            }
-        }
+        try_self_read_socket(conn, queue, state);
     }
 
     // One-shot confirmation; startup status line is owned by `platform` (SSOT).
@@ -524,32 +519,76 @@ fn pick_uri_list_mime(mimes: &[String]) -> Option<&str> {
         .map(String::as_str)
 }
 
-/// Ask the compositor for the drop payload and read it off the transfer pipe. Bounded so a
-/// misbehaving compositor cannot freeze the render loop; the payload is a few short URIs.
-fn receive_uri_list(conn: &Connection, offer: &WlDataOffer, mime: &str) -> Option<String> {
+/// Non-blocking self-read of the Wayland socket (Codex P1).
+///
+/// Matches the wayland-client `blocking_read` helper shape, but uses a **zero** poll
+/// timeout so idle frames never stall Bevy. Guard drop cancels prepare_read when not ready.
+fn try_self_read_socket(conn: &Connection, queue: &mut EventQueue<DndState>, state: &mut DndState) {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use rustix::io::Errno;
+
+    let Some(guard) = conn.prepare_read() else {
+        return;
+    };
+    let fd = guard.connection_fd();
+    let mut fds = [PollFd::new(&fd, PollFlags::IN | PollFlags::ERR)];
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match poll(&mut fds, Some(&zero)) {
+        // Not ready: drop guard → cancel prepared read (do not call read()).
+        Ok(0) => {}
+        Ok(_)
+            if !fds[0]
+                .revents()
+                .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP) => {}
+        Ok(_) => match guard.read() {
+            Ok(_) => match queue.dispatch_pending(state) {
+                Ok(n) if n > 0 => trace_dnd!("self-read dispatched {n} event(s)"),
+                _ => {}
+            },
+            // WouldBlock / other: nothing to do this frame.
+            Err(err) => trace_dnd!("self-read: {err}"),
+        },
+        Err(Errno::INTR) => {}
+        Err(err) => trace_dnd!("self-read poll: {err}"),
+    }
+}
+
+/// Overall wall-clock budget for a single drop payload transfer (tiny `text/uri-list`).
+const RECEIVE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Ask the compositor for the drop payload and read it off the transfer pipe.
+///
+/// Drains until **EOF** or the overall [`RECEIVE_DEADLINE`] (Codex P2): a multi-chunk
+/// writer with gaps longer than a short per-read quiet period must still complete.
+fn receive_uri_list(conn: &Connection, offer: &WlDataOffer, mime: &str) -> Option<String> {
+    use rustix::event::{poll, PollFd, PollFlags};
     use rustix::io::{read, Errno};
     use rustix::pipe::{pipe_with, PipeFlags};
+    use std::time::Instant;
 
     let (reader, writer) = pipe_with(PipeFlags::CLOEXEC).ok()?;
     offer.receive(mime.to_string(), writer.as_fd());
     drop(writer); // our copy of the write end; the compositor keeps its own and closes on finish
-    conn.flush().ok()?; // deliver the `receive` request before we block on the pipe
+    conn.flush().ok()?; // deliver the `receive` request before we wait on the pipe
 
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    // rustix 1.x takes `Option<&Timespec>` (not milliseconds like 0.38).
-    let mut timeout = Timespec {
-        tv_sec: 1,
-        tv_nsec: 0,
-    };
+    let deadline = Instant::now() + RECEIVE_DEADLINE;
     loop {
-        let mut fds = [PollFd::new(&reader, PollFlags::IN)];
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break; // overall budget exhausted — return whatever we have (may be incomplete)
+        }
+        let timeout = duration_to_timespec(remaining);
+        let mut fds = [PollFd::new(&reader, PollFlags::IN | PollFlags::HUP)];
         match poll(&mut fds, Some(&timeout)) {
-            Ok(0) => break, // timed out — give up rather than hang the frame
+            Ok(0) => break, // no more data before deadline
             Ok(_) if !fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP) => break,
             Ok(_) => match read(&reader, &mut chunk) {
-                Ok(0) => break, // EOF: compositor finished writing
+                Ok(0) => break, // EOF: source closed the write end — transfer complete
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 Err(Errno::INTR) | Err(Errno::AGAIN) => continue,
                 Err(_) => break,
@@ -557,13 +596,16 @@ fn receive_uri_list(conn: &Connection, offer: &WlDataOffer, mime: &str) -> Optio
             Err(Errno::INTR) => continue,
             Err(_) => break,
         }
-        // Subsequent reads should be immediate; keep a small ceiling.
-        timeout = Timespec {
-            tv_sec: 0,
-            tv_nsec: 200_000_000,
-        };
     }
     String::from_utf8(buf).ok()
+}
+
+fn duration_to_timespec(d: std::time::Duration) -> rustix::event::Timespec {
+    rustix::event::Timespec {
+        tv_sec: d.as_secs() as i64,
+        // Clamp subsec nanos to i64 (always fine for Duration).
+        tv_nsec: i64::from(d.subsec_nanos()),
+    }
 }
 
 /// Parse a `text/uri-list` body into local file paths, ignoring comments/blank lines and
@@ -576,8 +618,20 @@ fn parse_uri_list(text: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Strip a case-insensitive `file://` scheme (RFC 3986 schemes are case-insensitive).
+fn strip_file_scheme(uri: &str) -> Option<&str> {
+    const PREFIX: &[u8] = b"file://";
+    let bytes = uri.as_bytes();
+    if bytes.len() >= PREFIX.len() && bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        // Safe: PREFIX is ASCII, so the split is on a char boundary.
+        Some(&uri[PREFIX.len()..])
+    } else {
+        None
+    }
+}
+
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let after_scheme = uri.strip_prefix("file://")?;
+    let after_scheme = strip_file_scheme(uri)?;
     // `file:///path` → authority empty; `file://host/path` → skip the authority.
     let path_start = after_scheme.find('/')?;
     let decoded = percent_decode(&after_scheme[path_start..]);
@@ -636,6 +690,35 @@ mod tests {
         );
         assert_eq!(file_uri_to_path("/not/a/uri"), None);
         assert_eq!(file_uri_to_path("file://"), None);
+    }
+
+    #[test]
+    fn file_uri_scheme_is_case_insensitive() {
+        // RFC 3986: schemes are case-insensitive. Codex P2 — mixed-case producers
+        // must not silently drop.
+        assert_eq!(
+            file_uri_to_path("File:///home/u/a.json"),
+            Some(PathBuf::from("/home/u/a.json"))
+        );
+        assert_eq!(
+            file_uri_to_path("FILE://localhost/tmp/b%20c.csv"),
+            Some(PathBuf::from("/tmp/b c.csv"))
+        );
+        assert_eq!(
+            parse_uri_list("File:///a.json\nfile:///b.json\n"),
+            vec![PathBuf::from("/a.json"), PathBuf::from("/b.json")]
+        );
+    }
+
+    #[test]
+    fn duration_to_timespec_preserves_secs_and_nanos() {
+        let d = std::time::Duration::from_millis(1250);
+        let ts = duration_to_timespec(d);
+        assert_eq!(ts.tv_sec, 1);
+        assert_eq!(ts.tv_nsec, 250_000_000);
+        let zero = duration_to_timespec(std::time::Duration::ZERO);
+        assert_eq!(zero.tv_sec, 0);
+        assert_eq!(zero.tv_nsec, 0);
     }
 
     #[test]
