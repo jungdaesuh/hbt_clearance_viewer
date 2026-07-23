@@ -27,7 +27,7 @@
 //! `X`), so the offset is exactly ±step along that axis with no off-axis drift.
 
 use bevy::prelude::*;
-use bevy::window::WindowFocused;
+use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon, WindowFocused};
 use std::collections::HashMap;
 
 use hbt_clearance_core::{Coil, CoilFamily, CoilSet};
@@ -35,7 +35,8 @@ use hbt_clearance_core::{Coil, CoilFamily, CoilSet};
 use crate::state::{coil_id_for_solid, CoilSolidTag, CoilTag, Coils, CoilsChanged};
 
 /// Wires the perturbation state, the coil-drag observers, the frame external-change
-/// sync, the keyboard mode/axis/reset controls, the focus-loss cancel, and the HUD.
+/// sync, the keyboard mode/axis/reset controls, the focus-loss cancel, the grab-cursor
+/// affordance, and the HUD.
 pub struct CoilDragPlugin;
 
 impl Plugin for CoilDragPlugin {
@@ -61,6 +62,7 @@ impl Plugin for CoilDragPlugin {
                     cancel_drag_on_focus_loss,
                     move_coil_key_input,
                     end_drag,
+                    sync_move_coil_cursor,
                     sync_generated_solid_offsets,
                     sync_perturbation_hud,
                 )
@@ -272,11 +274,12 @@ fn sync_pristine_on_external_change(mut perturbation: ResMut<CoilPerturbation>, 
     }
 }
 
-/// Whether "move coil" mode is on (toggled by `M`). Off by default so normal LMB is
-/// orbit + select; on, an LMB drag that starts on a coil translates it along the
-/// current [`PerturbAxis`] instead of orbiting.
+/// Whether "move coil" mode is on (toggled by the `M` key or the tools-panel
+/// "Move coil" button — both flip this one resource, SSOT). Off by default so normal
+/// LMB is orbit + select; on, an LMB drag that starts on a coil translates it along
+/// the current [`PerturbAxis`] instead of orbiting.
 #[derive(Resource, Debug, Clone, Copy, Default)]
-struct MoveCoilMode(bool);
+pub struct MoveCoilMode(pub bool);
 
 /// An in-progress coil-drag gesture, live between `Press` and button-release on a
 /// coil. It records the target coil, the axis chosen at press, the coil's committed
@@ -509,6 +512,42 @@ fn move_coil_key_input(
         if !resync_pristine(&mut perturbation, &coils) {
             perturbation.offsets.clear();
             rebuild(&mut perturbation, &mut coils, &mut coils_changed);
+        }
+    }
+}
+
+// --- Cursor affordance ------------------------------------------------------
+
+/// The window cursor for the current move-coil state: an open-hand grab while the
+/// mode is armed, a closed-hand grabbing while a nudge drag is live, and the plain
+/// arrow otherwise. This is the one always-on-screen signal that move-coil mode is
+/// active and a banana coil can be picked up — the affordance the bare keyboard mode
+/// lacked. Pure so the mapping is unit-tested without a window.
+fn move_coil_cursor(move_mode: bool, dragging: bool) -> SystemCursorIcon {
+    match (move_mode, dragging) {
+        (_, true) => SystemCursorIcon::Grabbing,
+        (true, false) => SystemCursorIcon::Grab,
+        (false, false) => SystemCursorIcon::Default,
+    }
+}
+
+/// Drive the primary window's [`CursorIcon`] from the live move-coil state
+/// ([`move_coil_cursor`]), write-on-change only (like the badges/HUD) and only when
+/// the icon actually differs, so it neither churns nor fights `winit`'s applier. A
+/// bare `App` with no primary window (the tests) simply finds nothing and no-ops.
+fn sync_move_coil_cursor(
+    mode: Res<MoveCoilMode>,
+    drag: Res<CoilDrag>,
+    windows: Query<(Entity, Option<&CursorIcon>), With<PrimaryWindow>>,
+    mut commands: Commands,
+) {
+    if !(mode.is_changed() || drag.is_changed()) {
+        return;
+    }
+    let desired = CursorIcon::System(move_coil_cursor(mode.0, drag.is_active()));
+    for (window, current) in windows.iter() {
+        if current != Some(&desired) {
+            commands.entity(window).insert(desired.clone());
         }
     }
 }
@@ -971,5 +1010,30 @@ mod tests {
             .offsets
             .is_empty());
         assert_eq!(app.world().resource::<CoilPerturbation>().pristine, fresh);
+    }
+
+    #[test]
+    fn move_coil_cursor_maps_state_to_the_grab_affordance() {
+        assert_eq!(move_coil_cursor(false, false), SystemCursorIcon::Default);
+        assert_eq!(move_coil_cursor(true, false), SystemCursorIcon::Grab);
+        assert_eq!(move_coil_cursor(true, true), SystemCursorIcon::Grabbing);
+        // A live drag shows grabbing regardless of the mode flag (a gesture in flight
+        // outranks the armed/disarmed state).
+        assert_eq!(move_coil_cursor(false, true), SystemCursorIcon::Grabbing);
+    }
+
+    #[test]
+    fn arming_move_mode_sets_the_grab_cursor_on_the_primary_window() {
+        let mut app = App::new();
+        app.insert_resource(MoveCoilMode(true))
+            .init_resource::<CoilDrag>()
+            .add_systems(Update, sync_move_coil_cursor);
+        let window = app.world_mut().spawn(PrimaryWindow).id();
+        app.update();
+        assert_eq!(
+            app.world().entity(window).get::<CursorIcon>(),
+            Some(&CursorIcon::System(SystemCursorIcon::Grab)),
+            "arming move-coil mode must show the open-hand grab cursor"
+        );
     }
 }
