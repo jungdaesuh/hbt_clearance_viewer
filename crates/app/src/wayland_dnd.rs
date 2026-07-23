@@ -519,6 +519,14 @@ fn pick_uri_list_mime(mimes: &[String]) -> Option<&str> {
         .map(String::as_str)
 }
 
+/// Whether a zero-timeout poll result means the Wayland socket is ready for
+/// [`ReadEventsGuard::read`]. Pure so headless tests can lock the P1 contract without
+/// a compositor: only call `read()` when the poll reports readiness interest.
+fn socket_ready_for_self_read(nready: usize, revents: rustix::event::PollFlags) -> bool {
+    use rustix::event::PollFlags;
+    nready > 0 && revents.intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP)
+}
+
 /// Non-blocking self-read of the Wayland socket (Codex P1).
 ///
 /// Matches the wayland-client `blocking_read` helper shape, but uses a **zero** poll
@@ -538,11 +546,7 @@ fn try_self_read_socket(conn: &Connection, queue: &mut EventQueue<DndState>, sta
     };
     match poll(&mut fds, Some(&zero)) {
         // Not ready: drop guard → cancel prepared read (do not call read()).
-        Ok(0) => {}
-        Ok(_)
-            if !fds[0]
-                .revents()
-                .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP) => {}
+        Ok(n) if !socket_ready_for_self_read(n, fds[0].revents()) => {}
         Ok(_) => match guard.read() {
             Ok(_) => match queue.dispatch_pending(state) {
                 Ok(n) if n > 0 => trace_dnd!("self-read dispatched {n} event(s)"),
@@ -561,11 +565,9 @@ const RECEIVE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1
 
 /// Ask the compositor for the drop payload and read it off the transfer pipe.
 ///
-/// Drains until **EOF** or the overall [`RECEIVE_DEADLINE`] (Codex P2): a multi-chunk
-/// writer with gaps longer than a short per-read quiet period must still complete.
+/// Drains until **EOF** or the overall [`RECEIVE_DEADLINE`] (Codex P2). Empty / invalid
+/// payloads become `None` (not `Some("")`) so the drop path never pretends it received text.
 fn receive_uri_list(conn: &Connection, offer: &WlDataOffer, mime: &str) -> Option<String> {
-    use rustix::event::{poll, PollFd, PollFlags};
-    use rustix::io::{read, Errno};
     use rustix::pipe::{pipe_with, PipeFlags};
     use std::time::Instant;
 
@@ -574,20 +576,32 @@ fn receive_uri_list(conn: &Connection, offer: &WlDataOffer, mime: &str) -> Optio
     drop(writer); // our copy of the write end; the compositor keeps its own and closes on finish
     conn.flush().ok()?; // deliver the `receive` request before we wait on the pipe
 
+    let buf = drain_fd_until_eof(&reader, Instant::now() + RECEIVE_DEADLINE);
+    decode_uri_list_payload(buf)
+}
+
+/// Drain a transfer pipe until the writer closes (EOF) or `deadline` is hit.
+///
+/// Headless-testable SSOT for multi-chunk `text/uri-list` receives: gaps between chunks
+/// only consume wall time against the overall deadline, never a post-chunk quiet window.
+fn drain_fd_until_eof(reader: &impl AsFd, deadline: std::time::Instant) -> Vec<u8> {
+    use rustix::event::{poll, PollFd, PollFlags};
+    use rustix::io::{read, Errno};
+    use std::time::Instant;
+
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let deadline = Instant::now() + RECEIVE_DEADLINE;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            break; // overall budget exhausted — return whatever we have (may be incomplete)
+            break; // overall budget exhausted — return partial bytes if any
         }
         let timeout = duration_to_timespec(remaining);
-        let mut fds = [PollFd::new(&reader, PollFlags::IN | PollFlags::HUP)];
+        let mut fds = [PollFd::new(reader, PollFlags::IN | PollFlags::HUP)];
         match poll(&mut fds, Some(&timeout)) {
             Ok(0) => break, // no more data before deadline
             Ok(_) if !fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP) => break,
-            Ok(_) => match read(&reader, &mut chunk) {
+            Ok(_) => match read(reader, &mut chunk) {
                 Ok(0) => break, // EOF: source closed the write end — transfer complete
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 Err(Errno::INTR) | Err(Errno::AGAIN) => continue,
@@ -597,7 +611,16 @@ fn receive_uri_list(conn: &Connection, offer: &WlDataOffer, mime: &str) -> Optio
             Err(_) => break,
         }
     }
-    String::from_utf8(buf).ok()
+    buf
+}
+
+/// Turn raw pipe bytes into URI-list text. Empty buffer or invalid UTF-8 → `None`
+/// (never `Some("")`, which would look like a successful empty transfer).
+fn decode_uri_list_payload(buf: Vec<u8>) -> Option<String> {
+    if buf.is_empty() {
+        return None;
+    }
+    String::from_utf8(buf).ok().filter(|s| !s.is_empty())
 }
 
 fn duration_to_timespec(d: std::time::Duration) -> rustix::event::Timespec {
@@ -719,6 +742,102 @@ mod tests {
         let zero = duration_to_timespec(std::time::Duration::ZERO);
         assert_eq!(zero.tv_sec, 0);
         assert_eq!(zero.tv_nsec, 0);
+    }
+
+    #[test]
+    fn socket_ready_for_self_read_only_when_poll_reports_interest() {
+        use rustix::event::PollFlags;
+        // Codex P1 contract, headless: never call read() on idle (nready==0).
+        assert!(!socket_ready_for_self_read(0, PollFlags::IN));
+        assert!(!socket_ready_for_self_read(1, PollFlags::empty()));
+        assert!(socket_ready_for_self_read(1, PollFlags::IN));
+        assert!(socket_ready_for_self_read(1, PollFlags::ERR));
+        assert!(socket_ready_for_self_read(1, PollFlags::HUP));
+    }
+
+    #[test]
+    fn decode_uri_list_payload_rejects_empty() {
+        // Residual: empty transfer must be None, not Some("").
+        assert_eq!(decode_uri_list_payload(Vec::new()), None);
+        assert_eq!(decode_uri_list_payload(b"".to_vec()), None);
+        assert_eq!(
+            decode_uri_list_payload(b"file:///a.json\n".to_vec()).as_deref(),
+            Some("file:///a.json\n")
+        );
+        // Invalid UTF-8 → None.
+        assert_eq!(decode_uri_list_payload(vec![0xff, 0xfe]), None);
+    }
+
+    #[test]
+    fn drain_pipe_survives_multi_chunk_gap_until_eof() {
+        // Headless multi-chunk E2E for the receive path: a 300ms gap between chunks
+        // exceeds the old 200ms "quiet period" that truncated transfers; with wall-clock
+        // deadline + drain-until-EOF both chunks must arrive.
+        use rustix::io::write;
+        use rustix::pipe::{pipe_with, PipeFlags};
+        use std::os::fd::AsFd;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let (reader, writer) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
+        let writer_thread = thread::spawn(move || {
+            write(&writer, b"file:///a.json\n").expect("chunk1");
+            thread::sleep(Duration::from_millis(300));
+            write(&writer, b"file:///b.json\n").expect("chunk2");
+            // Drop writer → EOF for the reader.
+            drop(writer);
+        });
+
+        let buf = drain_fd_until_eof(
+            &reader.as_fd(),
+            Instant::now() + Duration::from_millis(1000),
+        );
+        writer_thread.join().expect("writer");
+        let text = decode_uri_list_payload(buf).expect("non-empty uri-list");
+        assert_eq!(
+            parse_uri_list(&text),
+            vec![PathBuf::from("/a.json"), PathBuf::from("/b.json")]
+        );
+    }
+
+    #[test]
+    fn drain_pipe_idle_deadline_returns_empty_decoded_as_none() {
+        // No data and no EOF within the deadline → empty buffer → None (not Some("")).
+        use rustix::pipe::{pipe_with, PipeFlags};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let (reader, writer) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
+        // Keep write end open so the reader does not see EOF; write nothing.
+        let hold = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(writer);
+        });
+        let buf = drain_fd_until_eof(&reader, Instant::now() + Duration::from_millis(50));
+        assert!(buf.is_empty(), "idle pipe must not invent bytes");
+        assert_eq!(decode_uri_list_payload(buf), None);
+        let _ = hold.join();
+    }
+
+    #[test]
+    fn drain_pipe_partial_before_deadline_without_eof() {
+        // First chunk arrives, writer stays open past deadline: we keep the partial
+        // payload (finish path still needs non-empty text) and still exit without hanging.
+        use rustix::io::write;
+        use rustix::pipe::{pipe_with, PipeFlags};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let (reader, writer) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
+        write(&writer, b"file:///partial.json\n").expect("partial");
+        let hold = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            drop(writer);
+        });
+        let buf = drain_fd_until_eof(&reader, Instant::now() + Duration::from_millis(100));
+        let text = decode_uri_list_payload(buf).expect("first chunk must be kept");
+        assert_eq!(parse_uri_list(&text), vec![PathBuf::from("/partial.json")]);
+        let _ = hold.join();
     }
 
     #[test]
