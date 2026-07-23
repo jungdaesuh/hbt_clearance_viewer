@@ -287,16 +287,16 @@ fn sync_pristine_on_external_change(mut perturbation: ResMut<CoilPerturbation>, 
 /// LMB is orbit + select; on, an LMB drag that starts on a coil translates it along
 /// the current [`PerturbAxis`] instead of orbiting.
 #[derive(Resource, Debug, Clone, Copy, Default)]
-pub struct MoveCoilMode(bool);
+pub(crate) struct MoveCoilMode(bool);
 
 impl MoveCoilMode {
     /// Whether a coil-move gesture may currently start.
-    pub fn is_armed(&self) -> bool {
+    pub(crate) fn is_armed(&self) -> bool {
         self.0
     }
 
     /// Flip the shared keyboard/button mode state.
-    pub fn toggle(&mut self) {
+    pub(crate) fn toggle(&mut self) {
         self.0 = !self.0;
     }
 }
