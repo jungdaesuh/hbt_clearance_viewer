@@ -120,11 +120,14 @@ impl Plugin for UiPlugin {
                     sync_selection_inspector,
                     sync_controls_overlay,
                     sync_fly_badge,
-                    sync_move_coil_button,
                     update_drop_affordance,
                     sync_provenance_panel,
                 ),
-            );
+            )
+            // Move mode is mutated by `CoilDragPlugin` in `Update`; styling in
+            // `PostUpdate` makes keyboard and click toggles visible this frame
+            // without coupling UI code to that plugin's private input system.
+            .add_systems(PostUpdate, sync_move_coil_button);
     }
 }
 
@@ -699,8 +702,10 @@ struct FlyBadge;
 /// carries an on/off state: [`sync_move_coil_button`] gives it the accent fill while
 /// [`MoveCoilMode`] is armed, so the coil-nudge mode is discoverable (a visible
 /// control, not a hidden keypress) and its active state is unmistakable.
-#[derive(Component, Debug, Clone, Copy)]
-struct MoveCoilToggleButton;
+#[derive(Component, Debug, Clone, Copy, Default)]
+struct MoveCoilToggleButton {
+    hovered: bool,
+}
 
 /// Spawn the (hidden) fly-mode badge.
 fn spawn_fly_badge(commands: &mut Commands) {
@@ -745,23 +750,35 @@ fn sync_fly_badge(mode: Res<CameraMode>, mut badges: Query<&mut Node, With<FlyBa
     }
 }
 
-/// Highlight the "Move coil" button while move-coil mode is armed: accent fill/border
-/// when [`MoveCoilMode`] is on, the dim control style otherwise (write-on-change only,
-/// mirroring [`sync_segmented_highlights`]). The button owns its whole `BackgroundColor`
-/// — it carries no [`HoverFill`], so the two never fight over the fill.
-fn sync_move_coil_button(
-    mode: Res<MoveCoilMode>,
-    mut q: Query<(&mut BackgroundColor, &mut BorderColor), With<MoveCoilToggleButton>>,
-) {
-    if !mode.is_changed() {
-        return;
-    }
-    let (fill, line) = if mode.0 {
+/// Resolve the move-coil toggle's visual state without splitting ownership between
+/// the generic hover handlers and the armed-state sync.
+fn move_coil_button_colors(armed: bool, hovered: bool) -> (Color, Color) {
+    if armed {
         (ACCENT, ACCENT)
+    } else if hovered {
+        (CONTROL_HOVER, LINE)
     } else {
         (CONTROL_BG, LINE)
-    };
-    for (mut bg, mut border) in q.iter_mut() {
+    }
+}
+
+/// Highlight the "Move coil" button while move-coil mode is armed and give the
+/// inactive button the same hover feedback as its action-bar siblings. Mode and
+/// hover both feed this one visual-state policy, so leaving the button cannot erase
+/// an armed accent and a keyboard toggle while hovered cannot erase hover feedback.
+fn sync_move_coil_button(
+    mode: Res<MoveCoilMode>,
+    mut q: Query<(
+        Ref<MoveCoilToggleButton>,
+        &mut BackgroundColor,
+        &mut BorderColor,
+    )>,
+) {
+    for (button, mut bg, mut border) in q.iter_mut() {
+        if !(mode.is_changed() || button.is_changed()) {
+            continue;
+        }
+        let (fill, line) = move_coil_button_colors(mode.is_armed(), button.hovered);
         bg.0 = fill;
         *border = BorderColor::all(line);
     }
@@ -1306,7 +1323,7 @@ fn spawn_tools(commands: &mut Commands, parent: Entity) {
     let bar = commands
         .spawn(Node {
             flex_direction: FlexDirection::Row,
-            // The four buttons' min-content widths can exceed the panel interior
+            // The five buttons' min-content widths can exceed the panel interior
             // (their labels wrap to two lines already); wrapping the bar keeps the
             // last button inside the border instead of painting past it.
             flex_wrap: FlexWrap::Wrap,
@@ -1814,9 +1831,8 @@ fn add_tool_button(commands: &mut Commands, parent: Entity, label: &str, action:
 }
 
 /// The stateful "Move coil (M)" action-bar button. Same chrome as [`add_tool_button`]
-/// but tagged [`MoveCoilToggleButton`] (so [`sync_move_coil_button`] can reflect its
-/// armed state) instead of [`HoverFill`] — this button owns its fill through the
-/// state sync rather than through hover, so the two never contend. Routes clicks to
+/// but tagged [`MoveCoilToggleButton`] so [`sync_move_coil_button`] can combine its
+/// hover and armed state without competing fill writers. Routes clicks to
 /// [`Action::ToggleMoveCoil`], the same resource the `M` key flips.
 fn add_move_coil_button(commands: &mut Commands, parent: Entity) {
     commands
@@ -1840,10 +1856,24 @@ fn add_move_coil_button(commands: &mut Commands, parent: Entity) {
                 },
                 TextColor(TXT),
             )],
-            MoveCoilToggleButton,
+            MoveCoilToggleButton::default(),
         ))
         .insert(ChildOf(parent))
-        .observe(on_action_click(Action::ToggleMoveCoil));
+        .observe(on_action_click(Action::ToggleMoveCoil))
+        .observe(on_move_coil_hover_enter)
+        .observe(on_move_coil_hover_leave);
+}
+
+fn on_move_coil_hover_enter(ev: On<Pointer<Over>>, mut buttons: Query<&mut MoveCoilToggleButton>) {
+    if let Ok(mut button) = buttons.get_mut(ev.entity) {
+        button.hovered = true;
+    }
+}
+
+fn on_move_coil_hover_leave(ev: On<Pointer<Out>>, mut buttons: Query<&mut MoveCoilToggleButton>) {
+    if let Ok(mut button) = buttons.get_mut(ev.entity) {
+        button.hovered = false;
+    }
 }
 
 fn add_design_load_target(commands: &mut Commands, parent: Entity) {
@@ -3229,7 +3259,7 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
         Action::ToggleOrientationAids => ctx.orientation_aids.0 = !ctx.orientation_aids.0,
         Action::ToggleDimNonOverlapping => ctx.dim_non_overlapping.0 = !ctx.dim_non_overlapping.0,
         Action::ToggleControls => ctx.controls_overlay.0 = !ctx.controls_overlay.0,
-        Action::ToggleMoveCoil => ctx.move_coil_mode.0 = !ctx.move_coil_mode.0,
+        Action::ToggleMoveCoil => ctx.move_coil_mode.toggle(),
         Action::ToggleProvenance => ctx.provenance.0 = !ctx.provenance.0,
         // Flip one design/target row's open-state; `sync_loaded_design_list`
         // rebuilds the rows because it gates on `ExpandedViolationTargets` changing.
@@ -5547,6 +5577,14 @@ mod tests {
         ClearanceReport, Coil, CoilSet, Contact, ContactRegion, HardwareTargetContact,
         HardwareViolation, InterferenceReport, PairContact, Params, Witness,
     };
+
+    #[test]
+    fn move_coil_button_visuals_preserve_hover_and_armed_precedence() {
+        assert_eq!(move_coil_button_colors(false, false), (CONTROL_BG, LINE));
+        assert_eq!(move_coil_button_colors(false, true), (CONTROL_HOVER, LINE));
+        assert_eq!(move_coil_button_colors(true, false), (ACCENT, ACCENT));
+        assert_eq!(move_coil_button_colors(true, true), (ACCENT, ACCENT));
+    }
 
     /// The single classified row for one coil↔coil `Contact`, built through the real
     /// view so `coil_pair_status_text` reads the same `depth_mm` / `lower_bound` the
