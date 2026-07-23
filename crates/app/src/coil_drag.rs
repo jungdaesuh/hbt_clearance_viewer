@@ -34,10 +34,8 @@ use std::collections::HashMap;
 
 use hbt_clearance_core::{Coil, CoilFamily, CoilSet};
 
-use crate::scene::ViolationMarker;
-use crate::state::{
-    coil_id_for_solid, CoilSolidTag, CoilTag, Coils, CoilsChanged, FluxSurfaceTag, GroupTag,
-};
+use crate::selection::SelectableHoverFilter;
+use crate::state::{coil_id_for_solid, CoilSolidTag, CoilTag, Coils, CoilsChanged};
 
 /// Wires the perturbation state, the coil-drag observers, the frame external-change
 /// sync, the keyboard mode/axis/reset controls, the focus-loss cancel, the grab-cursor
@@ -75,9 +73,8 @@ impl Plugin for CoilDragPlugin {
                 )
                     .chain(),
             )
-            // Queue cursor arbitration alongside selection's direct `PostUpdate`
-            // writer. Deferred commands flush after both systems, so this combined
-            // policy wins deterministically before winit reads the icon in `Last`.
+            // Queue the sole window-cursor policy in `PostUpdate`; deferred commands
+            // flush before winit reads the icon in `Last`.
             .add_systems(PostUpdate, sync_move_coil_cursor);
     }
 }
@@ -570,17 +567,7 @@ fn move_coil_cursor(
     }
 }
 
-type CursorHoverTargets<'w, 's> = Query<
-    'w,
-    's,
-    Option<&'static CoilTag>,
-    Or<(
-        With<CoilTag>,
-        With<GroupTag>,
-        With<FluxSurfaceTag>,
-        With<ViolationMarker>,
-    )>,
->;
+type CursorHoverTargets<'w, 's> = Query<'w, 's, Option<&'static CoilTag>, SelectableHoverFilter>;
 
 /// Classify the authoritative mouse hover as selectable and, more specifically,
 /// as a banana coil accepted by [`on_coil_press`]. UI nodes block lower scene hits
