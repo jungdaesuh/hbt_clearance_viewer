@@ -13,6 +13,15 @@ path = "src/lib.rs"
 name = "hbt-clearance-viewer"
 path = "src/main.rs"
 
+[features]
+default = ["wayland_dnd"]
+# Desktop drag-and-drop is on for all of macOS / Windows / Linux:
+#   macOS, Windows, Linux X11 — winit (always; this feature does not affect them)
+#   Linux Wayland — this feature enables the wl_data_device bridge (winit has no Wayland DnD)
+# Disable only if a compositor races badly with the bridge; then use Load design / L
+# or HBT_FORCE_X11=1 (XWayland XDND; may be unstable on some NVIDIA stacks).
+wayland_dnd = []
+
 [dependencies]
 # Default features include the WebGL2 backend (kept for the eventual wasm build);
 # webgpu is intentionally NOT enabled.
@@ -22,6 +31,14 @@ hbt-clearance-core = { path = "../core" }
 rfd = "0.17.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+# Linux native only: experimental wl_data_device listener (feature wayland_dnd).
+# system/client_system wrap winit's live libwayland display so drops hit our window.
+[target.'cfg(all(target_os = "linux", not(target_arch = "wasm32")))'.dependencies]
+raw-window-handle = "0.6"
+rustix = { version = "1", features = ["event", "pipe"] }
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = { version = "0.31", features = ["system"] }
 
 # Web (wasm32) build only — never compiled into the native binary.
 #   console_error_panic_hook: readable panic messages in the browser console.

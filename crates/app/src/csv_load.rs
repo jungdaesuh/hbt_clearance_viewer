@@ -3,10 +3,14 @@
 //! Ports the HTML viewer's two CSV ingest paths onto the Bevy spine and extends
 //! them to viewer-owned Boozer render artifacts:
 //!
-//! 1. **Drag-drop** a `.csv`, `.eqdsk`, or viewer artifact `.json` onto the window
-//!    (`FileDragAndDrop::DroppedFile`). Native only — on web Bevy's drag-drop
-//!    event carries no file bytes, so the canvas drop path is deferred; the rfd
-//!    button is the web load path.
+//! 1. **Drag-drop** a `.csv`, `.eqdsk`, umbilic `.txt`, or viewer artifact `.json`
+//!    onto the window (`FileDragAndDrop::DroppedFile`). Native desktop only:
+//!    - **macOS / Windows / Linux X11**: winit delivers drops; Bevy maps them here.
+//!    - **Linux Wayland**: winit has no DnD; the `wayland_dnd` module injects the
+//!      same `FileDragAndDrop` messages (feature `wayland_dnd`, default on).
+//!
+//!    On web, Bevy carries no drop bytes — use the rfd button until a canvas
+//!    listener is added.
 //! 2. The UI's **"Load design" button** (or the `L` shortcut) opens an async
 //!    [`rfd::AsyncFileDialog`], which returns the picked file's bytes. The async
 //!    path keeps native Bevy frames responsive while a platform file panel is open
@@ -259,16 +263,13 @@ async fn load_file_from_dialog(
     };
 
     let source_path = handle.path().to_path_buf();
-    match std::fs::read_to_string(&source_path) {
+    match read_design_path(&source_path) {
         Ok(text) => LoadedDesignResult::Loaded {
             source_name: source_name_for_path(&source_path),
             source_path: Some(source_path),
             text,
         },
-        Err(err) => LoadedDesignResult::Error(format!(
-            "could not read design file '{}': {err}",
-            source_path.display()
-        )),
+        Err(err) => LoadedDesignResult::Error(err),
     }
 }
 
@@ -304,24 +305,28 @@ fn drop_hover_target<'a>(events: impl Iterator<Item = &'a FileDragAndDrop>) -> O
     target
 }
 
-/// Handle files dropped onto the window (native). Native `FileDragAndDrop`
-/// carries the on-disk `path_buf`, so we read it directly. Hover/cancel variants
-/// are ignored (no payload to load).
+/// Handle files dropped onto the window (native desktop).
 ///
-/// Web canvas drag-drop is deferred: Bevy's `FileDragAndDrop` event carries no
-/// bytes on web, so a faithful web drop needs a `web-sys` `drop` listener that
-/// reads the dropped `File` → `ArrayBuffer` and feeds bytes through the same
-/// `LoadedDesignChannel`. Until then the rfd "Load design" button is the web load path.
+/// macOS, Windows, and Linux X11: winit → Bevy `FileDragAndDrop`.
+/// Linux Wayland: the `wayland_dnd` module injects the same messages (winit has none).
+/// Hover/cancel variants are ignored for loading (hover only drives [`DropHover`]).
+///
+/// Web canvas drag-drop is deferred: Bevy's event carries no bytes on web, so a
+/// faithful web drop needs a `web-sys` listener. Until then use Load design / `L`.
 #[cfg(not(target_arch = "wasm32"))]
 fn accept_dropped_files(mut drops: MessageReader<FileDragAndDrop>, mut load: DesignLoadParams) {
     let mut dropped_files = Vec::new();
     for event in drops.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
+            info!("design file dropped: {}", path_buf.display());
             match read_dropped_design_file(path_buf) {
                 Ok(file) => dropped_files.push(file),
                 Err(message) => reject_load(&message, &mut load.load_status),
             }
         }
+    }
+    if dropped_files.is_empty() {
+        return;
     }
     if try_load_nested_flux_surface_drop(&dropped_files, &mut load) {
         return;
@@ -340,13 +345,35 @@ struct DroppedDesignFile {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read_dropped_design_file(path: &Path) -> Result<DroppedDesignFile, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|err| format!("could not read design file '{}': {err}", path.display()))?;
+    let text = read_design_path(path)?;
     Ok(DroppedDesignFile {
         source_name: source_name_for_path(path),
         path: path.to_path_buf(),
         text,
     })
+}
+
+/// Read a design file from disk on any desktop OS (macOS / Linux / Windows).
+///
+/// Uses byte read + UTF-8 decode (with BOM strip) so Windows-exported files that
+/// carry a UTF-8 BOM still parse, and so path encoding is left to `std::fs`.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_design_path(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("could not read design file '{}': {err}", path.display()))?;
+    decode_design_bytes(&bytes).map_err(|err| {
+        format!("could not decode design file '{}': {err}", path.display())
+    })
+}
+
+/// Decode design-file bytes to UTF-8 text. Strips a leading UTF-8 BOM when present
+/// (Windows Notepad and some CAD exporters). Shared by drag-drop and the file dialog.
+fn decode_design_bytes(bytes: &[u8]) -> Result<String, String> {
+    let bytes = match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => rest,
+        other => other,
+    };
+    String::from_utf8(bytes.to_vec()).map_err(|err| format!("not valid UTF-8: {err}"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -456,7 +483,7 @@ fn design_file_dialog() -> rfd::AsyncFileDialog {
 
 #[cfg(target_arch = "wasm32")]
 fn decode_dialog_file(source_name: String, bytes: Vec<u8>) -> LoadedDesignResult {
-    match String::from_utf8(bytes) {
+    match decode_design_bytes(&bytes) {
         Ok(text) => LoadedDesignResult::Loaded {
             source_name,
             source_path: None,
@@ -854,12 +881,9 @@ fn load_existing_viewer_sidecar(
     sidecar_path: &Path,
     load: &mut DesignLoadParams,
 ) -> Result<(), String> {
-    let sidecar_text = std::fs::read_to_string(sidecar_path).map_err(|err| {
-        format!(
-            "could not read viewer sidecar '{}': {err}; keeping current coils",
-            sidecar_path.display()
-        )
-    })?;
+    // `read_design_path` already includes the path; only append the keep-current policy.
+    let sidecar_text =
+        read_design_path(sidecar_path).map_err(|err| format!("{err}; keeping current coils"))?;
     let sidecar_name = source_name_for_path(sidecar_path);
     let artifact = parse_boozer_render_artifact(&sidecar_text).map_err(|err| {
         format!(
@@ -1522,10 +1546,12 @@ fn mean_surface_radius_m(surface: &FluxSurfaceMesh) -> f64 {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn source_name_for_path(path: &std::path::Path) -> String {
+    // Lossy so Windows non-UTF8 file names still keep their extension for kind
+    // inference (strict UTF-8 would fall back to "design file" and mis-route).
     path.file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("design file")
-        .to_string()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "design file".to_string())
 }
 
 fn infer_file_kind(source_name: &str, text: &str) -> DesignFileKind {
@@ -1632,6 +1658,32 @@ mod tests {
         assert_eq!(
             drop_hover_target([&hovered, &dropped].into_iter()),
             Some(false)
+        );
+    }
+
+    #[test]
+    fn decode_design_bytes_strips_utf8_bom() {
+        // Windows Notepad / some exporters prefix UTF-8 with EF BB BF.
+        let with_bom = b"\xEF\xBB\xBF{\"coils\":[]}";
+        assert_eq!(
+            decode_design_bytes(with_bom).unwrap(),
+            "{\"coils\":[]}"
+        );
+        assert_eq!(decode_design_bytes(b"plain").unwrap(), "plain");
+    }
+
+    #[test]
+    fn source_name_keeps_extension_for_kind_inference() {
+        // Use host-native separators so Path::file_name works on Linux CI and Windows.
+        let win_style = std::path::PathBuf::from("C:").join("Users").join("x").join("banana_01.json");
+        assert_eq!(source_name_for_path(&win_style), "banana_01.json");
+        assert_eq!(
+            source_name_for_path(std::path::Path::new("/tmp/umbilic_coil.txt")),
+            "umbilic_coil.txt"
+        );
+        assert_eq!(
+            infer_file_kind("banana_01.json", "{ }"),
+            DesignFileKind::RenderArtifactJson
         );
     }
 
