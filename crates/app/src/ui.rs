@@ -25,6 +25,7 @@ use bevy::prelude::*;
 use bevy::ui::{ComputedNode, OverflowAxis, RelativeCursorPosition, ScrollPosition};
 
 use crate::camera::{CameraCommand, CameraMode};
+use crate::coil_drag::MoveCoilMode;
 use crate::coil_pairs::{
     family_glyph, family_label, CoilPairKey, CoilPairRow, CoilPairView, CrossFamilySummary,
     FocusedCoilPair, HoveredCoilPair, SelectedCoils,
@@ -119,6 +120,7 @@ impl Plugin for UiPlugin {
                     sync_selection_inspector,
                     sync_controls_overlay,
                     sync_fly_badge,
+                    sync_move_coil_button,
                     update_drop_affordance,
                     sync_provenance_panel,
                 ),
@@ -417,6 +419,10 @@ enum Action {
     ToggleDimNonOverlapping,
     /// Show/hide the keyboard + mouse controls cheat-sheet overlay.
     ToggleControls,
+    /// Arm/disarm "move coil" mode (the banana-coil mount-nudge drag). The tools-panel
+    /// button and the `M` key both route here, flipping the one [`MoveCoilMode`]
+    /// resource, so button and key stay in lockstep (SSOT).
+    ToggleMoveCoil,
     /// Collapse/expand the HUD's loaded-design provenance sub-panel.
     ToggleProvenance,
     /// Expand/collapse one design's per-coil contacts for one hardware target,
@@ -689,6 +695,13 @@ fn spawn_right_column(commands: &mut Commands, params: &Params) {
 #[derive(Component, Debug, Clone, Copy)]
 struct FlyBadge;
 
+/// The action-bar "Move coil (M)" toggle button. Unlike the momentary tool buttons it
+/// carries an on/off state: [`sync_move_coil_button`] gives it the accent fill while
+/// [`MoveCoilMode`] is armed, so the coil-nudge mode is discoverable (a visible
+/// control, not a hidden keypress) and its active state is unmistakable.
+#[derive(Component, Debug, Clone, Copy)]
+struct MoveCoilToggleButton;
+
 /// Spawn the (hidden) fly-mode badge.
 fn spawn_fly_badge(commands: &mut Commands) {
     let badge = commands
@@ -732,9 +745,31 @@ fn sync_fly_badge(mode: Res<CameraMode>, mut badges: Query<&mut Node, With<FlyBa
     }
 }
 
+/// Highlight the "Move coil" button while move-coil mode is armed: accent fill/border
+/// when [`MoveCoilMode`] is on, the dim control style otherwise (write-on-change only,
+/// mirroring [`sync_segmented_highlights`]). The button owns its whole `BackgroundColor`
+/// — it carries no [`HoverFill`], so the two never fight over the fill.
+fn sync_move_coil_button(
+    mode: Res<MoveCoilMode>,
+    mut q: Query<(&mut BackgroundColor, &mut BorderColor), With<MoveCoilToggleButton>>,
+) {
+    if !mode.is_changed() {
+        return;
+    }
+    let (fill, line) = if mode.0 {
+        (ACCENT, ACCENT)
+    } else {
+        (CONTROL_BG, LINE)
+    };
+    for (mut bg, mut border) in q.iter_mut() {
+        bg.0 = fill;
+        *border = BorderColor::all(line);
+    }
+}
+
 /// Each controls cheat-sheet line: a `(input, action)` pair. SSOT for the overlay
 /// content — the keyboard handler and the buttons advertise these same bindings.
-const CONTROLS_HELP: [(&str, &str); 9] = [
+const CONTROLS_HELP: [(&str, &str); 12] = [
     ("Drag", "Orbit"),
     ("Right-drag / Shift-drag", "Pan"),
     ("Wheel / pinch", "Zoom to cursor"),
@@ -744,6 +779,9 @@ const CONTROLS_HELP: [(&str, &str); 9] = [
     ("C", "Fly mode (WASD+QE, wheel speed, Esc exits)"),
     ("R", "Reset view"),
     ("L", "Load design"),
+    ("M", "Move-coil mode (nudge a banana coil)"),
+    ("X", "Move-coil nudge axis (R / Z)"),
+    ("Backspace", "Reset coil nudges"),
 ];
 
 /// Dismissible controls overlay (the `?` button / `H` key toggle it). Hidden by
@@ -752,8 +790,8 @@ const CONTROLS_HELP: [(&str, &str); 9] = [
 /// `GlobalZIndex` lays it over the legend) rather than centre-screen, so reading
 /// the key bindings never covers the machine under inspection — the legend's
 /// view/group toggles are not needed while the cheat-sheet is open. Lists the
-/// drag/pan/zoom + `F`/`[`/`]`/Space/C/R/L bindings so the shortcuts are
-/// discoverable without reading the source.
+/// drag/pan/zoom + `F`/`[`/`]`/Space/C/R/L and the move-coil `M`/`X`/`Backspace`
+/// bindings so the shortcuts are discoverable without reading the source.
 fn spawn_controls_overlay(commands: &mut Commands) {
     let panel = commands
         .spawn((
@@ -1284,6 +1322,7 @@ fn spawn_tools(commands: &mut Commands, parent: Entity) {
     add_tool_button(commands, bar, "Load (L)", Action::LoadDesign);
     add_tool_button(commands, bar, "Spin (Space)", Action::ToggleSpin);
     add_tool_button(commands, bar, "Reset (R)", Action::ResetCamera);
+    add_move_coil_button(commands, bar);
     add_tool_button(commands, bar, "? (H)", Action::ToggleControls);
 }
 
@@ -1772,6 +1811,39 @@ fn add_tool_button(commands: &mut Commands, parent: Entity, label: &str, action:
         .observe(on_action_click(action))
         .observe(on_hover_enter)
         .observe(on_hover_leave);
+}
+
+/// The stateful "Move coil (M)" action-bar button. Same chrome as [`add_tool_button`]
+/// but tagged [`MoveCoilToggleButton`] (so [`sync_move_coil_button`] can reflect its
+/// armed state) instead of [`HoverFill`] — this button owns its fill through the
+/// state sync rather than through hover, so the two never contend. Routes clicks to
+/// [`Action::ToggleMoveCoil`], the same resource the `M` key flips.
+fn add_move_coil_button(commands: &mut Commands, parent: Entity) {
+    commands
+        .spawn((
+            Button,
+            Node {
+                padding: UiRect::axes(px(9.0), px(6.0)),
+                border: UiRect::all(px(1.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border_radius: BorderRadius::all(px(7.0)),
+                ..default()
+            },
+            BackgroundColor(CONTROL_BG),
+            BorderColor::all(LINE),
+            children![(
+                Text::new("Move coil (M)"),
+                TextFont {
+                    font_size: BODY_FONT,
+                    ..default()
+                },
+                TextColor(TXT),
+            )],
+            MoveCoilToggleButton,
+        ))
+        .insert(ChildOf(parent))
+        .observe(on_action_click(Action::ToggleMoveCoil));
 }
 
 fn add_design_load_target(commands: &mut Commands, parent: Entity) {
@@ -3102,6 +3174,7 @@ struct ClickCtx<'w, 's> {
     orientation_aids: ResMut<'w, OrientationAids>,
     dim_non_overlapping: ResMut<'w, DimNonOverlapping>,
     controls_overlay: ResMut<'w, ControlsOverlayVisible>,
+    move_coil_mode: ResMut<'w, MoveCoilMode>,
     provenance: ResMut<'w, ProvenanceVisible>,
     expanded_targets: ResMut<'w, ExpandedViolationTargets>,
     expanded_designs: ResMut<'w, ExpandedDesigns>,
@@ -3156,6 +3229,7 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
         Action::ToggleOrientationAids => ctx.orientation_aids.0 = !ctx.orientation_aids.0,
         Action::ToggleDimNonOverlapping => ctx.dim_non_overlapping.0 = !ctx.dim_non_overlapping.0,
         Action::ToggleControls => ctx.controls_overlay.0 = !ctx.controls_overlay.0,
+        Action::ToggleMoveCoil => ctx.move_coil_mode.0 = !ctx.move_coil_mode.0,
         Action::ToggleProvenance => ctx.provenance.0 = !ctx.provenance.0,
         // Flip one design/target row's open-state; `sync_loaded_design_list`
         // rebuilds the rows because it gates on `ExpandedViolationTargets` changing.
