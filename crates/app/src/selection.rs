@@ -4,7 +4,7 @@
 //! top of the existing picking: click a coil / hardware part / violation marker to
 //! select it, `F` to frame the selection, double-click to dolly onto a surface
 //! point, `[` / `]` to walk the violations by severity, and an in-scene emissive
-//! "pop" + pointer cursor so the selection and hover read at a glance.
+//! "pop" so the selection and hover read at a glance.
 //!
 //! All of this routes camera motion through [`crate::camera::CameraCommand`] (the
 //! camera module owns `EditorCam`; this module never touches it) and reads the
@@ -24,7 +24,7 @@ use crate::state::{CoilTag, FluxSurfaceTag, GroupTag, HardwareContacts, LoadedDe
 use crate::ui::PointerOverUi;
 
 /// Wires the selection resources, the click/keyboard handlers, and the in-scene
-/// emphasis + cursor feedback.
+/// emphasis.
 pub struct SelectionPlugin;
 
 impl Plugin for SelectionPlugin {
@@ -91,8 +91,8 @@ pub enum Selected {
 pub struct FocusedViolation(pub Option<(String, &'static str, usize)>);
 
 /// The entity the pointer is currently over (a selectable mesh), tracked so the
-/// hover pop and cursor can be restored on `Pointer<Out>`. Independent of
-/// [`Selected`] so hover emphasis never disturbs the sticky selection.
+/// hover pop can be removed on `Pointer<Out>`. Independent of [`Selected`] so
+/// hover emphasis never disturbs the sticky selection.
 #[derive(Resource, Debug, Clone, Copy, Default)]
 struct Hovered(Option<Entity>);
 
@@ -452,24 +452,24 @@ fn focus_hit_point(click: &Pointer<Click>, camera_cmd: &mut MessageWriter<Camera
 
 // --- Hover tracking ---------------------------------------------------------
 
+/// The authoritative component policy for geometry that supports selection hover.
+/// Shared with `coil_drag` so pointer affordance and hover emphasis cannot drift.
+pub(crate) type SelectableHoverFilter = Or<(
+    With<CoilTag>,
+    With<GroupTag>,
+    With<FluxSurfaceTag>,
+    With<ViolationMarker>,
+)>;
+
 /// "Is this a selectable mesh" query, aliased to satisfy clippy's `type_complexity`
 /// lint (the codebase convention for multi-filter queries, see `camera::FitBounds`).
-type SelectableHover<'w, 's> = Query<
-    'w,
-    's,
-    (),
-    Or<(
-        With<CoilTag>,
-        With<GroupTag>,
-        With<FluxSurfaceTag>,
-        With<ViolationMarker>,
-    )>,
->;
+type SelectableHover<'w, 's> = Query<'w, 's, (), SelectableHoverFilter>;
 
 /// Track the hovered selectable entity so [`apply_emphasis`] can pop it. Only meshes
-/// that carry a `CoilTag` / `GroupTag` / `ViolationMarker` count as hover targets. The
-/// hover *cursor* is driven separately by `coil_drag` from the raw picking
-/// [`HoverMap`], so it is not a consumer of this tracker.
+/// that carry a `CoilTag`, `GroupTag`, `FluxSurfaceTag`, or `ViolationMarker` count
+/// as hover targets. The hover *cursor* is driven separately by `coil_drag` from the
+/// raw picking [`bevy::picking::hover::HoverMap`], so it is not a consumer of this
+/// tracker.
 fn on_hover_enter(
     over: On<Pointer<Over>>,
     selectable: SelectableHover,
