@@ -26,13 +26,18 @@
 //! to a single machine axis (`R` cylindrical-radial or `Z` vertical, toggled by
 //! `X`), so the offset is exactly ±step along that axis with no off-axis drift.
 
+use bevy::picking::hover::HoverMap;
+use bevy::picking::pointer::PointerId;
 use bevy::prelude::*;
 use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon, WindowFocused};
 use std::collections::HashMap;
 
 use hbt_clearance_core::{Coil, CoilFamily, CoilSet};
 
-use crate::state::{coil_id_for_solid, CoilSolidTag, CoilTag, Coils, CoilsChanged};
+use crate::scene::ViolationMarker;
+use crate::state::{
+    coil_id_for_solid, CoilSolidTag, CoilTag, Coils, CoilsChanged, FluxSurfaceTag, GroupTag,
+};
 
 /// Wires the perturbation state, the coil-drag observers, the frame external-change
 /// sync, the keyboard mode/axis/reset controls, the focus-loss cancel, the grab-cursor
@@ -45,6 +50,9 @@ impl Plugin for CoilDragPlugin {
             .init_resource::<PerturbAxis>()
             .init_resource::<CoilPerturbation>()
             .init_resource::<CoilDrag>()
+            // Registered by `DefaultPlugins` through picking in the real app;
+            // initialized here so the feature plugin remains valid on a bare App.
+            .init_resource::<HoverMap>()
             // Registered by `WindowPlugin` in the real app (re-adding is a no-op);
             // added here so the plugin is self-contained on a bare `App`.
             .add_message::<WindowFocused>()
@@ -62,12 +70,15 @@ impl Plugin for CoilDragPlugin {
                     cancel_drag_on_focus_loss,
                     move_coil_key_input,
                     end_drag,
-                    sync_move_coil_cursor,
                     sync_generated_solid_offsets,
                     sync_perturbation_hud,
                 )
                     .chain(),
-            );
+            )
+            // Queue cursor arbitration alongside selection's direct `PostUpdate`
+            // writer. Deferred commands flush after both systems, so this combined
+            // policy wins deterministically before winit reads the icon in `Last`.
+            .add_systems(PostUpdate, sync_move_coil_cursor);
     }
 }
 
@@ -279,7 +290,19 @@ fn sync_pristine_on_external_change(mut perturbation: ResMut<CoilPerturbation>, 
 /// LMB is orbit + select; on, an LMB drag that starts on a coil translates it along
 /// the current [`PerturbAxis`] instead of orbiting.
 #[derive(Resource, Debug, Clone, Copy, Default)]
-pub struct MoveCoilMode(pub bool);
+pub struct MoveCoilMode(bool);
+
+impl MoveCoilMode {
+    /// Whether a coil-move gesture may currently start.
+    pub fn is_armed(&self) -> bool {
+        self.0
+    }
+
+    /// Flip the shared keyboard/button mode state.
+    pub fn toggle(&mut self) {
+        self.0 = !self.0;
+    }
+}
 
 /// An in-progress coil-drag gesture, live between `Press` and button-release on a
 /// coil. It records the target coil, the axis chosen at press, the coil's committed
@@ -337,6 +360,15 @@ fn snap_steps(start_steps: i32, distance_y: f32) -> i32 {
     (start_steps + dragged).clamp(-MAX_STEPS, MAX_STEPS)
 }
 
+/// Whether the scene coil id resolves to the one family this mount-nudge tool
+/// supports. Shared by the press gate and cursor affordance so they cannot diverge.
+fn is_movable_coil(coils: &Coils, id: &str) -> bool {
+    coils
+        .0
+        .get(id)
+        .is_some_and(|coil| coil.family() == CoilFamily::Banana)
+}
+
 /// Global `Pointer<Press>` observer (mirrors `selection::on_click`): in move mode, a
 /// primary-button press on a coil begins a gesture from the coil's committed offset
 /// on the current axis. A press that misses a coil, or is not in move mode, leaves
@@ -351,16 +383,13 @@ fn on_coil_press(
     coils_q: Query<&CoilTag>,
     mut drag: ResMut<CoilDrag>,
 ) {
-    if !mode.0 || press.button != PointerButton::Primary {
+    if !mode.is_armed() || press.button != PointerButton::Primary {
         return;
     }
     let Ok(tag) = coils_q.get(press.entity) else {
         return;
     };
-    let Some(coil) = coils.0.get(&tag.id) else {
-        return;
-    };
-    if coil.family() != CoilFamily::Banana {
+    if !is_movable_coil(&coils, &tag.id) {
         return;
     }
     // Refine an existing offset only when it is on the same axis; switching axis
@@ -499,7 +528,7 @@ fn move_coil_key_input(
     mut coils_changed: MessageWriter<CoilsChanged>,
 ) {
     if keys.just_pressed(KeyCode::KeyM) {
-        mode.0 = !mode.0;
+        mode.toggle();
     }
     if keys.just_pressed(KeyCode::KeyX) {
         *axis = axis.toggled();
@@ -518,38 +547,110 @@ fn move_coil_key_input(
 
 // --- Cursor affordance ------------------------------------------------------
 
-/// The window cursor for the current move-coil state: an open-hand grab while the
-/// mode is armed, a closed-hand grabbing while a nudge drag is live, and the plain
-/// arrow otherwise. This is the one always-on-screen signal that move-coil mode is
-/// active and a banana coil can be picked up — the affordance the bare keyboard mode
-/// lacked. Pure so the mapping is unit-tested without a window.
-fn move_coil_cursor(move_mode: bool, dragging: bool) -> SystemCursorIcon {
-    match (move_mode, dragging) {
-        (_, true) => SystemCursorIcon::Grabbing,
-        (true, false) => SystemCursorIcon::Grab,
-        (false, false) => SystemCursorIcon::Default,
+/// The window cursor for the current move-coil and hover state: an open hand only
+/// over a banana coil that can actually be moved, a closed hand while a nudge drag
+/// is live, a pointer over other selectable geometry, and the plain arrow otherwise.
+/// The action-bar toggle remains the persistent armed-state signal; the cursor is
+/// therefore free to describe the action available at its current location. Pure
+/// so the mapping is unit-tested without a window.
+fn move_coil_cursor(
+    move_mode: bool,
+    dragging: bool,
+    hovered_selectable: bool,
+    hovered_movable_coil: bool,
+) -> SystemCursorIcon {
+    if dragging {
+        SystemCursorIcon::Grabbing
+    } else if move_mode && hovered_movable_coil {
+        SystemCursorIcon::Grab
+    } else if hovered_selectable {
+        SystemCursorIcon::Pointer
+    } else {
+        SystemCursorIcon::Default
     }
 }
 
+type CursorHoverTargets<'w, 's> = Query<
+    'w,
+    's,
+    Option<&'static CoilTag>,
+    Or<(
+        With<CoilTag>,
+        With<GroupTag>,
+        With<FluxSurfaceTag>,
+        With<ViolationMarker>,
+    )>,
+>;
+
+/// Classify the authoritative mouse hover as selectable and, more specifically,
+/// as a banana coil accepted by [`on_coil_press`]. UI nodes block lower scene hits
+/// in [`HoverMap`], so the grab hand never leaks onto panels or controls.
+fn cursor_hover_state(
+    hover_map: &HoverMap,
+    targets: &CursorHoverTargets,
+    coils: &Coils,
+) -> (bool, bool) {
+    let Some(hits) = hover_map.get(&PointerId::Mouse) else {
+        return (false, false);
+    };
+    let mut hovered_selectable = false;
+    let mut hovered_movable_coil = false;
+    for entity in hits.keys() {
+        let Ok(coil_tag) = targets.get(*entity) else {
+            continue;
+        };
+        hovered_selectable = true;
+        hovered_movable_coil |= coil_tag.is_some_and(|tag| is_movable_coil(coils, &tag.id));
+    }
+    (hovered_selectable, hovered_movable_coil)
+}
+
 /// Drive the primary window's [`CursorIcon`] from the live move-coil state
-/// ([`move_coil_cursor`]), write-on-change only (like the badges/HUD) and only when
-/// the icon actually differs, so it neither churns nor fights `winit`'s applier. A
-/// bare `App` with no primary window (the tests) simply finds nothing and no-ops.
+/// and authoritative picking hover ([`move_coil_cursor`]). This queues its write in
+/// [`PostUpdate`]: Bevy flushes the command after selection's direct hover write and
+/// before winit consumes cursor changes in [`Last`]. It checks every frame because
+/// selection is another producer; only the final icon write is conditional, so
+/// stable frames do not churn the window component or winit. A bare `App` with no
+/// primary window simply no-ops.
 fn sync_move_coil_cursor(
     mode: Res<MoveCoilMode>,
     drag: Res<CoilDrag>,
-    windows: Query<(Entity, Option<&CursorIcon>), With<PrimaryWindow>>,
+    hover_map: Res<HoverMap>,
+    targets: CursorHoverTargets,
+    coils: Res<Coils>,
+    windows: Query<Entity, With<PrimaryWindow>>,
     mut commands: Commands,
 ) {
-    if !(mode.is_changed() || drag.is_changed()) {
-        return;
+    let (hovered_selectable, hovered_movable_coil) =
+        cursor_hover_state(&hover_map, &targets, &coils);
+    let desired = CursorIcon::System(move_coil_cursor(
+        mode.is_armed(),
+        drag.is_active(),
+        hovered_selectable,
+        hovered_movable_coil,
+    ));
+    for window in windows.iter() {
+        queue_cursor_update(&mut commands, window, desired.clone());
     }
-    let desired = CursorIcon::System(move_coil_cursor(mode.0, drag.is_active()));
-    for (window, current) in windows.iter() {
-        if current != Some(&desired) {
-            commands.entity(window).insert(desired.clone());
-        }
-    }
+}
+
+/// Queue the equality check as well as the cursor mutation. The command observes
+/// the value after every direct `PostUpdate` writer has run, so arbitration remains
+/// correct regardless of the systems' execution order without marking an unchanged
+/// icon as changed every frame.
+fn queue_cursor_update(commands: &mut Commands, window: Entity, desired: CursorIcon) {
+    commands
+        .entity(window)
+        .entry::<CursorIcon>()
+        .and_modify({
+            let desired = desired.clone();
+            move |mut current| {
+                if *current != desired {
+                    *current = desired;
+                }
+            }
+        })
+        .or_insert(desired);
 }
 
 // --- HUD --------------------------------------------------------------------
@@ -604,7 +705,7 @@ fn sync_perturbation_hud(
     let Ok((mut node, mut text)) = hud.single_mut() else {
         return;
     };
-    let visible = mode.0 || !perturbation.offsets.is_empty();
+    let visible = mode.is_armed() || !perturbation.offsets.is_empty();
     node.display = if visible {
         Display::Flex
     } else {
@@ -624,7 +725,7 @@ fn hud_text(
     drag: &CoilDrag,
 ) -> String {
     let mut lines = Vec::new();
-    if mode.0 {
+    if mode.is_armed() {
         lines.push(format!(
             "MOVE-COIL ON — drag a banana coil, snaps ±0.25/0.5 mm along {}",
             axis.label()
@@ -654,8 +755,9 @@ fn hud_text(
 mod tests {
     use super::*;
     use bevy::camera::NormalizedRenderTarget;
+    use bevy::ecs::world::CommandQueue;
     use bevy::picking::backend::HitData;
-    use bevy::picking::pointer::{Location, PointerId};
+    use bevy::picking::pointer::Location;
     use hbt_clearance_core::{compute, Params};
 
     fn coil(id: &str, points: Vec<[f64; 3]>) -> Coil {
@@ -1014,26 +1116,102 @@ mod tests {
 
     #[test]
     fn move_coil_cursor_maps_state_to_the_grab_affordance() {
-        assert_eq!(move_coil_cursor(false, false), SystemCursorIcon::Default);
-        assert_eq!(move_coil_cursor(true, false), SystemCursorIcon::Grab);
-        assert_eq!(move_coil_cursor(true, true), SystemCursorIcon::Grabbing);
+        assert_eq!(
+            move_coil_cursor(false, false, false, false),
+            SystemCursorIcon::Default
+        );
+        assert_eq!(
+            move_coil_cursor(false, false, true, false),
+            SystemCursorIcon::Pointer
+        );
+        assert_eq!(
+            move_coil_cursor(true, false, true, true),
+            SystemCursorIcon::Grab
+        );
+        assert_eq!(
+            move_coil_cursor(true, false, true, false),
+            SystemCursorIcon::Pointer
+        );
+        assert_eq!(
+            move_coil_cursor(true, true, false, false),
+            SystemCursorIcon::Grabbing
+        );
         // A live drag shows grabbing regardless of the mode flag (a gesture in flight
         // outranks the armed/disarmed state).
-        assert_eq!(move_coil_cursor(false, true), SystemCursorIcon::Grabbing);
+        assert_eq!(
+            move_coil_cursor(false, true, false, false),
+            SystemCursorIcon::Grabbing
+        );
     }
 
     #[test]
-    fn arming_move_mode_sets_the_grab_cursor_on_the_primary_window() {
+    fn cursor_policy_tracks_hover_and_restores_pointer_when_move_mode_exits() {
         let mut app = App::new();
         app.insert_resource(MoveCoilMode(true))
             .init_resource::<CoilDrag>()
-            .add_systems(Update, sync_move_coil_cursor);
+            .init_resource::<HoverMap>()
+            .insert_resource(Coils(CoilSet::from_coils(vec![coil(
+                "banana",
+                vec![[1.0, 0.0, 0.0]],
+            )])))
+            .add_systems(PostUpdate, sync_move_coil_cursor);
+        let hovered_coil = app
+            .world_mut()
+            .spawn(CoilTag {
+                id: "banana".to_string(),
+                kind: crate::state::CoilKind::Tube,
+            })
+            .id();
+        app.world_mut()
+            .resource_mut::<HoverMap>()
+            .0
+            .entry(PointerId::Mouse)
+            .or_default()
+            .insert(
+                hovered_coil,
+                HitData::new(Entity::PLACEHOLDER, 0.0, None, None),
+            );
         let window = app.world_mut().spawn(PrimaryWindow).id();
         app.update();
         assert_eq!(
             app.world().entity(window).get::<CursorIcon>(),
             Some(&CursorIcon::System(SystemCursorIcon::Grab)),
-            "arming move-coil mode must show the open-hand grab cursor"
+            "an armed, eligible banana coil must show the open-hand grab cursor"
+        );
+
+        app.world_mut().resource_mut::<MoveCoilMode>().0 = false;
+        app.update();
+        assert_eq!(
+            app.world().entity(window).get::<CursorIcon>(),
+            Some(&CursorIcon::System(SystemCursorIcon::Pointer)),
+            "exiting move mode over a selectable must restore the pointer cursor"
+        );
+    }
+
+    #[test]
+    fn deferred_cursor_arbitration_overrides_a_later_direct_hover_write() {
+        let mut world = World::new();
+        let window = world.spawn(CursorIcon::System(SystemCursorIcon::Grab)).id();
+        let mut queue = CommandQueue::default();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            queue_cursor_update(
+                &mut commands,
+                window,
+                CursorIcon::System(SystemCursorIcon::Grab),
+            );
+        }
+
+        *world
+            .entity_mut(window)
+            .get_mut::<CursorIcon>()
+            .expect("test window has a cursor") = CursorIcon::System(SystemCursorIcon::Pointer);
+        queue.apply(&mut world);
+
+        assert_eq!(
+            world.entity(window).get::<CursorIcon>(),
+            Some(&CursorIcon::System(SystemCursorIcon::Grab)),
+            "deferred arbitration must compare after direct PostUpdate writers"
         );
     }
 }
