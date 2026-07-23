@@ -1,0 +1,622 @@
+//! Native-Wayland file drag-and-drop bridge (feature `wayland_dnd`, Linux only).
+//!
+//! Cross-platform drop acquisition (see [`crate::platform`]):
+//! - **macOS / Windows / Linux X11**: winit delivers drops → Bevy `FileDragAndDrop`.
+//! - **Linux Wayland**: winit 0.30 has **no** Wayland DnD (official: unsupported).
+//!   This module talks `wl_data_device` on winit's live display and re-injects the
+//!   same [`FileDragAndDrop`] messages so [`crate::csv_load`] stays SSOT.
+//!
+//! # How it shares winit's connection
+//!
+//! Wayland drag-and-drop is scoped to the client connection that owns the surface being
+//! dragged over, so a fresh connection would never see drops on winit's window. Instead we
+//! wrap winit's live `wl_display` (obtained via [`RawHandleWrapper::get_display_handle`])
+//! with [`Backend::from_foreign_display`] and open a **second event queue on the same
+//! connection**. libwayland is the single authority: when winit reads the socket each
+//! frame, it routes events for *our* proxies (registry/seat/data-device/offers) into *our*
+//! queue; we drain it with [`EventQueue::dispatch_pending`] from a main-thread Bevy system.
+//! We never read the socket or disconnect the display ourselves — winit owns that.
+//!
+//! # Status: prototype
+//!
+//! Proven to compile and to bind the data-device at startup; the actual drop transfer can
+//! only be exercised by a real drag from a file manager (it cannot be scripted headlessly).
+//! Known rough edges: the drop payload is read with a bounded blocking poll on the main
+//! thread (fine for the tiny `text/uri-list`, but a stall if a compositor misbehaves), and
+//! cursor-position semantics during the drag are ignored (we only care about the file).
+
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use bevy::prelude::*;
+use bevy::window::{FileDragAndDrop, PrimaryWindow, RawHandleWrapper};
+use raw_window_handle::RawDisplayHandle;
+use wayland_backend::sys::client::Backend;
+use wayland_client::{
+    event_created_child,
+    protocol::{
+        wl_data_device::{self, WlDataDevice},
+        wl_data_device_manager::{DndAction, WlDataDeviceManager},
+        wl_data_offer::{self, WlDataOffer},
+        wl_registry::{self, WlRegistry},
+        wl_seat::WlSeat,
+    },
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+};
+
+/// The one MIME type we accept: a newline-separated list of `file://` URIs.
+const URI_LIST: &str = "text/uri-list";
+
+/// Whether `HBT_WAYLAND_DND_DEBUG` is set — gates the per-event `[wl-dnd]` trace used to
+/// diagnose which stage of a drop fails (enter / mimes / accept / drop / receive / parse).
+fn debug_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HBT_WAYLAND_DND_DEBUG").is_some_and(|v| !v.is_empty()))
+}
+
+macro_rules! trace_dnd {
+    ($($arg:tt)*) => {
+        if debug_enabled() {
+            eprintln!("[wl-dnd] {}", format_args!($($arg)*));
+        }
+    };
+}
+
+/// Whether to pull events off the socket ourselves each frame.
+///
+/// Default **on**: during a drag from a file manager the Bevy window is often unfocused, and
+/// winit may not pump our secondary queue while focus is elsewhere. Set
+/// `HBT_WAYLAND_DND_SELFREAD=0` to disable if a compositor races badly with winit's reader.
+fn self_read_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("HBT_WAYLAND_DND_SELFREAD") {
+        // Explicit off.
+        Ok(v) if matches!(v.as_str(), "0" | "false" | "off" | "no") => false,
+        // Explicit on (any other non-empty value).
+        Ok(v) if !v.is_empty() => true,
+        // Default: on — drop-from-file-manager needs it.
+        _ => true,
+    })
+}
+
+/// Installs the experimental native-Wayland drag-and-drop listener. Self-gates at runtime:
+/// on an X11/XWayland display the foreign-display handle is not Wayland, so it never
+/// initializes and costs nothing.
+pub struct WaylandDndPlugin;
+
+impl Plugin for WaylandDndPlugin {
+    fn build(&self, app: &mut App) {
+        // PreUpdate so DroppedFile/HoveredFile land before csv_load's Update consumers.
+        app.init_non_send_resource::<WaylandDndListener>()
+            .add_systems(PreUpdate, drive_wayland_dnd);
+    }
+}
+
+/// Lazily-initialized listener. Retries only while the window handle is missing;
+/// once the display is known to be non-Wayland, stays [`ListenerSlot::Unavailable`].
+#[derive(Default)]
+struct WaylandDndListener(ListenerSlot);
+
+#[derive(Default)]
+enum ListenerSlot {
+    #[default]
+    Pending,
+    /// Boxed so the `Pending`/`Unavailable` slots stay small (clippy large_enum_variant).
+    Active(Box<Listener>),
+    /// X11/XWayland or missing display forever — do not re-probe every frame.
+    Unavailable,
+}
+
+struct Listener {
+    conn: Connection,
+    queue: EventQueue<DndState>,
+    state: DndState,
+}
+
+/// Wayland-side state, mutated from `dispatch_pending` callbacks on the main thread.
+#[derive(Default)]
+struct DndState {
+    seat: Option<WlSeat>,
+    manager: Option<WlDataDeviceManager>,
+    data_device: Option<WlDataDevice>,
+    /// The offer for the in-flight drag (set on `data_offer`/`enter`, cleared on leave/drop).
+    offer: Option<WlDataOffer>,
+    /// Serial from the last `enter`, needed to re-`accept` on motion (accept has no serial
+    /// of its own; it references the enter that started the drag).
+    enter_serial: u32,
+    /// File paths extracted on `drop`, drained into [`FileDragAndDrop`] by [`drive_wayland_dnd`].
+    dropped: Vec<PathBuf>,
+    /// Pending hover affordance: `Some(true)` = enter, `Some(false)` = leave/cancel.
+    /// Path is unknown until drop on Wayland, so hover uses an empty path_buf.
+    hover: Option<bool>,
+    /// One-shot "listener active" log guard.
+    active_logged: bool,
+    /// Debug heartbeat: counts `drive_wayland_dnd` runs so the trace shows whether the
+    /// system keeps ticking during a drag (scheduling) vs. ticking-but-empty (routing).
+    tick: u64,
+}
+
+/// Per-offer user data: the MIME types the source advertises, filled by `wl_data_offer.offer`
+/// events before the `enter`/`drop` that reference the offer.
+#[derive(Default)]
+struct OfferMimes(Mutex<Vec<String>>);
+
+impl OfferMimes {
+    fn snapshot(&self) -> Vec<String> {
+        self.0.lock().map(|mimes| mimes.clone()).unwrap_or_default()
+    }
+}
+
+/// Runs every frame: initializes the listener once the window handle exists, drains any
+/// Wayland events winit routed into our queue, and forwards completed drops as Bevy messages.
+fn drive_wayland_dnd(
+    mut listener: NonSendMut<WaylandDndListener>,
+    handles: Query<&RawHandleWrapper, With<PrimaryWindow>>,
+    windows: Query<Entity, With<PrimaryWindow>>,
+    mut drops: MessageWriter<FileDragAndDrop>,
+) {
+    match &listener.0 {
+        ListenerSlot::Unavailable => return,
+        ListenerSlot::Pending => match try_init(&handles) {
+            InitOutcome::NotReady => return,
+            InitOutcome::NotWayland => {
+                listener.0 = ListenerSlot::Unavailable;
+                return;
+            }
+            InitOutcome::Ready(l) => listener.0 = ListenerSlot::Active(l),
+        },
+        ListenerSlot::Active(_) => {}
+    }
+
+    let ListenerSlot::Active(l) = &mut listener.0 else {
+        return;
+    };
+
+    // Process events libwayland already queued for us (winit read the socket).
+    let Listener { conn, queue, state } = l.as_mut();
+    state.tick += 1;
+    if state.tick % 60 == 0 {
+        trace_dnd!(
+            "heartbeat tick={} (system running; data_device={})",
+            state.tick,
+            state.data_device.is_some()
+        );
+    }
+    match queue.dispatch_pending(state) {
+        Ok(n) if n > 0 => trace_dnd!("dispatched {n} wayland event(s) this frame"),
+        Ok(_) => {}
+        Err(err) => {
+            trace_dnd!("dispatch_pending error: {err}");
+            return;
+        }
+    }
+    // Push our own buffered requests (registry bind, accept, receive) to the compositor.
+    let _ = conn.flush();
+
+    // If winit isn't pumping our queue (e.g. window unfocused mid-drag), read the socket
+    // ourselves. `prepare_read` returns None when events are still pending; non-blocking.
+    if self_read_enabled() {
+        if let Some(guard) = conn.prepare_read() {
+            if guard.read().is_ok() {
+                match queue.dispatch_pending(state) {
+                    Ok(n) if n > 0 => trace_dnd!("self-read dispatched {n} event(s)"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // One-shot confirmation; startup status line is owned by `platform` (SSOT).
+    if state.data_device.is_some() && !state.active_logged {
+        state.active_logged = true;
+        info!("native-Wayland drag-and-drop listener active (wl_data_device path)");
+    }
+
+    match windows.single() {
+        Ok(window) => {
+            if let Some(hovering) = state.hover.take() {
+                if hovering {
+                    // Path unknown until Drop — empty path is enough for DropHover affordance.
+                    drops.write(FileDragAndDrop::HoveredFile {
+                        window,
+                        path_buf: PathBuf::new(),
+                    });
+                } else {
+                    drops.write(FileDragAndDrop::HoveredFileCanceled { window });
+                }
+            }
+            for path_buf in state.dropped.drain(..) {
+                drops.write(FileDragAndDrop::DroppedFile { window, path_buf });
+            }
+        }
+        // No window to attribute the drop to (shutting down): discard rather than leak.
+        Err(_) => {
+            state.dropped.clear();
+            state.hover = None;
+        }
+    }
+}
+
+enum InitOutcome {
+    /// Primary window / raw handle not ready yet — retry next frame.
+    NotReady,
+    /// Display is not Wayland (X11/XWayland) — stop probing.
+    NotWayland,
+    Ready(Box<Listener>),
+}
+
+/// Wrap winit's `wl_display` and open our data-device on a fresh queue.
+fn try_init(handles: &Query<&RawHandleWrapper, With<PrimaryWindow>>) -> InitOutcome {
+    let Some(wrapper) = handles.iter().next() else {
+        return InitOutcome::NotReady;
+    };
+    let RawDisplayHandle::Wayland(display) = wrapper.get_display_handle() else {
+        return InitOutcome::NotWayland;
+    };
+
+    // SAFETY: `display.display` is winit's live `wl_display`, valid for the whole app run;
+    // `from_foreign_display` borrows it without taking ownership, and we never disconnect it.
+    let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
+    let conn = Connection::from_backend(backend);
+    let queue = conn.new_event_queue::<DndState>();
+    let qh = queue.handle();
+
+    // Kick off global discovery; `seat` + `wl_data_device_manager` bind as the registry
+    // events arrive over the next frames, and the data-device is created then (see below).
+    let _registry = conn.display().get_registry(&qh, ());
+    let _ = conn.flush();
+
+    InitOutcome::Ready(Box::new(Listener {
+        conn,
+        queue,
+        state: DndState::default(),
+    }))
+}
+
+impl Dispatch<WlRegistry, ()> for DndState {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "wl_seat" if state.seat.is_none() => {
+                let v = version.min(5);
+                trace_dnd!("bind wl_seat v{v} (advertised v{version})");
+                state.seat = Some(registry.bind::<WlSeat, _, _>(name, v, qh, ()));
+            }
+            "wl_data_device_manager" if state.manager.is_none() => {
+                let v = version.min(3);
+                trace_dnd!("bind wl_data_device_manager v{v} (advertised v{version})");
+                state.manager = Some(registry.bind::<WlDataDeviceManager, _, _>(name, v, qh, ()));
+            }
+            _ => return,
+        }
+        // Once both globals exist, create the per-seat data-device that carries drop events.
+        if state.data_device.is_none() {
+            if let (Some(seat), Some(manager)) = (state.seat.clone(), state.manager.clone()) {
+                trace_dnd!("creating wl_data_device (manager v{})", manager.version());
+                state.data_device = Some(manager.get_data_device(&seat, qh, ()));
+            }
+        }
+    }
+}
+
+// The seat and manager proxies live on our queue but carry no events we care about.
+impl Dispatch<WlSeat, ()> for DndState {
+    fn event(
+        _: &mut Self,
+        _: &WlSeat,
+        _: <WlSeat as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<WlDataDeviceManager, ()> for DndState {
+    fn event(
+        _: &mut Self,
+        _: &WlDataDeviceManager,
+        _: <WlDataDeviceManager as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlDataDevice, ()> for DndState {
+    fn event(
+        state: &mut Self,
+        _: &WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        conn: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            // A new drag introduces its offer before `enter`; remember it.
+            wl_data_device::Event::DataOffer { id } => {
+                trace_dnd!("data_offer (new offer v{})", id.version());
+                state.offer = Some(id);
+            }
+            // Drag entered our surface: accept `text/uri-list` so the compositor allows a drop.
+            wl_data_device::Event::Enter {
+                serial,
+                id: Some(offer),
+                ..
+            } => {
+                let mimes = offer
+                    .data::<OfferMimes>()
+                    .map(OfferMimes::snapshot)
+                    .unwrap_or_default();
+                // Some portals advertise `text/uri-list` with charset params or as
+                // `text/x-moz-url`; accept any URI-list-ish type so Nautilus/Dolphin drops land.
+                let accepted_mime = pick_uri_list_mime(&mimes);
+                let wants = accepted_mime.is_some();
+                trace_dnd!(
+                    "ENTER serial={serial} offer_v={} uri_list={wants} mimes={mimes:?}",
+                    offer.version()
+                );
+                if let Some(mime) = accepted_mime {
+                    offer.accept(serial, Some(mime.to_string()));
+                    // `set_actions`/`finish` need wl_data_offer v3; older compositors would
+                    // treat the call as a protocol error (fatal on the shared connection).
+                    if offer.version() >= 3 {
+                        offer.set_actions(DndAction::Copy, DndAction::Copy);
+                    }
+                    state.hover = Some(true);
+                } else {
+                    offer.accept(serial, None);
+                }
+                state.enter_serial = serial;
+                state.offer = Some(offer);
+                // Flush now: the compositor must see our `accept` while the pointer is still
+                // over the window, or it shows the "no-drop" cursor and never sends `drop`.
+                let _ = conn.flush();
+            }
+            // Re-affirm acceptance as the pointer moves, like GTK/Qt do, so the compositor
+            // keeps the drop enabled for the whole hover (some compositors re-evaluate here).
+            wl_data_device::Event::Motion { .. } => {
+                if let Some(offer) = state.offer.clone() {
+                    let mimes = offer
+                        .data::<OfferMimes>()
+                        .map(OfferMimes::snapshot)
+                        .unwrap_or_default();
+                    if let Some(mime) = pick_uri_list_mime(&mimes) {
+                        offer.accept(state.enter_serial, Some(mime.to_string()));
+                        if offer.version() >= 3 {
+                            offer.set_actions(DndAction::Copy, DndAction::Copy);
+                        }
+                        let _ = conn.flush();
+                    }
+                }
+            }
+            wl_data_device::Event::Leave => {
+                trace_dnd!("LEAVE (drag left window / cancelled)");
+                state.offer = None;
+                state.hover = Some(false);
+            }
+            wl_data_device::Event::Drop => {
+                if let Some(offer) = state.offer.take() {
+                    let mimes = offer
+                        .data::<OfferMimes>()
+                        .map(OfferMimes::snapshot)
+                        .unwrap_or_default();
+                    let mime = pick_uri_list_mime(&mimes).unwrap_or(URI_LIST);
+                    trace_dnd!("DROP → receiving {mime}");
+                    match receive_uri_list(conn, &offer, mime) {
+                        Some(text) => {
+                            let paths = parse_uri_list(&text);
+                            trace_dnd!(
+                                "received {} byte(s), parsed {} path(s): {paths:?}",
+                                text.len(),
+                                paths.len()
+                            );
+                            state.dropped.extend(paths);
+                        }
+                        None => trace_dnd!("DROP receive failed (empty/timeout/non-utf8)"),
+                    }
+                    // Drop ends the hover (csv_load clears DropHover on DroppedFile too).
+                    state.hover = Some(false);
+                    if offer.version() >= 3 {
+                        offer.finish();
+                    }
+                    offer.destroy();
+                } else {
+                    trace_dnd!("DROP with no active offer (missed enter?)");
+                }
+            }
+            // Clipboard selection, not drag-and-drop: release it.
+            wl_data_device::Event::Selection { id: Some(offer) } => {
+                offer.destroy();
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(DndState, WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, OfferMimes::default()),
+    ]);
+}
+
+impl Dispatch<WlDataOffer, OfferMimes> for DndState {
+    fn event(
+        _: &mut Self,
+        _: &WlDataOffer,
+        event: wl_data_offer::Event,
+        data: &OfferMimes,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            trace_dnd!("offer advertises mime: {mime_type}");
+            if let Ok(mut mimes) = data.0.lock() {
+                mimes.push(mime_type);
+            }
+        }
+    }
+}
+
+/// Prefer plain `text/uri-list`; accept common portal variants so desktop file managers work.
+fn pick_uri_list_mime(mimes: &[String]) -> Option<&str> {
+    const CANDIDATES: &[&str] = &[
+        URI_LIST,
+        "text/uri-list;charset=utf-8",
+        "text/x-moz-url",
+    ];
+    for candidate in CANDIDATES {
+        if mimes.iter().any(|m| m.eq_ignore_ascii_case(candidate)) {
+            return Some(*candidate);
+        }
+    }
+    mimes
+        .iter()
+        .find(|m| {
+            let lower = m.to_ascii_lowercase();
+            lower == URI_LIST || lower.starts_with("text/uri-list;")
+        })
+        .map(String::as_str)
+}
+
+/// Ask the compositor for the drop payload and read it off the transfer pipe. Bounded so a
+/// misbehaving compositor cannot freeze the render loop; the payload is a few short URIs.
+fn receive_uri_list(conn: &Connection, offer: &WlDataOffer, mime: &str) -> Option<String> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use rustix::io::{read, Errno};
+    use rustix::pipe::{pipe_with, PipeFlags};
+
+    let (reader, writer) = pipe_with(PipeFlags::CLOEXEC).ok()?;
+    offer.receive(mime.to_string(), writer.as_fd());
+    drop(writer); // our copy of the write end; the compositor keeps its own and closes on finish
+    conn.flush().ok()?; // deliver the `receive` request before we block on the pipe
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    // rustix 1.x takes `Option<&Timespec>` (not milliseconds like 0.38).
+    let mut timeout = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    loop {
+        let mut fds = [PollFd::new(&reader, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => break, // timed out — give up rather than hang the frame
+            Ok(_) if !fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP) => break,
+            Ok(_) => match read(&reader, &mut chunk) {
+                Ok(0) => break, // EOF: compositor finished writing
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(Errno::INTR) | Err(Errno::AGAIN) => continue,
+                Err(_) => break,
+            },
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+        }
+        // Subsequent reads should be immediate; keep a small ceiling.
+        timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 200_000_000,
+        };
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Parse a `text/uri-list` body into local file paths, ignoring comments/blank lines and
+/// non-`file://` URIs. Percent-decoding is byte-wise so non-UTF-8 paths survive.
+fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(file_uri_to_path)
+        .collect()
+}
+
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let after_scheme = uri.strip_prefix("file://")?;
+    // `file:///path` → authority empty; `file://host/path` → skip the authority.
+    let path_start = after_scheme.find('/')?;
+    let decoded = percent_decode(&after_scheme[path_start..]);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_file_uris_and_ignores_comments() {
+        let body = "#comment\r\nfile:///home/u/a.csv\r\nfile:///tmp/b%20c.json\r\n\r\nhttp://x/y\n";
+        let paths = parse_uri_list(body);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/home/u/a.csv"),
+                PathBuf::from("/tmp/b c.json"), // %20 → space
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_authority_and_decodes_bytes() {
+        assert_eq!(
+            file_uri_to_path("file://localhost/data/x%2Dy.eqdsk"),
+            Some(PathBuf::from("/data/x-y.eqdsk"))
+        );
+        assert_eq!(file_uri_to_path("/not/a/uri"), None);
+        assert_eq!(file_uri_to_path("file://"), None);
+    }
+
+    #[test]
+    fn pick_uri_list_mime_prefers_plain_uri_list() {
+        let mimes = vec![
+            "text/plain".into(),
+            "text/uri-list;charset=utf-8".into(),
+            "text/uri-list".into(),
+        ];
+        assert_eq!(pick_uri_list_mime(&mimes), Some("text/uri-list"));
+        assert_eq!(pick_uri_list_mime(&["application/octet-stream".into()]), None);
+    }
+}

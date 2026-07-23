@@ -19,6 +19,10 @@ pub mod mounting;
 pub mod orient;
 pub mod palette;
 pub mod picking;
+// Native-only pre-event-loop platform fixups + drag-drop backend status
+// (macOS / Windows / Linux X11 via winit; Linux Wayland via wayland_dnd).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod platform;
 pub mod scene;
 pub mod selection;
 // Session persistence reads/writes a manifest of design-file paths, which the web
@@ -27,6 +31,13 @@ pub mod selection;
 pub mod session;
 pub mod state;
 pub mod ui;
+// Experimental native-Wayland wl_data_device drop listener (winit has no Wayland DnD).
+#[cfg(all(
+    feature = "wayland_dnd",
+    target_os = "linux",
+    not(target_arch = "wasm32")
+))]
+mod wayland_dnd;
 
 use bevy::asset::AssetPlugin;
 use bevy::light::GlobalAmbientLight;
@@ -111,6 +122,14 @@ pub fn build_app() -> App {
         CsvPlugin,
     ));
 
+    // Inject FileDragAndDrop on native Wayland (winit never emits them there).
+    #[cfg(all(
+        feature = "wayland_dnd",
+        target_os = "linux",
+        not(target_arch = "wasm32")
+    ))]
+    app.add_plugins(wayland_dnd::WaylandDndPlugin);
+
     if smoke {
         app.add_systems(Update, smoke_exit);
         // Optional: under `HBT_SMOKE_SHOT=<path>`, save one PNG of the headless window
@@ -136,6 +155,17 @@ fn asset_file_path() -> String {
     "assets".to_string()
 }
 
+/// Bevy asset root for desktop builds.
+///
+/// Bevy joins this path with its base (`CARGO_MANIFEST_DIR` under `cargo run`,
+/// else the executable directory — see `bevy_asset::io::file::get_base_path`).
+/// Absolute paths replace the base (used for macOS `.app` Resources).
+///
+/// | Deploy shape | Resolution |
+/// |--------------|------------|
+/// | `cargo run` | `crates/app/assets` via `CARGO_MANIFEST_DIR` + relative `"assets"` |
+/// | Windows ZIP / Linux portable | `assets/` next to the executable |
+/// | macOS `.app` | `Contents/Resources/assets` (absolute) |
 #[cfg(not(target_arch = "wasm32"))]
 fn asset_file_path() -> String {
     let executable = std::env::current_exe()
@@ -153,7 +183,7 @@ fn macos_bundle_assets_path(executable: &Path) -> Option<PathBuf> {
     let app_bundle = contents.parent()?;
     (executable_dir.file_name()? == "MacOS"
         && contents.file_name()? == "Contents"
-        && app_bundle.extension()? == "app")
+        && app_bundle.extension().is_some_and(|ext| ext == "app"))
         .then(|| contents.join("Resources").join("assets"))
 }
 

@@ -2947,10 +2947,14 @@ dependencies = [
  "bevy_editor_cam",
  "console_error_panic_hook",
  "hbt-clearance-core",
+ "raw-window-handle",
  "rfd",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "wasm-bindgen-futures",
+ "wayland-backend",
+ "wayland-client",
 ]
 
 [[package]]
