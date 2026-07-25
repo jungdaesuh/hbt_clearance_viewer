@@ -41,7 +41,30 @@ import trimesh
 from scipy.spatial import cKDTree
 
 REPO = Path(__file__).resolve().parent.parent
-GLB = REPO.parent.parent.parent / "CAD" / "banana_coils" / "hbt_assembly.glb"
+
+# Vendored so this tool is self-contained: cloned standalone, on any OS, with no
+# sibling repositories present, it still runs and self-validates. The previous
+# default was an absolute macOS path; deriving one from a sibling `autoresearch`
+# checkout only moved the assumption from "this machine" to "this layout".
+#
+# This file is NOT interchangeable. The `expected` touch-map in main() names the
+# coils that contact the sensors and solenoid for THIS design, so the artifact
+# and that map are one matched pair and belong together in one repository.
+DEFAULT_REFERENCE_ARTIFACT = REPO / "tools" / "reference_M7_champ_seed.viewer.json"
+
+
+def _provenance_path(path: Path) -> str:
+    """Repo-relative if inside REPO, else absolute."""
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(REPO).as_posix()
+    except ValueError:
+        return str(resolved)
+# The in-repo asset the viewer itself renders, committed by e06de89 for exactly
+# this reason. The previous path walked three levels OUT of the repository, so
+# the tool only worked when nested inside the parent `columbia` layout. Both
+# copies are byte-identical (sha256 ec9278e1...); this one travels with the repo.
+GLB = REPO / "crates" / "app" / "assets" / "hbt_assembly.glb"
 SURROGATE_REPO = REPO.parents[2] / "simsopt-surrogate"
 SURROGATE_EXAMPLES = SURROGATE_REPO / "examples" / "single_stage_optimization"
 SURROGATE_SRC = SURROGATE_REPO / "src"
@@ -153,10 +176,7 @@ def main() -> None:
     parser.add_argument(
         "--artifact",
         type=Path,
-        default=Path(
-            "/Users/suhjungdae/code/columbia/autoresearch/runs/overnight_2026-06-04/"
-            "M7_champ_seed_checksummed/surf_opt_boozer_surface.viewer.json"
-        ),
+        default=DEFAULT_REFERENCE_ARTIFACT,
         help="reference viewer artifact used for contact cross-validation",
     )
     parser.add_argument("--spacing-mm", type=float, default=6.0)
@@ -237,12 +257,15 @@ def main() -> None:
         "excluded": EXCLUDED,
         "context_excluded": CONTEXT_EXCLUDED,
         "provenance": {
-            "glb": str(GLB),
+            "glb": _provenance_path(GLB),
             "glb_sha256": hashlib.sha256(glb_bytes).hexdigest(),
             "generator": "tools/export_hardware_keepout.py",
             "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "trimesh_version": trimesh.__version__,
-            "cross_validated_against": str(args.artifact),
+            # Repo-relative when the artifact lives in this repository, so a
+            # committed cloud does not carry the generating machine's
+            # directory layout. Absolute only for an out-of-tree override.
+            "cross_validated_against": _provenance_path(args.artifact),
         },
     }
     args.out.write_text(json.dumps(out))
