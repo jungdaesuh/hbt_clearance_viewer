@@ -19,8 +19,9 @@
 //! Probe flags run a non-promotable, report-only asymmetric inboard relief study.
 //!
 //! Output (exactly one JSON object on stdout):
-//!   {"schema_version":1,"design":"<name>","total_coils":N,"hits":M,
+//!   {"schema_version":2,"design":"<name>","total_coils":N,"hits":M,
 //!    "bracket_width_mm":46.1772,"bracket_depth_mm":16.256,
+//!    "near_threshold_mm":5.0,
 //!    "hardware_groups":["vessel","shells",...],
 //!    "vessel_shell_included":true,
 //!    "contacts":[{"coil":"<id>","severity":"hit","worst_gap_mm":0.0,
@@ -39,6 +40,7 @@ use hbt_clearance_core::{
     HARDWARE_NEAR_MISS_MM,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 struct Cli {
     artifact_path: String,
@@ -78,6 +80,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let coils = artifact.to_coil_set();
 
+    let hardware_glb_path = std::fs::canonicalize(HARDWARE_GLB_PATH)?;
+    let hardware_glb_sha256 = format!("{:x}", Sha256::digest(std::fs::read(&hardware_glb_path)?));
     let hardware = load_static_hardware(HARDWARE_GLB_PATH)
         .map_err(|e| format!("import hardware GLB '{HARDWARE_GLB_PATH}': {e}"))?;
 
@@ -143,12 +147,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         hardware_groups.contains(&"vessel") && hardware_groups.contains(&"shells");
 
     let mut report = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "design": artifact.source.display_name,
         "winding_R0_m": params.winding_r0,
         "winding_a_m": params.winding_a,
         "bracket_width_mm": params.bracket_w_mm,
         "bracket_depth_mm": params.bracket_d_mm,
+        "near_threshold_mm": HARDWARE_NEAR_MISS_MM,
+        "hardware_glb_path": hardware_glb_path,
+        "hardware_glb_sha256": hardware_glb_sha256,
         "hardware_groups": hardware_groups,
         "vessel_shell_included": vessel_shell_included,
         "total_coils": contacts.len(),
