@@ -1,0 +1,45 @@
+{
+  "assertion_class": "visual_historical_evidence",
+  "capture_date": "2026-06-24",
+  "current_viewer_head": "799cc3cee6bd81bdcbc96dd7161a42afbe137ec5",
+  "files": [
+    {
+      "original_path": "target/eqdsk_lcfs/eqdsk_lcfs_session.json",
+      "path": "eqdsk_lcfs_session.json",
+      "sha256": "86413aac3bb6e01ad90d5360610c69a612cb579b242ded64b04d2617d5bf58e8"
+    },
+    {
+      "original_path": "target/eqdsk_lcfs/eqdsk_lcfs_smoke.png",
+      "path": "eqdsk_lcfs_smoke.png",
+      "sha256": "9343da7ec046005c6e551d8a2e78d87832b644e96e1038450fbbcfa1ccc6e0dc"
+    },
+    {
+      "original_path": "target/eqdsk_lcfs/hbt_105995_06_lcfs.viewer.json",
+      "path": "hbt_105995_06_lcfs.viewer.json",
+      "sha256": "8aea86e1f0dfc3fea820df3f62da859654e120be799586a176433a9272626789"
+    }
+  ],
+  "promotion_status": "non_promotion",
+  "schema_version": 1,
+  "source_availability": [
+    {
+      "display_name": "HBT_105995_06 (1).eqdsk",
+      "external_absolute_path": "/home/jungdaesuh/Downloads/HBT_105995_06 (1).eqdsk",
+      "raw_source_sha256": "24ed59bfc4763e51be659ed3faa84d70c3cf1383ccb25f985e3a827486a32202",
+      "status": "present_external_to_viewer_repository"
+    }
+  ],
+  "replay_verification": {
+    "checked_on": "2026-08-03",
+    "captured_artifact_sha256": "8aea86e1f0dfc3fea820df3f62da859654e120be799586a176433a9272626789",
+    "current_in_memory_replay_sha256": "8c5fc23098c8d9009e53b223a8d4a5308941259e96ff6698d5eee7ba8aef6bb4",
+    "exact_byte_reproduction": false,
+    "first_observed_difference": {
+      "json_path": "$.flux_surfaces[0].positions[2178][0]",
+      "captured_value": 0.8029529902082014,
+      "current_replay_value": 0.8029529902082013,
+      "description": "one ULP floating-point serialization difference"
+    },
+    "original_serializer_runtime": "unknown"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "designs": [
+    {
+      "path": "/Users/suhjungdae/code/columbia/autoresearch/runs/keepout_loop_2026-06-07/ord6_s12/mpol=10-ntor=10-a469d838/checkpoint_iter0001/surf_inner_boozer_surface.json",
+      "visible": true
+    },
+    {
+      "path": "/Users/suhjungdae/code/columbia/autoresearch/runs/keepout_loop_2026-06-07/ord6_s12/mpol=10-ntor=10-a469d838/checkpoint_iter0001/surf_outer_boozer_surface.json",
+      "visible": true
+    }
+  ]
+}

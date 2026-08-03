@@ -1,0 +1,128 @@
+{
+  "assertion_class": "visual_historical_evidence",
+  "capture_date": "2026-06-24",
+  "current_viewer_head": "799cc3cee6bd81bdcbc96dd7161a42afbe137ec5",
+  "files": [
+    {
+      "original_path": "target/manual_smoke/coil_pair_banana_umbilic_smoke.png",
+      "path": "coil_pair/coil_pair_banana_umbilic_smoke.png",
+      "sha256": "ecd0d3c64ea37ebc4c2168da89728c599e3c9a09c15e1b9fa9536a12c713e93d"
+    },
+    {
+      "original_path": "target/manual_smoke/coil_pair_mixed_ordered_smoke.png",
+      "path": "coil_pair/coil_pair_mixed_ordered_smoke.png",
+      "sha256": "fe910405cb8026ce7c535b27b7a67165cb3aa78dc8d14fc590cbe9e9ff994b36"
+    },
+    {
+      "original_path": "target/manual_smoke/coil_pair_mixed_session.json",
+      "path": "coil_pair/coil_pair_mixed_session.json",
+      "sha256": "6765a94e2d7e9f4a50e763d62ab17b0012753a05deb74ef8445e943c4389bb8d"
+    },
+    {
+      "original_path": "target/manual_smoke/coil_pair_mixed_smoke.png",
+      "path": "coil_pair/coil_pair_mixed_smoke.png",
+      "sha256": "8c55cfb295debe4d20c48d0298355021990b81bb3b226da33dd4b150a5f7675c"
+    },
+    {
+      "original_path": "target/manual_smoke/nested_flux_surface_equatorial_screen.png",
+      "path": "nested_flux_surface/nested_flux_surface_equatorial_screen.png",
+      "sha256": "e0ea1a2f776230dac019afba44ead54d7717c13763daa9b1213afa3b637e7871"
+    },
+    {
+      "original_path": "target/manual_smoke/nested_flux_surface_equatorial_screen2.png",
+      "path": "nested_flux_surface/nested_flux_surface_equatorial_screen2.png",
+      "sha256": "7dd867d7f6ca54bb6427f5bd1df096ab2482dcdff08511c4c17180ce44717ab2"
+    },
+    {
+      "original_path": "target/manual_smoke/nested_flux_surface_equatorial_screen3.png",
+      "path": "nested_flux_surface/nested_flux_surface_equatorial_screen3.png",
+      "sha256": "8ec00e3c3c544e906b4fd8138db0a2733bd550f017414b9d1fe64fbca0262748"
+    },
+    {
+      "original_path": "target/manual_smoke/nested_flux_surface_session.json",
+      "path": "nested_flux_surface/nested_flux_surface_session.json",
+      "sha256": "41411e973ef55ef0856fd2a046a40299857e2cb0eb7c5368b3647d8a9670fc2a"
+    },
+    {
+      "original_path": "target/manual_smoke/nested_flux_surface_smoke.png",
+      "path": "nested_flux_surface/nested_flux_surface_smoke.png",
+      "sha256": "8fe623cb687d7dced506a220368734d89251c4d5a9cd18a81f7432b5fc222529"
+    },
+    {
+      "original_path": "target/manual_smoke/current_session_pair_probe.log",
+      "path": "pair_probe/current_session_pair_probe.log",
+      "sha256": "a3cdfab4695e1211c9f0f62dd03e5a41b18493b329d9a2fcd294002efeb55d75"
+    },
+    {
+      "original_path": "target/manual_smoke/current_session_pair_probe.png",
+      "path": "pair_probe/current_session_pair_probe.png",
+      "sha256": "929da7e2849392e17532414211d73d12733baa3bf8d1cf648938563e2b31b0b4"
+    },
+    {
+      "original_path": "target/manual_smoke/current_session_pair_probe_after_visual.log",
+      "path": "pair_probe/current_session_pair_probe_after_visual.log",
+      "sha256": "113423bc8add07a77bd08edb043f2badb775c7a841ecf51965de6f8cd9dd2d81"
+    },
+    {
+      "original_path": "target/manual_smoke/current_session_pair_probe_material_hit.log",
+      "path": "pair_probe/current_session_pair_probe_material_hit.log",
+      "sha256": "e2c8153965cb3548e6248ccc22f5c9e7800a5810bf5a2cabb49ae1cb88694b9d"
+    },
+    {
+      "original_path": "target/manual_smoke/current_session_pair_probe_material_hit.png",
+      "path": "pair_probe/current_session_pair_probe_material_hit.png",
+      "sha256": "4283649e23b435924fad90acb6185b6ffa19b5ec9143e64ac731da2a6c6333f6"
+    },
+    {
+      "original_path": "target/manual_smoke/current_session_pair_probe_material_hit_final.log",
+      "path": "pair_probe/current_session_pair_probe_material_hit_final.log",
+      "sha256": "f66408008045256d9a17c2088272aa7359963c8c61227104bbdb1cbc9a459fce"
+    },
+    {
+      "original_path": "target/manual_smoke/current_session_pair_probe_material_hit_final.png",
+      "path": "pair_probe/current_session_pair_probe_material_hit_final.png",
+      "sha256": "4283649e23b435924fad90acb6185b6ffa19b5ec9143e64ac731da2a6c6333f6"
+    },
+    {
+      "original_path": "target/manual_smoke/current_session_pair_tooltip_beacons.log",
+      "path": "pair_probe/current_session_pair_tooltip_beacons.log",
+      "sha256": "23926840f27386f34aa44afaebecada7ead3e1d9c18b1563083de78d83b3d8a6"
+    },
+    {
+      "original_path": "target/manual_smoke/current_session_pair_tooltip_beacons.png",
+      "path": "pair_probe/current_session_pair_tooltip_beacons.png",
+      "sha256": "b391ceb41683b1d528c1730901e23d66a72fc4b43efa948e2d5d27cb2806be96"
+    }
+  ],
+  "promotion_status": "non_promotion",
+  "schema_version": 1,
+  "source_availability": [
+    {
+      "path": "/home/jungdaesuh/code/columbia/autoresearch/campaigns/balance_pareto_singlestage_2026-06-17/runs/slid_clean_R0p9095_2026-06-22/surf_chomp_boozer_surface.json",
+      "sha256": "e24f62138c5a60a2e492511c2de23cd19f2340cac44c8a39cfc2f75101db4558",
+      "status": "present_external_to_viewer_repository"
+    },
+    {
+      "path": "/home/jungdaesuh/Downloads/coil2-data-2bump_n0_0.07_n1_0.02_k_iota_-1.0.txt",
+      "status": "missing"
+    },
+    {
+      "path": "/home/jungdaesuh/Downloads/coil1-data-2bump_n0_0.07_n1_0.02_k_iota_-1.0.txt",
+      "status": "missing"
+    },
+    {
+      "path": "/home/jungdaesuh/code/columbia/autoresearch/runs/keepout_loop_2026-06-07/ord6_s12/mpol=10-ntor=10-a469d838/checkpoint_iter0001/surf_inner_boozer_surface.json",
+      "sha256": "559d00f94623939cd748ed472d660ee57f95ce343e3797b8e453adedbe180ecc",
+      "status": "present_external_to_viewer_repository"
+    },
+    {
+      "path": "/home/jungdaesuh/code/columbia/autoresearch/runs/keepout_loop_2026-06-07/ord6_s12/mpol=10-ntor=10-a469d838/checkpoint_iter0001/surf_outer_boozer_surface.json",
+      "sha256": "6ae1440f875c76ef7b0e020e600c137d622599a110e2457cad94cb643a93ccc3",
+      "status": "present_external_to_viewer_repository"
+    },
+    {
+      "path": "/Users/suhjungdae/.local/state/hbt-clearance-viewer/session.json",
+      "status": "not_copied_into_target_and_not_reconstructable_from_pair_probe_logs"
+    }
+  ]
+}

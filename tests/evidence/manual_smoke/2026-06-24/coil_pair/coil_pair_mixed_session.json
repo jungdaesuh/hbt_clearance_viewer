@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "designs": [
+    {
+      "path": "/Users/suhjungdae/code/columbia/autoresearch/campaigns/balance_pareto_singlestage_2026-06-17/runs/slid_clean_R0p9095_2026-06-22/surf_chomp_boozer_surface.json",
+      "visible": true
+    },
+    {
+      "path": "/Users/suhjungdae/Downloads/coil2-data-2bump_n0_0.07_n1_0.02_k_iota_-1.0.txt",
+      "visible": true
+    },
+    {
+      "path": "/Users/suhjungdae/Downloads/coil1-data-2bump_n0_0.07_n1_0.02_k_iota_-1.0.txt",
+      "visible": true
+    }
+  ]
+}

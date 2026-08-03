@@ -1,0 +1,45 @@
+   Compiling hbt-clearance-app v0.1.0 (/Users/suhjungdae/code/columbia/CAD/banana_coils/hbt_clearance_viewer/crates/app)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 14.41s
+     Running `target/debug/hbt-clearance-viewer`
+2026-06-25T02:46:36.830540Z  INFO bevy_diagnostic::system_information_diagnostics_plugin::internal: SystemInfo { os: "macOS 26.5.1", kernel: "25.5.0", cpu: "Apple M3 Max", core_count: "14", memory: "36.0 GiB" }
+2026-06-25T02:46:36.884581Z  INFO bevy_render::renderer: AdapterInfo { name: "Apple M3 Max", vendor: 0, device: 0, device_type: IntegratedGpu, driver: "", driver_info: "", backend: Metal }
+2026-06-25T02:46:36.982927Z  INFO bevy_render::batching::gpu_preprocessing: GPU preprocessing is fully supported on this device.
+2026-06-25T02:46:37.020216Z  INFO bevy_winit::system: Creating new window HBT-EP — Banana Coil Clearance Viewer (0v0)
+2026-06-25T02:46:37.173089Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'surf_best_accepted_outer_boozer_surface.json'
+2026-06-25T02:46:37.262829Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'surf_reshaped_reconverged_boozer_surface.json'
+2026-06-25T02:46:37.305434Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'Y190aciV_proxy0d5kA_o4_singlestageopt.Y190aciV_m12_n12_singlestageopt.boozersurface_cw100d0_volSurface.vers0.json'
+2026-06-25T02:46:37.347989Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'C639dCNq_proxy0d5kA_o4_singlestageopt.C639dCNq_m12_n12_singlestageopt.boozersurface_cw100d0_volSurface.vers0.json'
+2026-06-25T02:46:37.390910Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'C9s17lfS_proxy0d5kA_o4_singlestageopt.C9s17lfS_m12_n12_singlestageopt.boozersurface_cw100d0_volSurface.vers0.json'
+2026-06-25T02:46:37.435229Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'KiLnQcN7_proxy0d5kA_o4_singlestageopt.KiLnQcN7_m12_n12_singlestageopt.boozersurface_cw100d0_volSurface.vers0.json'
+2026-06-25T02:46:37.516192Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'KiLnQcN7_reduced_curvature_proxy0d5kA_o4_singlestageopt.KiLnQcN7_m12_n12_singlestageopt.boozersurface_cw100d0_volSurface.vers0.json'
+2026-06-25T02:46:37.610421Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'surf_opt_boozer_surface.json'
+2026-06-25T02:46:37.673831Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'surf_clean2p5mm_boozer_surface.json'
+2026-06-25T02:46:37.735686Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'surf_clean2mm_boozer_surface.json'
+2026-06-25T02:46:37.796821Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'surf_clean2mm_boozer_surface.json'
+2026-06-25T02:46:37.859003Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'surf_clean2mm_boozer_surface.json'
+2026-06-25T02:46:37.860505Z  INFO hbt_clearance_app::csv_load: loaded 30 coils, 0 generated mesh triangles, and 0 flux-surface triangles from viewer artifact 'surf_clean_baseline_boozer_surface.viewer.json'
+2026-06-25T02:46:37.904380Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 0 flux-surface triangles from viewer artifact 'slid_cws_field_chomp.json'
+2026-06-25T02:46:37.966330Z  INFO hbt_clearance_app::csv_load: loaded 10 coils, 0 generated mesh triangles, and 16384 flux-surface triangles from viewer artifact 'surf_chomp_boozer_surface.json'
+2026-06-25T02:46:37.967132Z  INFO hbt_clearance_app::csv_load: loaded 11 coils, 0 generated mesh triangles, and 0 flux-surface triangles from viewer artifact 'coil2-data-2bump_n0_0.07_n1_0.02_k_iota_-1.0.txt'
+2026-06-25T02:46:37.967912Z  INFO hbt_clearance_app::csv_load: loaded 11 coils, 0 generated mesh triangles, and 0 flux-surface triangles from viewer artifact 'coil1-data-2bump_n0_0.07_n1_0.02_k_iota_-1.0.txt'
+2026-06-25T02:46:37.978816Z  INFO hbt_clearance_app::csv_load: loaded 11 coils, 0 generated mesh triangles, and 38016 flux-surface triangles from viewer artifact 'HBT_105995_06 (1).viewer.json'
+2026-06-25T02:46:37.981898Z  INFO hbt_clearance_app::csv_load: restored 18/18 design(s) from session '/Users/suhjungdae/.local/state/hbt-clearance-viewer/session.json'
+2026-06-25T02:46:38.160837Z  INFO hbt_clearance_app::scene: machine spawned: 27 assembly nodes + 10 CAD banana nodes + 10 generated nodes; interference meshes ready=true; cad_surfaces=10
+2026-06-25T02:46:38.212331Z  INFO hbt_clearance_app::scene: scheduled swept-solid report job 0 for 11 coils
+2026-06-25T02:46:38.390099Z  WARN hbt_clearance_app::scene: could not compute CAD overlay deviation: simsopt coil id must be numeric: json17:coil1
+2026-06-25T02:46:38.390129Z  INFO hbt_clearance_app::scene: swept-solid report job 0 finished in 0.068s
+2026-06-25T02:46:38.390134Z  INFO hbt_clearance_app::scene: coil-coil contacts: 4/55 pairs hit; 0 near misses; cross-family 4/10 hit; 0 near
+2026-06-25T02:46:38.390144Z  INFO hbt_clearance_app::scene:   closest cross-family json15:banana_003 (banana) ⇄ json17:coil1 (umbilic) hit 0.0 mm
+2026-06-25T02:46:38.390149Z  INFO hbt_clearance_app::scene: hardware contacts: 1/11 coils hit static hardware; 10 near misses
+2026-06-25T02:46:38.390155Z  INFO hbt_clearance_app::scene:   json15:banana_001 near: Vacuum vessel 3.1 mm, Quartz spools (generic) 4.5 mm
+2026-06-25T02:46:38.390161Z  INFO hbt_clearance_app::scene:   json15:banana_002 near: Vacuum vessel 3.1 mm, Sensor arrays 4.2 mm, Limiter sections 4.5 mm
+2026-06-25T02:46:38.390164Z  INFO hbt_clearance_app::scene:   json15:banana_003 near: Vacuum vessel 3.1 mm, Sensor arrays 4.8 mm, Quartz spools (generic) 4.5 mm
+2026-06-25T02:46:38.390167Z  INFO hbt_clearance_app::scene:   json15:banana_004 near: Vacuum vessel 3.1 mm, Quartz spools (generic) 4.5 mm
+2026-06-25T02:46:38.390170Z  INFO hbt_clearance_app::scene:   json15:banana_005 near: Vacuum vessel 3.1 mm, Quartz spools (generic) 4.5 mm, Quartz spools (thick) 0.8 mm
+2026-06-25T02:46:38.390174Z  INFO hbt_clearance_app::scene:   json15:banana_006 near: Vacuum vessel 3.1 mm, Limiter sections 4.5 mm
+2026-06-25T02:46:38.390177Z  INFO hbt_clearance_app::scene:   json15:banana_007 near: Vacuum vessel 3.1 mm, Quartz spools (generic) 4.5 mm
+2026-06-25T02:46:38.390179Z  INFO hbt_clearance_app::scene:   json15:banana_008 near: Vacuum vessel 3.1 mm, Quartz spools (generic) 4.5 mm
+2026-06-25T02:46:38.390183Z  INFO hbt_clearance_app::scene:   json15:banana_009 near: Vacuum vessel 3.1 mm, Sensor arrays 3.0 mm, Quartz spools (generic) 4.5 mm, Quartz spools (thick) 0.8 mm
+2026-06-25T02:46:38.390185Z  INFO hbt_clearance_app::scene:   json15:banana_010 near: Vacuum vessel 3.1 mm, Quartz spools (generic) 4.5 mm
+2026-06-25T02:46:38.390188Z  INFO hbt_clearance_app::scene:   json17:coil1 hit: Conducting shells hit, Sensor arrays hit, Solenoid mounts hit
+2026-06-25T02:46:38.658222Z  INFO bevy_render::view::window::screenshot: Screenshot saved to target/manual_smoke/current_session_pair_tooltip_beacons.png
