@@ -1795,9 +1795,35 @@ impl MachineShapes {
         params: &Params,
         near_threshold_mm: f32,
     ) -> MachineReport {
-        let coil_meshes = coil_trimeshes(coils, params);
+        self.machine_report_from_trimeshes(&coil_trimeshes(coils, params), near_threshold_mm)
+    }
+
+    /// [`MachineShapes::machine_report`] over caller-supplied envelope meshes, one
+    /// per coil, instead of sweeping every coil at a single [`Params`].
+    ///
+    /// Exists because one `Params` cannot describe a scene holding several designs
+    /// with different hardware contracts: sweeping them all at one section reports
+    /// clearances for metal that is not what the viewer draws. The caller builds
+    /// each coil's envelope from its own design's params and passes the result
+    /// here. Ids must match the coil ids the caller reports against.
+    pub fn machine_report_with_coil_meshes(
+        &self,
+        coil_meshes: &[(String, geom::Mesh)],
+        near_threshold_mm: f32,
+    ) -> MachineReport {
+        self.machine_report_from_trimeshes(
+            &coil_trimeshes_from_meshes(coil_meshes),
+            near_threshold_mm,
+        )
+    }
+
+    fn machine_report_from_trimeshes(
+        &self,
+        coil_meshes: &[(String, TriMesh)],
+        near_threshold_mm: f32,
+    ) -> MachineReport {
         let interference = interference_from_trimeshes(
-            &coil_meshes,
+            coil_meshes,
             &self.targets[self.vessel].trimesh,
             &self.targets[self.shell].trimesh,
         );

@@ -25,8 +25,9 @@ use crate::orient::AidGizmos;
 use crate::palette::Severity;
 use crate::state::{
     hit_target_keys, nice_label, AppParams, CadDeviation, Clearance, CoilSolidTag, Coils,
-    CoilsChanged, Group, GroupTag, HardwareContacts, Interference, LoadedDesignInfo, MachineMeshes,
-    MachineRoot, PartLabel, ReportComputeStatus, ShellLayout, ShellSegment, ViolationFilter,
+    CoilsChanged, Group, GroupTag, HardwareContacts, Interference, LoadedDesignInfo,
+    LoadedJsonDesigns, MachineMeshes, MachineRoot, PartLabel, ReportComputeStatus, ShellLayout,
+    ShellSegment, ViolationFilter,
 };
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::{Gltf, GltfMesh, GltfNode};
@@ -468,6 +469,9 @@ fn sync_shell_layout(
 /// idempotent: it does nothing on a steady-state frame.
 #[derive(SystemParam)]
 struct ReportCtx<'w> {
+    /// Per-design `Params`, so each coil is swept at its own design's section
+    /// instead of the whole scene collapsing onto one design's contract.
+    loaded_jsons: Res<'w, LoadedJsonDesigns>,
     clearance: ResMut<'w, Clearance>,
     interference: ResMut<'w, Interference>,
     hardware: ResMut<'w, HardwareContacts>,
@@ -521,7 +525,9 @@ fn recompute_reports(
     let report_missing = report.interference.0.is_none()
         || (!machine_meshes.cad_coils.is_empty() && report.cad_deviation.0.is_none());
     if report_missing && report.worker.pending_job_id.is_none() {
+        let loaded_jsons = report.loaded_jsons.clone();
         start_report_job(
+            &loaded_jsons,
             report.worker.as_mut(),
             report.status.as_mut(),
             &coils,
@@ -688,6 +694,7 @@ fn coil_pair_severity_name(severity: CoilPairSeverity) -> &'static str {
 }
 
 fn start_report_job(
+    loaded_jsons: &LoadedJsonDesigns,
     report_worker: &mut ReportComputeWorker,
     report_status: &mut ReportComputeStatus,
     coils: &Coils,
@@ -703,14 +710,18 @@ fn start_report_job(
     report_worker.pending_job_id = Some(job_id);
     report_status.pending = true;
 
+    // Each coil is swept at ITS OWN design's section. One `AppParams` names a single
+    // design's contract, so sweeping a multi-design scene through it reported every
+    // coil at the most-recently-loaded design's metal.
+    let coil_envelopes = loaded_jsons.coil_envelopes(&coils.0, &params.0);
     let coils = coils.0.clone();
-    let params = params.0.clone();
+    let sections_disagree = loaded_jsons.visible_sections_disagree();
     let cad_coils = machine_meshes.cad_coils.clone();
     let coil_count = coils.len();
 
     report_worker.pending_task = Some(AsyncComputeTaskPool::get().spawn(async move {
         let started_at = Instant::now();
-        let report = shapes.machine_report(&coils, &params, HARDWARE_NEAR_MISS_MM);
+        let report = shapes.machine_report_with_coil_meshes(&coil_envelopes, HARDWARE_NEAR_MISS_MM);
         let coil_pair_summary = summarize_coil_pair_contacts(&coils, &report.interference);
         let cad_deviation = if cad_coils.is_empty() {
             None
@@ -727,6 +738,12 @@ fn start_report_job(
         }
     }));
 
+    if sections_disagree {
+        info!(
+            "swept-solid report job {job_id}: visible designs declare DIFFERENT coil \
+             sections; each design is swept at its own"
+        );
+    }
     info!("scheduled swept-solid report job {job_id} for {coil_count} coils");
 }
 
@@ -1776,6 +1793,7 @@ mod tests {
             .init_resource::<ReportComputeWorker>()
             .init_resource::<ShellLayout>()
             .insert_resource(AppParams(params))
+            .insert_resource(LoadedJsonDesigns::default())
             .insert_resource(Coils(coils))
             .insert_resource(Clearance(Some(clearance)))
             .insert_resource(Interference::default())
@@ -1884,6 +1902,7 @@ mod tests {
             .init_resource::<ReportComputeWorker>()
             .init_resource::<ShellLayout>()
             .insert_resource(AppParams(Params::default()))
+            .insert_resource(LoadedJsonDesigns::default())
             .insert_resource(Coils(coils))
             .insert_resource(Clearance::default())
             .insert_resource(Interference::default())
@@ -1970,6 +1989,7 @@ mod tests {
             .init_resource::<ShellLayout>()
             .init_resource::<SawChange>()
             .insert_resource(AppParams(Params::default()))
+            .insert_resource(LoadedJsonDesigns::default())
             .insert_resource(Coils(CoilSet::default()))
             .insert_resource(Clearance::default())
             .insert_resource(Interference::default())

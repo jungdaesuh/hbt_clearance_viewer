@@ -8,9 +8,9 @@
 
 use bevy::prelude::*;
 use hbt_clearance_core::{
-    geom, parse_coil_csv, CadDeviationError, CadDeviationReport, ClearanceReport, Coil, CoilSet,
-    HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation, InterferenceReport,
-    MachineShapes, Params,
+    geom, parse_coil_csv, u_channel_from_params_framed, CadDeviationError, CadDeviationReport,
+    ClearanceReport, Coil, CoilSet, HardwareGroup, HardwareSeverity, HardwareTarget,
+    HardwareViolation, InterferenceReport, MachineShapes, Mesh, Params,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -566,6 +566,52 @@ impl LoadedJsonDesigns {
             })
             .collect();
         CoilSet::from_coils(coils)
+    }
+
+    /// One swept envelope mesh per coil in `coils`, each built from the `Params` of
+    /// the design that coil came from, falling back to `fallback` for a coil whose
+    /// id carries no design prefix (the bundled boot scene, CSV loads, tests).
+    ///
+    /// `coils` stays the single source of truth for WHICH coils are in the scene;
+    /// this only decides what metal each one is swept with. Deriving membership
+    /// here instead would let the report disagree with every other consumer of
+    /// `Coils` about the coil set.
+    ///
+    /// Exists because [`Self::active_params`] can only name one design's contract
+    /// while the scene may show several. Feeding both to a single-`Params` report
+    /// swept EVERY coil at the most-recently-loaded design's section, so loading a
+    /// second design silently restated the first design's hardware clearances.
+    /// Designs only began to differ once a coil section could come from a measured
+    /// customer sweep rather than the one hard-coded Type-KK pack, which is what
+    /// made the collapse observable.
+    pub fn coil_envelopes(&self, coils: &CoilSet, fallback: &Params) -> Vec<(String, Mesh)> {
+        coils
+            .iter()
+            .map(|coil| {
+                let params = split_scene_coil_id(&coil.id)
+                    .and_then(|(design_id, _)| {
+                        self.designs.iter().find(|design| design.id == design_id)
+                    })
+                    .map(|design| &design.params)
+                    .unwrap_or(fallback);
+                (coil.id.clone(), u_channel_from_params_framed(coil, params))
+            })
+            .collect()
+    }
+
+    /// Whether the visible designs disagree about the banana coil section. When they
+    /// do, no single `Params` describes the scene and any single-`Params` clearance
+    /// number is wrong for every design but one.
+    pub fn visible_sections_disagree(&self) -> bool {
+        let mut visible = self.designs.iter().filter(|design| design.visible);
+        let Some(first) = visible.next() else {
+            return false;
+        };
+        visible.any(|design| {
+            design.params.bracket_w_mm != first.params.bracket_w_mm
+                || design.params.bracket_d_mm != first.params.bracket_d_mm
+                || design.params.bracket_d_offset_mm != first.params.bracket_d_offset_mm
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1649,5 +1695,110 @@ mod tests {
             Group::from_node_name(&generated_node),
             Some(Group::GeneratedCoil)
         );
+    }
+}
+
+#[cfg(test)]
+mod coil_envelope_tests {
+    use super::*;
+
+    fn square_coil(id: &str) -> Coil {
+        Coil::new(
+            id.to_string(),
+            vec![
+                [0.9, 0.0, 0.0],
+                [0.0, 0.9, 0.0],
+                [-0.9, 0.0, 0.0],
+                [0.0, -0.9, 0.0],
+            ],
+        )
+    }
+
+    fn radial_span_m(mesh: &Mesh) -> f64 {
+        let radii: Vec<f64> = mesh
+            .positions
+            .iter()
+            .map(|p| (p[0] as f64).hypot(p[1] as f64))
+            .collect();
+        let lo = radii.iter().cloned().fold(f64::INFINITY, f64::min);
+        let hi = radii.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        hi - lo
+    }
+
+    /// Two designs declaring DIFFERENT coil sections must each be swept at their
+    /// own. Before this, the report took one `Params` — the most recently loaded
+    /// visible design's — and swept every coil with it, so loading a second design
+    /// silently restated the first design's hardware clearances without touching
+    /// its geometry.
+    fn designs_with_two_sections() -> (LoadedJsonDesigns, CoilSet) {
+        let mut designs = LoadedJsonDesigns::default();
+        let thin = Params {
+            bracket_w_mm: 46.1772,
+            bracket_d_mm: 16.256,
+            ..Params::default()
+        };
+        let wide = Params {
+            bracket_w_mm: 52.5564,
+            bracket_d_mm: 13.0821,
+            ..Params::default()
+        };
+        let a = designs.add(
+            LoadedDesignInfo::none(),
+            thin,
+            CoilSet::from_coils(vec![square_coil("banana_001")]),
+            None,
+        );
+        let b = designs.add(
+            LoadedDesignInfo::none(),
+            wide,
+            CoilSet::from_coils(vec![square_coil("banana_001")]),
+            None,
+        );
+        let coils = CoilSet::from_coils(vec![
+            square_coil(&scene_coil_id(a, "banana_001")),
+            square_coil(&scene_coil_id(b, "banana_001")),
+        ]);
+        (designs, coils)
+    }
+
+    #[test]
+    fn each_design_is_swept_at_its_own_section() {
+        let (designs, coils) = designs_with_two_sections();
+        let envelopes = designs.coil_envelopes(&coils, &Params::default());
+        assert_eq!(envelopes.len(), 2);
+
+        let first = radial_span_m(&envelopes[0].1);
+        let second = radial_span_m(&envelopes[1].1);
+        assert!(
+            (first - 0.016256).abs() < 1e-6,
+            "design 1 must keep its own 16.256 mm depth, got {:.6} m",
+            first
+        );
+        assert!(
+            (second - 0.0130821).abs() < 1e-6,
+            "design 2 must keep its own 13.0821 mm depth, got {:.6} m",
+            second
+        );
+    }
+
+    #[test]
+    fn disagreeing_sections_are_detected() {
+        let (designs, _) = designs_with_two_sections();
+        assert!(designs.visible_sections_disagree());
+    }
+
+    /// A coil whose id carries no design prefix (bundled boot scene, CSV loads)
+    /// still resolves, through the caller-supplied fallback.
+    #[test]
+    fn a_prefixless_coil_falls_back_to_the_supplied_params() {
+        let designs = LoadedJsonDesigns::default();
+        let coils = CoilSet::from_coils(vec![square_coil("banana_001")]);
+        let fallback = Params {
+            bracket_d_mm: 13.0821,
+            ..Params::default()
+        };
+        let envelopes = designs.coil_envelopes(&coils, &fallback);
+        assert_eq!(envelopes.len(), 1);
+        assert!((radial_span_m(&envelopes[0].1) - 0.0130821).abs() < 1e-6);
     }
 }
