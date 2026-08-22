@@ -48,6 +48,8 @@
 //!       [--bracket-w-mm W]              override the banana U-channel bracket width
 //!                                       (default = the artifact's canonical 46.1772 mm;
 //!                                       15 = the proposed ENG-1 casing slimming scenario)
+//!       [--bracket-d-mm D]              override the banana U-channel bracket depth
+//!                                       (default = the artifact's canonical 16.256 mm)
 //!       [--umb-jacket-w-mm W]           override the umbilic Type-KK jacket outer width
 //!                                       (default = the as-built 27.5844 mm / 1.086 in;
 //!                                       41 = the re-laid slim-jacket candidate)
@@ -111,6 +113,7 @@ struct Cli {
     do_static: bool,
     shell_shift_mm: f64,
     bracket_w_mm: Option<f64>,
+    bracket_d_mm: Option<f64>,
     umb_jacket_w_mm: Option<f64>,
     umb_jacket_d_mm: Option<f64>,
     csv_path: Option<String>,
@@ -147,6 +150,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     let mut do_static = true;
     let mut shell_shift_mm = 0.0;
     let mut bracket_w_mm = None;
+    let mut bracket_d_mm = None;
     let mut umb_jacket_w_mm = None;
     let mut umb_jacket_d_mm = None;
     let mut csv_path = None;
@@ -203,6 +207,16 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                     ));
                 }
                 bracket_w_mm = Some(w);
+            }
+            "--bracket-d-mm" => {
+                i += 1;
+                let d = parse_f64("--bracket-d-mm", flag_value(args, i, "--bracket-d-mm")?)?;
+                if !(5.0..=25.0).contains(&d) {
+                    return Err(format!(
+                        "--bracket-d-mm {d} outside the plausible casing range [5, 25] mm"
+                    ));
+                }
+                bracket_d_mm = Some(d);
             }
             "--umb-jacket-w-mm" => {
                 i += 1;
@@ -263,6 +277,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         do_static,
         shell_shift_mm,
         bracket_w_mm,
+        bracket_d_mm,
         umb_jacket_w_mm,
         umb_jacket_d_mm,
         csv_path,
@@ -569,6 +584,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut params = banana_artifact.to_params();
     if let Some(w) = cli.bracket_w_mm {
         params.bracket_w_mm = w;
+    }
+    if let Some(d) = cli.bracket_d_mm {
+        params.bracket_d_mm = d;
     }
     if let Some(w) = cli.umb_jacket_w_mm {
         params.umb_jacket_w_mm = Some(w);
