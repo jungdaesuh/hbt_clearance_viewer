@@ -12,7 +12,7 @@ use hbt_clearance_core::{
     frames, tube, u_channel, u_channel_from_params, u_channel_from_params_framed,
     u_channel_inboard_relief, u_channel_inboard_relief_from_params_framed, winding_pack,
     winding_pack_from_params, winding_pack_from_params_framed, wrapped_grid_mesh, Coil, CoilSet,
-    Frame, Mesh, Params, UmbilicSection, WireLayout,
+    Frame, Mesh, Params, SectionExtents, UmbilicSection, WireLayout,
 };
 use serde::Deserialize;
 
@@ -233,8 +233,11 @@ fn u_channel_inboard_relief_matches_symmetric_profile_when_relief_is_zero() {
     let relieved = u_channel_inboard_relief(
         &coil,
         params.winding_r0,
-        half_w,
-        half_d,
+        SectionExtents {
+            half_w,
+            half_d,
+            radial_offset: 0.0,
+        },
         half_d,
         None,
         0.003,
@@ -254,8 +257,11 @@ fn u_channel_inboard_relief_moves_only_inboard_profile_vertices() {
     let relieved = u_channel_inboard_relief(
         &coil,
         params.winding_r0,
-        half_w,
-        half_d,
+        SectionExtents {
+            half_w,
+            half_d,
+            radial_offset: 0.0,
+        },
         half_d - relief_m,
         None,
         0.003,
@@ -312,8 +318,11 @@ fn u_channel_inboard_relief_respects_cylindrical_radius_selector() {
     let relieved = u_channel_inboard_relief(
         &coil,
         params.winding_r0,
-        half_w,
-        half_d,
+        SectionExtents {
+            half_w,
+            half_d,
+            radial_offset: 0.0,
+        },
         half_d - 0.001,
         Some(0.0),
         0.003,
@@ -581,8 +590,11 @@ fn banana_relief_probe_matches_legacy_centerline_sweep() {
     let direct = u_channel_inboard_relief(
         &banana.points,
         params.winding_r0,
-        half_w,
-        half_d,
+        SectionExtents {
+            half_w,
+            half_d,
+            radial_offset: params.bracket_d_offset_mm / 1000.0,
+        },
         inboard_half_d,
         Some(0.0),
         0.003,
@@ -680,14 +692,29 @@ fn radial_offset_translates_the_pack_without_resizing_it() {
     let offset = 0.0025;
 
     let centred = hbt_clearance_core::winding_pack_with_frames(&coil, &fr, half_w, half_d);
-    let same = hbt_clearance_core::winding_pack_with_frames_offset(&coil, &fr, half_w, half_d, 0.0);
+    let same = hbt_clearance_core::winding_pack_with_frames_offset(
+        &coil,
+        &fr,
+        SectionExtents {
+            half_w,
+            half_d,
+            radial_offset: 0.0,
+        },
+    );
     assert_eq!(
         centred.positions, same.positions,
         "offset 0.0 must be bit-identical to the symmetric sweep"
     );
 
-    let shifted =
-        hbt_clearance_core::winding_pack_with_frames_offset(&coil, &fr, half_w, half_d, offset);
+    let shifted = hbt_clearance_core::winding_pack_with_frames_offset(
+        &coil,
+        &fr,
+        SectionExtents {
+            half_w,
+            half_d,
+            radial_offset: offset,
+        },
+    );
     assert_eq!(shifted.positions.len(), centred.positions.len());
     assert_eq!(
         shifted.indices, centred.indices,
@@ -723,5 +750,77 @@ fn radial_offset_translates_the_pack_without_resizing_it() {
     assert!(
         worst < 1e-6,
         "every vertex must translate by exactly the offset; worst deviation {worst:e} m"
+    );
+}
+
+/// `coil_outer_half_extents` documents itself as "the single source of truth for
+/// how big is this coil's envelope, shared by the clearance U-channel and the
+/// as-built pack so display and clearance never disagree". The inboard-relief
+/// probe resolves its size through that same function, so it must honour the
+/// radial offset too — otherwise the relief mesh is built centred while the pack
+/// it is probing is displaced, and `hardware_contact_report` reports a clearance
+/// for a coil that is not where the viewer draws it.
+///
+/// Relief is switched OFF here (`Some(0.0)`: no ring has cylindrical radius <= 0)
+/// so the probe reduces to the plain framed U-channel. That isolates the offset:
+/// with relief active the section is deliberately NOT a translation, because
+/// `inboard_half_d` is an absolute inboard extent the caller owns.
+#[test]
+fn the_inboard_relief_probe_honours_the_radial_offset() {
+    use hbt_clearance_core::{Coil, Params};
+
+    let points = vec![
+        [0.9, 0.0, 0.0],
+        [0.0, 0.9, 0.0],
+        [-0.9, 0.0, 0.0],
+        [0.0, -0.9, 0.0],
+    ];
+    let coil = Coil::new("banana_001".to_string(), points);
+
+    let mut params = Params {
+        bracket_w_mm: 52.5564,
+        bracket_d_mm: 13.0821,
+        bracket_d_offset_mm: 0.0,
+        ..Params::default()
+    };
+
+    let nominal_half_d_mm = params.bracket_d_mm / 2.0;
+    let centred =
+        u_channel_inboard_relief_from_params_framed(&coil, &params, nominal_half_d_mm, Some(0.0));
+
+    params.bracket_d_offset_mm = 2.5;
+    let offset =
+        u_channel_inboard_relief_from_params_framed(&coil, &params, nominal_half_d_mm, Some(0.0));
+
+    let worst = centred
+        .positions
+        .iter()
+        .zip(offset.positions.iter())
+        .map(|(a, b)| {
+            let d = [
+                (b[0] - a[0]) as f64,
+                (b[1] - a[1]) as f64,
+                (b[2] - a[2]) as f64,
+            ];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        })
+        .fold(0.0_f64, f64::max);
+
+    assert!(
+        (worst - 0.0025).abs() < 1e-6,
+        "the relief probe must translate with the offset like every other sweep; \
+         largest vertex movement was {worst:e} m, expected 2.5e-3 m"
+    );
+
+    // And with relief actually applied the offset must still reach the OUTBOARD
+    // face, so the probe never silently reports on a centred coil.
+    let relieved_centred =
+        u_channel_inboard_relief_from_params_framed(&coil, &params, 4.0, Some(10.0));
+    let mut flat = Params::clone(&params);
+    flat.bracket_d_offset_mm = 0.0;
+    let relieved_flat = u_channel_inboard_relief_from_params_framed(&coil, &flat, 4.0, Some(10.0));
+    assert_ne!(
+        relieved_centred.positions, relieved_flat.positions,
+        "a relieved ring must still track the offset on its outboard face"
     );
 }

@@ -141,6 +141,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "winding_R0_m": params.winding_r0,
         "bracket_width_mm": params.bracket_w_mm,
         "bracket_depth_mm": params.bracket_d_mm,
+        // Part of the swept envelope, so it belongs in the receipt: width and
+        // depth alone no longer determine where the section sits.
+        "bracket_depth_offset_mm": params.bracket_d_offset_mm,
         "tf_current_kA": params.tf_ka,
         "total_coils": report.hardware.len(),
         "hits": report.hardware.iter().filter(|c| c.overlapping()).count(),

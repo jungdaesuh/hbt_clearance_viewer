@@ -94,7 +94,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("import hardware GLB '{HARDWARE_GLB_PATH}': {e}"))?;
 
     let (contacts, probe_payload) = if let Some(probe) = &cli.relief_probe {
-        let nominal_half_depth_mm = params.bracket_d_mm / 2.0;
+        // The coil's real inboard face sits at half the depth MINUS the radial
+        // offset; using bracket_d_mm/2.0 alone would shave the relief off a
+        // centred section the coil may not have.
+        let nominal_half_depth_mm = params.bracket_d_mm / 2.0 - params.bracket_d_offset_mm;
         if probe.half_depth_relief_mm <= 0.0 {
             return Err("--probe-half-depth-relief-mm must be positive".into());
         }
@@ -160,6 +163,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "winding_a_m": params.winding_a,
         "bracket_width_mm": params.bracket_w_mm,
         "bracket_depth_mm": params.bracket_d_mm,
+        // Part of the swept envelope, so it belongs in the receipt: width and
+        // depth alone no longer determine where the section sits.
+        "bracket_depth_offset_mm": params.bracket_d_offset_mm,
         "near_threshold_mm": HARDWARE_NEAR_MISS_MM,
         "hardware_glb_path": hardware_glb_path,
         "hardware_glb_sha256": hardware_glb_sha256,

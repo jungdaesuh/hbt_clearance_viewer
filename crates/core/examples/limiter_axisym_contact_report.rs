@@ -108,6 +108,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "winding_a_m": params.winding_a,
         "bracket_width_mm": params.bracket_w_mm,
         "bracket_depth_mm": params.bracket_d_mm,
+        // Part of the swept envelope, so it belongs in the receipt: width and
+        // depth alone no longer determine where the section sits.
+        "bracket_depth_offset_mm": params.bracket_d_offset_mm,
         "near_threshold_mm": HARDWARE_NEAR_MISS_MM,
         "hardware_groups": hardware_groups,
         "vessel_shell_included": vessel_shell_included,

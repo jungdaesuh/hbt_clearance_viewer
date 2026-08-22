@@ -65,10 +65,19 @@ pub struct ClearanceReport {
     /// Smallest coil↔wall room across all coils.
     pub wall_min: f64,
     /// Whether a frame fits purely outboard: `bracket_d_mm < wall_min`.
+    ///
+    /// Uses the TOTAL radial depth and is centerline-symmetric: it does not model
+    /// `bracket_d_offset_mm`. An offset section's outboard reach is
+    /// `bracket_d_mm/2 + bracket_d_offset_mm`, so read this as an analytic bound
+    /// on the frame, not as the offset solid's true outboard extent. The
+    /// mesh-based signed penetration in `interference` does model the offset.
     pub outboard_fits: bool,
     /// Smallest coil↔shell gap across all coils.
     pub shell_min: f64,
     /// Worst-case as-built coil↔shell gap: `shell_min - bracket_d_mm`.
+    ///
+    /// Centerline-symmetric like [`ClearanceReport::outboard_fits`], and likewise
+    /// blind to `bracket_d_offset_mm`.
     pub shell_asbuilt: f64,
 }
 

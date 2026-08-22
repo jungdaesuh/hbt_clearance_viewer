@@ -340,15 +340,16 @@ fn eqdsk_lcfs_fixture_value() -> Value {
     })
 }
 
-/// An offset that reaches half the depth puts one face of the section on the
-/// centerline; past that the swept profile inverts and the solid turns inside
-/// out. The producer is told loudly rather than the viewer rendering a
-/// negative-thickness pack and auditing clearances against it.
+/// The section is swept along the conductor centerline, so it must contain it.
+/// At |offset| >= depth/2 the inboard face reaches and then crosses the
+/// centerline, leaving the conductor outside its own pack. The producer is told
+/// loudly rather than the viewer auditing clearances for a coil whose metal does
+/// not enclose its own conductor.
 #[test]
-fn a_hardware_contract_offset_that_inverts_the_section_is_rejected() {
+fn a_hardware_contract_offset_that_leaves_the_centerline_outside_is_rejected() {
     let mut payload = fixture_value();
     payload["hardware_contract"] = json!({
-        "contract_id": "inverted",
+        "contract_id": "centerline_outside",
         "bracket_width_mm": 52.5564,
         "bracket_depth_mm": 13.0821,
         "bracket_depth_offset_mm": 6.54105,
@@ -359,7 +360,7 @@ fn a_hardware_contract_offset_that_inverts_the_section_is_rejected() {
 }
 
 /// The boundary case one step inside the bar must survive, so the guard rejects
-/// inversion rather than merely rejecting asymmetry.
+/// a centerline left outside the section rather than merely rejecting asymmetry.
 #[test]
 fn a_hardware_contract_with_a_legal_offset_is_accepted() {
     let mut payload = fixture_value();

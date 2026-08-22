@@ -189,6 +189,25 @@ pub fn coil_frames(coil: &Coil, r0: f64) -> Vec<Frame> {
     }
 }
 
+/// A coil's swept cross-section extents in metres: half-width along the
+/// tangential axis, half-depth along the radial axis, and the radial
+/// displacement of the section centre from the centerline (positive outboard).
+///
+/// Exists as a named type rather than a `(f64, f64, f64)` because the three are
+/// the same type and order-dependent: swapping half-depth and offset at a call
+/// site is silent, and produces a plausible-looking solid of the wrong size in
+/// the code that computes hardware clearances.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SectionExtents {
+    /// Half-extent along the tangential (toroidal) axis, m.
+    pub half_w: f64,
+    /// Half-extent along the radial axis, m, measured from the section centre.
+    pub half_d: f64,
+    /// Radial displacement of the section centre from the centerline, m,
+    /// positive outboard. Zero for a section centred on its conductor.
+    pub radial_offset: f64,
+}
+
 /// The 8-vertex U-channel cross-section ring `(u, v)` in (tangential, radial)
 /// metres, from JS `prof` with half-width `w`, half-depth `h`, wall `t`.
 fn profile(w: f64, h: f64, t: f64) -> [(f64, f64); 8] {
@@ -332,15 +351,18 @@ pub fn u_channel_with_frames(
 pub fn u_channel_with_frames_offset(
     coil: &[Point],
     fr: &[Frame],
-    half_w: f64,
-    half_d: f64,
-    radial_offset: f64,
+    section: SectionExtents,
     wall: f64,
 ) -> Mesh {
     sweep_closed_profile(
         coil,
         fr,
-        &profile_with_radial_halves(half_w, half_d - radial_offset, half_d + radial_offset, wall),
+        &profile_with_radial_halves(
+            section.half_w,
+            section.half_d - section.radial_offset,
+            section.half_d + section.radial_offset,
+            wall,
+        ),
     )
 }
 
@@ -370,14 +392,16 @@ pub fn winding_pack_with_frames(coil: &[Point], fr: &[Frame], half_w: f64, half_
 pub fn winding_pack_with_frames_offset(
     coil: &[Point],
     fr: &[Frame],
-    half_w: f64,
-    half_d: f64,
-    radial_offset: f64,
+    section: SectionExtents,
 ) -> Mesh {
     sweep_closed_profile(
         coil,
         fr,
-        &rect_profile_with_radial_halves(half_w, half_d - radial_offset, half_d + radial_offset),
+        &rect_profile_with_radial_halves(
+            section.half_w,
+            section.half_d - section.radial_offset,
+            section.half_d + section.radial_offset,
+        ),
     )
 }
 
@@ -387,8 +411,7 @@ pub fn winding_pack_with_frames_offset(
 pub fn u_channel_inboard_relief(
     coil: &[Point],
     r0: f64,
-    half_w: f64,
-    half_d: f64,
+    section: SectionExtents,
     inboard_half_d: f64,
     relief_cylindrical_radius_le: Option<f64>,
     wall: f64,
@@ -396,8 +419,7 @@ pub fn u_channel_inboard_relief(
     u_channel_inboard_relief_with_frames(
         coil,
         &frames(coil, r0),
-        half_w,
-        half_d,
+        section,
         inboard_half_d,
         relief_cylindrical_radius_le,
         wall,
@@ -407,12 +429,16 @@ pub fn u_channel_inboard_relief(
 fn u_channel_inboard_relief_with_frames(
     coil: &[Point],
     fr: &[Frame],
-    half_w: f64,
-    half_d: f64,
+    section: SectionExtents,
     inboard_half_d: f64,
     relief_cylindrical_radius_le: Option<f64>,
     wall: f64,
 ) -> Mesh {
+    let SectionExtents {
+        half_w,
+        half_d,
+        radial_offset,
+    } = section;
     let n = coil.len();
     const PROFILE_VERTEX_COUNT: usize = 8;
 
@@ -428,21 +454,27 @@ fn u_channel_inboard_relief_with_frames(
                 Some(limit) => cylindrical_radius <= limit,
                 None => true,
             };
+            // The offset displaces the whole section outboard, so an unrelieved
+            // ring's inboard extent shrinks by it and the outboard extent grows.
+            // A relieved ring instead takes `inboard_half_d` verbatim, because
+            // that is documented as an absolute inboard extent from the
+            // centerline -- the caller already owns where the relieved face goes.
             let ring_inboard_half_d = if relief_applies {
                 inboard_half_d
             } else {
-                half_d
+                half_d - radial_offset
             };
+            let outboard_half_d = half_d + radial_offset;
             let positive_side_is_inboard = rad.dot(-cylindrical_outward) >= 0.0;
             let negative_h = if positive_side_is_inboard {
-                half_d
+                outboard_half_d
             } else {
                 ring_inboard_half_d
             };
             let positive_h = if positive_side_is_inboard {
                 ring_inboard_half_d
             } else {
-                half_d
+                outboard_half_d
             };
             let prof = profile_with_radial_halves(half_w, negative_h, positive_h, wall);
             prof.into_iter()
@@ -480,9 +512,7 @@ pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
     u_channel_with_frames_offset(
         coil,
         &frames(coil, params.winding_r0),
-        params.bracket_w_mm / 2000.0,
-        params.bracket_d_mm / 2000.0,
-        params.bracket_d_offset_mm / 1000.0,
+        params_section(params),
         U_CHANNEL_WALL_M,
     )
 }
@@ -495,18 +525,32 @@ pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
 /// jacket. The single source of truth for "how big is this coil's envelope",
 /// shared by the clearance U-channel and the as-built pack so display and
 /// clearance never disagree on outer size.
-fn coil_outer_half_extents(coil: &Coil, params: &Params) -> (f64, f64, f64) {
+fn coil_outer_half_extents(coil: &Coil, params: &Params) -> SectionExtents {
     if coil.is_umbilic() {
         // An umbilic jacket is centred on its own centerline; the banana bracket
         // offset is a banana-section property and must not leak onto it.
         let section = resolved_umbilic_section(coil, params);
-        (section.jacket_w_m / 2.0, section.jacket_d_m / 2.0, 0.0)
+        SectionExtents {
+            half_w: section.jacket_w_m / 2.0,
+            half_d: section.jacket_d_m / 2.0,
+            radial_offset: 0.0,
+        }
     } else {
-        (
-            params.bracket_w_mm / 2000.0,
-            params.bracket_d_mm / 2000.0,
-            params.bracket_d_offset_mm / 1000.0,
-        )
+        SectionExtents {
+            half_w: params.bracket_w_mm / 2000.0,
+            half_d: params.bracket_d_mm / 2000.0,
+            radial_offset: params.bracket_d_offset_mm / 1000.0,
+        }
+    }
+}
+
+/// The banana [`SectionExtents`] the active `Params` describe, in metres. The one
+/// place `Params`' millimetre bracket fields become geometry.
+fn params_section(params: &Params) -> SectionExtents {
+    SectionExtents {
+        half_w: params.bracket_w_mm / 2000.0,
+        half_d: params.bracket_d_mm / 2000.0,
+        radial_offset: params.bracket_d_offset_mm / 1000.0,
     }
 }
 
@@ -538,13 +582,10 @@ fn resolved_umbilic_section(coil: &Coil, params: &Params) -> UmbilicSection {
 /// clearance/interference engine builds every coil envelope through this, so each
 /// coil's true cross-section orientation *and* extent flow into signed penetration.
 pub fn u_channel_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
-    let (half_w, half_d, radial_offset) = coil_outer_half_extents(coil, params);
     u_channel_with_frames_offset(
         &coil.points,
         &coil_frames(coil, params.winding_r0),
-        half_w,
-        half_d,
-        radial_offset,
+        coil_outer_half_extents(coil, params),
         U_CHANNEL_WALL_M,
     )
 }
@@ -558,9 +599,7 @@ pub fn winding_pack_from_params(coil: &[Point], params: &Params) -> Mesh {
     winding_pack_with_frames_offset(
         coil,
         &frames(coil, params.winding_r0),
-        params.bracket_w_mm / 2000.0,
-        params.bracket_d_mm / 2000.0,
-        params.bracket_d_offset_mm / 1000.0,
+        params_section(params),
     )
 }
 
@@ -682,8 +721,7 @@ pub fn winding_pack_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
     if coil.is_umbilic() {
         umbilic_pack_with_frames(&coil.points, &fr, resolved_umbilic_section(coil, params))
     } else {
-        let (half_w, half_d, radial_offset) = coil_outer_half_extents(coil, params);
-        winding_pack_with_frames_offset(&coil.points, &fr, half_w, half_d, radial_offset)
+        winding_pack_with_frames_offset(&coil.points, &fr, coil_outer_half_extents(coil, params))
     }
 }
 
@@ -698,8 +736,7 @@ pub fn u_channel_inboard_relief_from_params(
     u_channel_inboard_relief(
         coil,
         params.winding_r0,
-        params.bracket_w_mm / 2000.0,
-        params.bracket_d_mm / 2000.0,
+        params_section(params),
         inboard_half_depth_mm / 1000.0,
         cylindrical_radius_le_m,
         0.003,
@@ -716,12 +753,10 @@ pub fn u_channel_inboard_relief_from_params_framed(
     inboard_half_depth_mm: f64,
     cylindrical_radius_le_m: Option<f64>,
 ) -> Mesh {
-    let (half_w, half_d, _radial_offset) = coil_outer_half_extents(coil, params);
     u_channel_inboard_relief_with_frames(
         &coil.points,
         &coil_frames(coil, params.winding_r0),
-        half_w,
-        half_d,
+        coil_outer_half_extents(coil, params),
         inboard_half_depth_mm / 1000.0,
         cylindrical_radius_le_m,
         U_CHANNEL_WALL_M,

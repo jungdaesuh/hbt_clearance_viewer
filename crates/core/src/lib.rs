@@ -35,7 +35,7 @@ pub use geom::{
     u_channel_inboard_relief_from_params_framed, u_channel_with_frames,
     u_channel_with_frames_offset, winding_pack, winding_pack_from_params,
     winding_pack_from_params_framed, winding_pack_with_frames, winding_pack_with_frames_offset,
-    wrapped_grid_mesh, Frame, Mesh, UmbilicSection, WireLayout,
+    wrapped_grid_mesh, Frame, Mesh, SectionExtents, UmbilicSection, WireLayout,
 };
 pub use hardware_targets::HardwareGroup;
 pub use interference::{

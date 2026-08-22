@@ -611,9 +611,17 @@ fn validate_hardware_contract(
         {
             return Err(RenderArtifactError::InvalidHardwareContract);
         }
-        // An offset that reaches half the depth puts one face of the section on
-        // the centerline; beyond that the profile inverts and sweeps a negative
-        // half-depth, so reject it here rather than emit an inside-out solid.
+        // The section is swept ALONG the conductor centerline, so the centerline
+        // has to lie inside it. At |offset| >= depth/2 the inboard face reaches
+        // the centerline and then passes it, leaving the conductor outside its
+        // own pack.
+        //
+        // Note what this is NOT guarding: the offset enters the profile as
+        // (half_d - offset, half_d + offset), whose span is 2*half_d and whose
+        // cavity depth is 2*half_d - wall for EVERY offset. The sweep is a pure
+        // translation, so no offset can invert the profile or produce a negative
+        // half-depth. Do not delete this check looking for an inversion that
+        // cannot happen -- the invariant it protects is containment.
         if !contract.bracket_depth_offset_mm.is_finite()
             || contract.bracket_depth_offset_mm.abs() >= contract.bracket_depth_mm / 2.0
         {
