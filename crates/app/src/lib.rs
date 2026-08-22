@@ -40,6 +40,7 @@ pub mod ui;
 mod wayland_dnd;
 
 use bevy::asset::AssetPlugin;
+use bevy::diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin};
 use bevy::light::GlobalAmbientLight;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
@@ -62,6 +63,32 @@ use scene::ScenePlugin;
 use selection::SelectionPlugin;
 use state::StatePlugin;
 use ui::UiPlugin;
+
+/// Present mode for the Linux window, and the frame pacing that pays for it.
+///
+/// Vsync (`AutoVsync` → `Fifo`, Bevy's default) makes `vkAcquireNextImageKHR` wait on
+/// the compositor's `wl_surface.frame` callbacks. A Wayland compositor stops issuing
+/// those whenever it is not presenting our surface — window occluded, workspace
+/// switched, session idle, or a remote/streamed desktop (gnome-remote-desktop,
+/// Sunshine) between frames. wgpu gives that acquire a 1 s deadline
+/// (`wgpu_core::present::FRAME_TIMEOUT_MS`) and Bevy 0.18 treats a missed deadline as
+/// a fatal `SurfaceError::Timeout` on every Linux GPU whose Vulkan adapter is not
+/// AMD/Intel (`bevy_render::view::window::prepare_windows`) — so on NVIDIA a routine
+/// compositor pause killed the viewer. Measured on GNOME Wayland + RTX 5090: 15/15
+/// runs died under `Fifo`, 0/5 under `Immediate`, while frames cost only ~2.2 ms.
+///
+/// `AutoNoVsync` resolves to `Immediate` here (this surface offers no `Mailbox`), which
+/// takes the compositor off the acquire path. Uncapped that renders ~450 fps, so
+/// [`LINUX_UPDATE_INTERVAL`] paces the loop instead: the app, not the compositor, is
+/// now the thing that can stall, and it never stalls for a second.
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+const LINUX_PRESENT_MODE: bevy::window::PresentMode = bevy::window::PresentMode::AutoNoVsync;
+
+/// Frame pacing that replaces the vsync [`LINUX_PRESENT_MODE`] gives up: the loop wakes
+/// on window and input events, and at least this often (~60 Hz) in between. An
+/// unfocused window additionally ignores raw device events that never reached it.
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+const LINUX_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_667);
 
 /// Window background, the HTML `scene.background` `0x0b0e14`.
 const CLEAR_COLOR: Color = Color::srgb(
@@ -87,6 +114,10 @@ pub fn build_app() -> App {
         primary_window: Some(Window {
             title: "HBT-EP — Banana Coil Clearance Viewer".to_string(),
             resolution: (1280u32, 800u32).into(),
+            // Linux: never let the compositor pace our swapchain acquire — see
+            // [`LINUX_PRESENT_MODE`]. Other platforms keep Bevy's vsync default.
+            #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+            present_mode: LINUX_PRESENT_MODE,
             // A smoke run needs a real GPU surface (to compile shaders / exercise
             // the render path) but not a visible window — keep it hidden so
             // headless verification doesn't flash a window on screen.
@@ -122,6 +153,14 @@ pub fn build_app() -> App {
         CsvPlugin,
     ));
 
+    // Pace the loop ourselves, since `LINUX_PRESENT_MODE` gave up vsync to keep the
+    // compositor off the swapchain-acquire path.
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    app.insert_resource(bevy::winit::WinitSettings {
+        focused_mode: bevy::winit::UpdateMode::reactive(LINUX_UPDATE_INTERVAL),
+        unfocused_mode: bevy::winit::UpdateMode::reactive_low_power(LINUX_UPDATE_INTERVAL),
+    });
+
     // Inject FileDragAndDrop on native Wayland (winit never emits them there).
     #[cfg(all(
         feature = "wayland_dnd",
@@ -129,6 +168,21 @@ pub fn build_app() -> App {
         not(target_arch = "wasm32")
     ))]
     app.add_plugins(wayland_dnd::WaylandDndPlugin);
+
+    // `HBT_FRAME_DIAG=1` logs FPS / frame time once a second. wgpu gives a frame's
+    // swapchain acquire a 1 s deadline, and Bevy 0.18 treats a missed deadline as a
+    // fatal `SurfaceError::Timeout` on any Linux GPU that is not AMD/Intel (see
+    // `bevy_render::view::window::prepare_windows`). The frame-time trend is what
+    // separates "we are rendering too slowly" from "the compositor stalled us".
+    if env_flag("HBT_FRAME_DIAG") {
+        app.add_plugins((
+            FrameTimeDiagnosticsPlugin::default(),
+            LogDiagnosticsPlugin {
+                wait_duration: std::time::Duration::from_secs(1),
+                ..default()
+            },
+        ));
+    }
 
     if smoke {
         app.add_systems(Update, smoke_exit);
@@ -141,6 +195,12 @@ pub fn build_app() -> App {
         }
     }
     app
+}
+
+/// Whether `key` is set to a non-empty value — the shared spelling for the viewer's
+/// opt-in diagnostic env flags.
+fn env_flag(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|value| !value.is_empty())
 }
 
 fn asset_plugin() -> AssetPlugin {
