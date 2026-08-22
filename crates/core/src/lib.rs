@@ -52,7 +52,9 @@ pub use interference::{
     MachineReport, MachineShapes, MachineShapesError, MeshToTriMeshError, PairContact,
     SignedClearance, StructureContact, Witness, COIL_COIL_NEAR_MISS_MM, HARDWARE_NEAR_MISS_MM,
 };
-pub use params::{Params, SectionShape, STEP_52MM_DEPTH_MM, STEP_52MM_WIDTH_MM};
+pub use params::{
+    Params, SectionShape, DEFAULT_CC_SURFACE_LIMIT_MM, STEP_52MM_DEPTH_MM, STEP_52MM_WIDTH_MM,
+};
 /// Re-exported so [`AuditCoil`] callers can name the cached trimesh type
 /// without pinning their own parry3d version.
 pub use parry3d::shape::TriMesh;

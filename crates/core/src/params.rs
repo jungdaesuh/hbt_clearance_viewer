@@ -7,6 +7,7 @@ use serde::Deserialize;
 /// lets an artifact declare a section the viewer has never measured (and get an
 /// honest rectangle at that size) without the viewer quietly dressing it in a
 /// shape that belongs to a different piece of hardware.
+///
 /// Deserialized through [`SectionShape::parse`] rather than by deriving
 /// `Deserialize`, so there is exactly one accepted vocabulary. The derive would
 /// have introduced a second: serde renames the measured variant
@@ -98,8 +99,28 @@ pub struct Params {
     pub umb_jacket_d_mm: Option<f64>,
     /// Conductor cable diameter, mm.
     pub cable_d_mm: f64,
-    /// Coil↔coil minimum-gap contract, mm.
+    /// Coil↔coil minimum-**centerline**-distance contract, mm.
+    ///
+    /// Compared against the analytic `ClearanceReport::cc_min`, which measures
+    /// centerline-to-centerline. Its magnitude is therefore of order the
+    /// bracket width (the canonical 46.2 sits just above the 46.1772 mm Type KK
+    /// pack, i.e. "the packs do not touch"). It is NOT a surface gap and must
+    /// never be compared against one — see [`Params::cc_surface_limit_mm`].
     pub cc_limit_mm: f64,
+    /// Coil↔coil minimum **metal-to-metal surface gap** contract, mm.
+    ///
+    /// The machine's real clearance spec, compared against the swept-solid
+    /// `InterferenceReport::cc_min_mm`. Distinct from [`Params::cc_limit_mm`]
+    /// because the two measure different things: centerline distance is ~46 mm
+    /// while the surface gap it implies is ~2 mm. Judging the surface gap by
+    /// the centerline threshold made every real design read "near" and no
+    /// design able to read "ok" — the spec was effectively unchecked.
+    ///
+    /// Defaults to the 2 mm the HBT-EP banana campaign is repaired against
+    /// (`o32_a0p142_52mm_2mm_clearance_repair`). `serde(default)` so params
+    /// files written before this field existed load unchanged.
+    #[serde(default = "default_cc_surface_limit_mm")]
+    pub cc_surface_limit_mm: f64,
     /// Coil↔plasma minimum-gap contract, mm.
     pub coil_plasma_limit_mm: f64,
 
@@ -108,6 +129,15 @@ pub struct Params {
     /// presentation concern and belongs to the app layer, not here.
     #[serde(rename = "tf_kA", default)]
     pub tf_ka: Option<f64>,
+}
+
+/// The machine's coil↔coil metal-to-metal clearance spec, mm — the figure the
+/// 52 mm campaign repairs against, and the default for
+/// [`Params::cc_surface_limit_mm`].
+pub const DEFAULT_CC_SURFACE_LIMIT_MM: f64 = 2.0;
+
+fn default_cc_surface_limit_mm() -> f64 {
+    DEFAULT_CC_SURFACE_LIMIT_MM
 }
 
 /// Run-of-path tangential width of the corrected 52 mm customer sweep, mm.
@@ -152,6 +182,7 @@ impl Default for Params {
             umb_jacket_d_mm: None,
             cable_d_mm: 10.0,
             cc_limit_mm: 46.2,
+            cc_surface_limit_mm: DEFAULT_CC_SURFACE_LIMIT_MM,
             coil_plasma_limit_mm: 10.0,
             tf_ka: None,
         }
@@ -186,6 +217,7 @@ impl Params {
                 "bracket_width_mm" => set_num(&mut self.bracket_w_mm, value),
                 "bracket_depth_mm" => set_num(&mut self.bracket_d_mm, value),
                 "bracket_depth_offset_mm" => set_num(&mut self.bracket_d_offset_mm, value),
+                "cc_surface_limit_mm" => set_num(&mut self.cc_surface_limit_mm, value),
                 "section_shape" => {
                     if let Some(shape) = SectionShape::parse(value) {
                         self.section_shape = shape;

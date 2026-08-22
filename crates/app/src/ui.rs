@@ -1139,15 +1139,17 @@ fn spawn_hud(commands: &mut Commands, parent: Entity, params: &Params) {
 
     // The limits are read from the live `Params` so the methodology note always agrees
     // with the status dots (which threshold against the same fields). `cc_limit_mm` /
-    // `coil_plasma_limit_mm` are not overridden by `apply_meta`, so formatting them once
-    // at spawn stays correct across design loads.
+    // `cc_surface_limit_mm` / `coil_plasma_limit_mm` are not overridden by `apply_meta`,
+    // so formatting them once at spawn stays correct across design loads. The two
+    // coil-coil limits measure different things and are labelled as such: centerline
+    // distance (~46 mm) vs swept-solid metal-to-metal gap (~2 mm).
     commands
         .spawn((
             Text::new(format!(
                 "As-built subtracts the full bracket width = worst case. Wall/shell are \
                  analytic (toroidal); shell is a circular-plasma proxy. Limits: coil-coil \
-                 {:.1} mm, coil-plasma {:.0} mm.",
-                params.cc_limit_mm, params.coil_plasma_limit_mm,
+                 centerline {:.1} mm, coil-coil surface gap {:.1} mm, coil-plasma {:.0} mm.",
+                params.cc_limit_mm, params.cc_surface_limit_mm, params.coil_plasma_limit_mm,
             )),
             TextFont {
                 font_size: 10.5,
@@ -5478,7 +5480,10 @@ fn interference_severity(
 ) -> Severity {
     if itf.vessel_min_mm <= 0.0 || itf.shell_min_mm <= 0.0 || itf.cc_min_mm <= 0.0 {
         Severity::Hit
-    } else if (itf.cc_min_mm as f64) < params.cc_limit_mm {
+    } else if (itf.cc_min_mm as f64) < params.cc_surface_limit_mm {
+        // The SURFACE-gap spec (~2 mm), not the centerline `cc_limit_mm`
+        // (~46 mm). Judging this swept-solid gap by the centerline threshold
+        // made every real design read Near and none able to read Ok.
         Severity::Near
     } else {
         Severity::Ok
@@ -6928,12 +6933,43 @@ mod tests {
             shell_min_mm: 100.0,
         };
         assert_eq!(interference_severity(&itf, &params), Severity::Ok);
-        // Coil-coil under the contract limit is a caution.
-        itf.cc_min_mm = (params.cc_limit_mm as f32) - 1.0;
+        // Coil-coil under the SURFACE-gap spec is a caution.
+        itf.cc_min_mm = (params.cc_surface_limit_mm as f32) - 0.5;
         assert_eq!(interference_severity(&itf, &params), Severity::Near);
         // Any real overlap (gap ≤ 0) is a hit.
         itf.vessel_min_mm = 0.0;
         assert_eq!(interference_severity(&itf, &params), Severity::Hit);
+    }
+
+    /// The swept-solid gate is the ~2 mm metal-to-metal spec, NOT the ~46 mm
+    /// centerline `cc_limit_mm`. Judging the surface gap by the centerline
+    /// threshold made a compliant design (gap above spec, far below 46 mm)
+    /// read Near, so no real design could ever read Ok.
+    #[test]
+    fn the_swept_solid_gate_is_the_surface_spec_not_the_centerline_limit() {
+        let params = Params::default();
+        assert_eq!(params.cc_surface_limit_mm, 2.0);
+        assert!(
+            params.cc_limit_mm > 40.0,
+            "the centerline limit is bracket-width scale; the two must not be confused"
+        );
+        let itf = |cc: f32| InterferenceReport {
+            degraded: Vec::new(),
+            coil_coil: Vec::new(),
+            coil_vessel: Vec::new(),
+            coil_shell: Vec::new(),
+            cc_min_mm: cc,
+            cc_min_pair: [String::new(), String::new()],
+            vessel_min_mm: 100.0,
+            shell_min_mm: 100.0,
+        };
+        // 2.11 mm — the CLOCK_C rectangle figure — clears the 2 mm spec.
+        assert_eq!(interference_severity(&itf(2.1125), &params), Severity::Ok);
+        // 1.74 mm — the same design at the measured shape — is under spec.
+        assert_eq!(interference_severity(&itf(1.7394), &params), Severity::Near);
+        // Exactly at spec is compliant; a hair under is not.
+        assert_eq!(interference_severity(&itf(2.0), &params), Severity::Ok);
+        assert_eq!(interference_severity(&itf(1.999), &params), Severity::Near);
     }
 
     /// A clearance report with explicit figures, for the headline-text test.
