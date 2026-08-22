@@ -12,8 +12,8 @@ mod hardware_example_support;
 
 use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
 use hbt_clearance_core::{
-    coil_pair_contacts, decode_boozer_surface_json, decode_umbilic_coil_txt, hardware_violations,
-    CoilFamily, CoilPairSeverity, CoilSet, HardwareSeverity,
+    coil_pair_contacts_with_degraded, decode_boozer_surface_json, decode_umbilic_coil_txt,
+    hardware_violations, CoilFamily, CoilPairSeverity, CoilSet, HardwareSeverity,
 };
 use serde_json::json;
 use std::path::Path;
@@ -54,7 +54,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let coil_set = CoilSet::from_coils(coils);
-    let pair_contacts = coil_pair_contacts(&coil_set, &params);
+    let (pair_contacts, degraded) = coil_pair_contacts_with_degraded(&coil_set, &params);
+    for (coil, clash) in &degraded {
+        eprintln!(
+            "WARNING {coil}: accessories replayed into the conductor {clash:?}; audited \
+             conductor-only — its gaps exclude clamp bodies (~31-36 mm proud)"
+        );
+    }
     let cross_family_rows: Vec<_> = pair_contacts
         .iter()
         .filter(|pair| {
@@ -152,6 +158,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
             "centerline_extents": centerline_extents,
             "banana_umbilic_pairs": cross_family_rows,
+            // Non-empty means those coils' gaps exclude the ~31-36 mm-proud
+            // clamp bodies (audited conductor-only after an accessory clash).
+            "degraded_coils": degraded.iter().map(|(coil, clash)| json!({
+                "coil": coil,
+                "clashing_accessories": clash,
+            })).collect::<Vec<_>>(),
             "umbilic_hardware": hardware_rows,
         })
     );

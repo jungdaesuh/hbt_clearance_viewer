@@ -8,9 +8,9 @@
 
 use bevy::prelude::*;
 use hbt_clearance_core::{
-    geom, parse_coil_csv, u_channel_from_params_framed, CadDeviationError, CadDeviationReport,
-    ClearanceReport, Coil, CoilSet, HardwareGroup, HardwareSeverity, HardwareTarget,
-    HardwareViolation, InterferenceReport, MachineShapes, Mesh, Params,
+    geom, parse_coil_csv, CadDeviationError, CadDeviationReport, ClearanceReport, Coil,
+    CoilAuditKey, CoilSet, HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation,
+    InterferenceReport, MachineShapes, Params,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -568,33 +568,39 @@ impl LoadedJsonDesigns {
         CoilSet::from_coils(coils)
     }
 
-    /// One swept envelope mesh per coil in `coils`, each built from the `Params` of
-    /// the design that coil came from, falling back to `fallback` for a coil whose
-    /// id carries no design prefix (the bundled boot scene, CSV loads, tests).
-    ///
-    /// `coils` stays the single source of truth for WHICH coils are in the scene;
-    /// this only decides what metal each one is swept with. Deriving membership
-    /// here instead would let the report disagree with every other consumer of
-    /// `Coils` about the coil set.
-    ///
-    /// Exists because [`Self::active_params`] can only name one design's contract
-    /// while the scene may show several. Feeding both to a single-`Params` report
-    /// swept EVERY coil at the most-recently-loaded design's section, so loading a
-    /// second design silently restated the first design's hardware clearances.
-    /// Designs only began to differ once a coil section could come from a measured
-    /// customer sweep rather than the one hard-coded Type-KK pack, which is what
-    /// made the collapse observable.
-    pub fn coil_envelopes(&self, coils: &CoilSet, fallback: &Params) -> Vec<(String, Mesh)> {
+    /// Each coil's own design `Params`, in iteration order — the cheap half of
+    /// envelope building. The heavy half (assembly sweep + clash check +
+    /// ORIENTED trimesh) happens inside the async report task
+    /// (`scene::build_audit_coils`), off the main thread; measured (release),
+    /// a single 1024-point measured-shape coil costs ~160 ms to
+    /// assemble-and-check, and a ten-coil scene used to stall the frame for
+    /// seconds doing it here.
+    pub fn coil_design_params(&self, coils: &CoilSet, fallback: &Params) -> Vec<Params> {
         coils
             .iter()
             .map(|coil| {
-                let params = split_scene_coil_id(&coil.id)
+                split_scene_coil_id(&coil.id)
                     .and_then(|(design_id, _)| {
                         self.designs.iter().find(|design| design.id == design_id)
                     })
-                    .map(|design| &design.params)
-                    .unwrap_or(fallback);
-                (coil.id.clone(), u_channel_from_params_framed(coil, params))
+                    .map(|design| design.params.clone())
+                    .unwrap_or_else(|| fallback.clone())
+            })
+            .collect()
+    }
+
+    /// One [`CoilAuditKey`] per coil of `coils`, in iteration order: the loaded
+    /// design a scene coil belongs to (CSV/non-design coils share one group),
+    /// and its hardware family. This is what makes cross-design same-family
+    /// pairs drop out of the swept-solid report — two banana designs are never
+    /// installed together, and auditing a coil against its own variant from
+    /// another design produced phantom hits and worst-case depth walks.
+    pub fn coil_audit_keys(coils: &CoilSet) -> Vec<CoilAuditKey> {
+        coils
+            .iter()
+            .map(|coil| CoilAuditKey {
+                design: design_group_of(&coil.id),
+                family: coil.family(),
             })
             .collect()
     }
@@ -634,6 +640,14 @@ pub fn split_scene_coil_id(id: &str) -> Option<(LoadedDesignId, &str)> {
     let (scope, local_id) = id.strip_prefix("json")?.split_once(':')?;
     let human_index: LoadedDesignId = scope.parse().ok()?;
     Some((human_index.checked_sub(1)?, local_id))
+}
+
+/// Design-group id for the multi-design pair-audit rule: loaded designs map to
+/// their (1-based) id, and every non-design coil (raw CSV loads) shares group 0.
+pub fn design_group_of(coil_id: &str) -> u32 {
+    design_id_of_scene_coil(coil_id)
+        .map(|id| id as u32 + 1)
+        .unwrap_or(0)
 }
 
 /// Recover the `LoadedDesignId` from a scene coil id produced by [`scene_coil_id`].
@@ -1160,6 +1174,27 @@ fn title_case(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Mistake Book Pattern 12: the `json{N}:` → design-id `+1` round trip is
+    /// exactly the arithmetic that pattern says must carry a DIRECT unit test,
+    /// and `design_group_of` now decides which coil↔coil pairs are measured at
+    /// all (the HUD `cc` path through `compute_grouped`).
+    #[test]
+    fn design_group_of_round_trips_scene_ids_and_buckets_the_rest() {
+        use super::{design_group_of, scene_coil_id};
+        // A loaded design's group is its human-visible 1-based id.
+        assert_eq!(design_group_of(&scene_coil_id(0, "banana_001")), 1);
+        assert_eq!(design_group_of(&scene_coil_id(41, "banana_007")), 42);
+        // Every non-design coil (raw CSV load) shares group 0, which no loaded
+        // design can collide with because loaded groups start at 1.
+        assert_eq!(design_group_of("banana_001"), 0);
+        assert_eq!(design_group_of("json:missing_index"), 0);
+        assert_eq!(
+            design_group_of("json0:underflow"),
+            0,
+            "human ids are 1-based"
+        );
+    }
+
     use super::*;
     use serde::Deserialize;
 
@@ -1714,7 +1749,7 @@ mod coil_envelope_tests {
         )
     }
 
-    fn radial_span_m(mesh: &Mesh) -> f64 {
+    fn radial_span_m(mesh: &hbt_clearance_core::Mesh) -> f64 {
         let radii: Vec<f64> = mesh
             .positions
             .iter()
@@ -1764,11 +1799,26 @@ mod coil_envelope_tests {
     #[test]
     fn each_design_is_swept_at_its_own_section() {
         let (designs, coils) = designs_with_two_sections();
-        let envelopes = designs.coil_envelopes(&coils, &Params::default());
-        assert_eq!(envelopes.len(), 2);
+        let per_coil = designs.coil_design_params(&coils, &Params::default());
+        assert_eq!(per_coil.len(), 2);
 
-        let first = radial_span_m(&envelopes[0].1);
-        let second = radial_span_m(&envelopes[1].1);
+        // Same assertion as before the async-task move, one layer earlier: the
+        // envelope is a pure function of (coil, params), pinned elsewhere, so
+        // the per-design resolution is what this test owns.
+        let first = radial_span_m(
+            &hbt_clearance_core::coil_assembly_from_params_framed(
+                coils.iter().next().unwrap(),
+                &per_coil[0],
+            )
+            .mesh,
+        );
+        let second = radial_span_m(
+            &hbt_clearance_core::coil_assembly_from_params_framed(
+                coils.iter().nth(1).unwrap(),
+                &per_coil[1],
+            )
+            .mesh,
+        );
         assert!(
             (first - 0.016256).abs() < 1e-6,
             "design 1 must keep its own 16.256 mm depth, got {:.6} m",
@@ -1797,8 +1847,8 @@ mod coil_envelope_tests {
             bracket_d_mm: 13.0821,
             ..Params::default()
         };
-        let envelopes = designs.coil_envelopes(&coils, &fallback);
-        assert_eq!(envelopes.len(), 1);
-        assert!((radial_span_m(&envelopes[0].1) - 0.0130821).abs() < 1e-6);
+        let per_coil = designs.coil_design_params(&coils, &fallback);
+        assert_eq!(per_coil.len(), 1);
+        assert!((per_coil[0].bracket_d_mm - 13.0821).abs() < 1e-9);
     }
 }

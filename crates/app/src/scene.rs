@@ -23,6 +23,7 @@ use crate::contact_status::{status_measure_text, TargetRowStatus};
 use crate::materials::{clip_material, ClipMaterial};
 use crate::orient::AidGizmos;
 use crate::palette::Severity;
+use crate::state::design_group_of;
 use crate::state::{
     hit_target_keys, nice_label, AppParams, CadDeviation, Clearance, CoilSolidTag, Coils,
     CoilsChanged, Group, GroupTag, HardwareContacts, Interference, LoadedDesignInfo,
@@ -34,13 +35,15 @@ use bevy::gltf::{Gltf, GltfMesh, GltfNode};
 use bevy::prelude::*;
 use bevy::tasks::{block_on, futures_lite::future, AsyncComputeTaskPool, Task};
 use hbt_clearance_core::{
-    cad_surface_deviation, compute, geom, shell_outboard_segments, translated_fused_mesh,
-    CadDeviationError, CadDeviationReport, CoilPairSeverity, CoilSet, HardwareGroup,
-    HardwareSeverity, HardwareTarget, HardwareViolation, InterferenceReport, MachineShapes,
-    HARDWARE_NEAR_MISS_MM,
+    cad_surface_deviation, compute_grouped, geom, oriented_coil_trimesh, shell_outboard_segments,
+    translated_fused_mesh, AuditCoil, CadDeviationError, CadDeviationReport, CoilAuditKey,
+    CoilPairSeverity, CoilSet, HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation,
+    InterferenceReport, MachineShapes, TriMesh, HARDWARE_NEAR_MISS_MM,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Spawns the Z-up→Y-up `MachineRoot` and kicks off the GLB load at startup, then
@@ -50,7 +53,9 @@ pub struct ScenePlugin;
 
 impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ReportComputeWorker>()
+        let worker = ReportComputeWorker::default();
+        app.insert_resource(worker.trimesh_cache.clone());
+        app.insert_resource(worker)
             .init_resource::<ViolationMarkerAssets>()
             .add_systems(Startup, setup_root_and_load)
             .add_systems(
@@ -73,11 +78,38 @@ impl Plugin for ScenePlugin {
     }
 }
 
+/// The coil audit cache as a standalone resource, shared between the report
+/// worker (its owner) and the display rebuild in `coils.rs`: whichever side
+/// first touches a new (coil, params) pays the constructor once; the other
+/// reuses trimesh + verdict.
+#[derive(Resource, Clone, Default)]
+pub(crate) struct CoilAuditCache(pub(crate) Arc<Mutex<HashMap<u64, CachedAudit>>>);
+
 #[derive(Resource, Default)]
 struct ReportComputeWorker {
     next_job_id: u64,
     pending_job_id: Option<u64>,
     pending_task: Option<Task<ReportComputeResult>>,
+    /// Audit results (ORIENTED trimesh + clash verdict) keyed by a content
+    /// hash of the INPUTS — coil geometry and envelope params — so a hit
+    /// skips the assembly constructor entirely and an incremental design drop
+    /// really does rebuild only the new coils (keying on the built mesh was
+    /// measured to save only ~8%, because computing the key forced the
+    /// constructor). The task prunes entries the latest job did not use, so
+    /// the cache never outgrows one scene.
+    ///
+    /// `Mutex`, not `RwLock`: at most one job is *pending*, but a superseded
+    /// job's future has no await points, so once polling starts it runs to
+    /// completion even after its `Task` handle is dropped — two job bodies can
+    /// overlap. Correctness never depends on the cache (every `AuditCoil`
+    /// holds its own `Arc`), but an overlapping stale job's prune could evict
+    /// entries the newer job just built, which is why pruning is gated on
+    /// `cache_generation`.
+    trimesh_cache: CoilAuditCache,
+    /// Highest job id allowed to prune the cache. A superseded job sees a
+    /// newer value here and skips its prune, leaving the newest job's entries
+    /// intact.
+    cache_generation: Arc<AtomicU64>,
 }
 
 struct ReportComputeResult {
@@ -469,8 +501,8 @@ fn sync_shell_layout(
 /// idempotent: it does nothing on a steady-state frame.
 #[derive(SystemParam)]
 struct ReportCtx<'w> {
-    /// Per-design `Params`, so each coil is swept at its own design's section
-    /// instead of the whole scene collapsing onto one design's contract.
+    /// Per-design `Params` source, so each coil is swept at its own design's
+    /// section instead of the whole scene collapsing onto one design's contract.
     loaded_jsons: Res<'w, LoadedJsonDesigns>,
     clearance: ResMut<'w, Clearance>,
     interference: ResMut<'w, Interference>,
@@ -499,7 +531,17 @@ fn recompute_reports(
     let shell_layout_dirty = shell_layout.is_changed() && !machine_meshes.shell_segments.is_empty();
 
     if coils_dirty {
-        report.clearance.0 = analysis_active.then(|| compute(&coils.0, &params.0));
+        report.clearance.0 = analysis_active.then(|| {
+            // Same pair-audit rule as the swept-solid report: without it, a
+            // scene holding several variants of one design reported `cc`
+            // between a coil and its own stacked variant.
+            let groups: Vec<u32> = coils
+                .0
+                .iter()
+                .map(|coil| design_group_of(&coil.id))
+                .collect();
+            compute_grouped(&coils.0, &params.0, Some(&groups))
+        });
         report.interference.0 = None;
         report.hardware.0 = None;
         report.cad_deviation.0 = None;
@@ -693,6 +735,187 @@ fn coil_pair_severity_name(severity: CoilPairSeverity) -> &'static str {
     }
 }
 
+/// One cached audit result, pure in `(coil geometry, envelope params)`.
+#[derive(Clone)]
+pub(crate) struct CachedAudit {
+    /// The coil's ORIENTED trimesh — `None` until someone actually needs it.
+    /// The display path caches verdicts without forcing this build (a
+    /// parametric rebuild has no use for a trimesh, and on the bundled boot
+    /// scene no report job ever runs to consume or prune one), and the report
+    /// task backfills on first use.
+    trimesh: Option<Arc<TriMesh>>,
+    clashing: Vec<(String, usize)>,
+}
+
+/// Content hash of everything the audited solid depends on: the coil's points,
+/// its supplied frames if any, and the envelope-shaping `Params` fields. Keyed
+/// on the INPUTS rather than the built mesh so a cache hit can skip the
+/// assembly constructor entirely — keying on the mesh forced the constructor
+/// (and its dominant clash-check trimesh build) to run just to compute the
+/// key, which measurement showed saved only ~8% on a hit.
+fn coil_audit_cache_key(
+    coil: &hbt_clearance_core::Coil,
+    params: &hbt_clearance_core::Params,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    coil.id.hash(&mut hasher);
+    // Lengths and Option discriminants first, so `frames: None` can never
+    // collide with `frames: Some(vec![])` and a truncated point list cannot
+    // alias a full one.
+    coil.points.len().hash(&mut hasher);
+    coil.frames.is_some().hash(&mut hasher);
+    coil.section.is_some().hash(&mut hasher);
+    for p in &coil.points {
+        for c in p {
+            c.to_bits().hash(&mut hasher);
+        }
+    }
+    if let Some(frames) = &coil.frames {
+        for f in frames {
+            for v in [f.tangent, f.radial, f.tangential] {
+                for c in v {
+                    c.to_bits().hash(&mut hasher);
+                }
+            }
+        }
+    }
+    if let Some(section) = &coil.section {
+        section.jacket_w_m.to_bits().hash(&mut hasher);
+        section.jacket_d_m.to_bits().hash(&mut hasher);
+    }
+    params.bracket_w_mm.to_bits().hash(&mut hasher);
+    params.bracket_d_mm.to_bits().hash(&mut hasher);
+    params.bracket_d_offset_mm.to_bits().hash(&mut hasher);
+    // Exhaustive match, not a bool: a future third shape must not silently
+    // alias an existing one in the cache key.
+    match params.section_shape {
+        hbt_clearance_core::SectionShape::Parametric => 0u8,
+        hbt_clearance_core::SectionShape::MeasuredStep52mm => 1u8,
+    }
+    .hash(&mut hasher);
+    params.winding_r0.to_bits().hash(&mut hasher);
+    params.umb_jacket_w_mm.map(f64::to_bits).hash(&mut hasher);
+    params.umb_jacket_d_mm.map(f64::to_bits).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Build each coil's audited solid inside the report task. A cache hit skips
+/// the assembly constructor entirely — trimesh AND clash verdict are both pure
+/// in the key's inputs — so an incremental design drop really does rebuild
+/// only the new coils. On a miss the constructor runs once; a degraded
+/// assembly's own clash-check trimesh is reused directly (it IS the audited
+/// conductor), so the dominant build never happens twice. The clash warning
+/// here fires once per degraded coil per JOB (the display's fires per
+/// rebuild); the verdict itself also reaches every consumer through
+/// `InterferenceReport::degraded`.
+fn build_audit_coils(
+    cache: &Mutex<HashMap<u64, CachedAudit>>,
+    generation: &AtomicU64,
+    job_id: u64,
+    coils: &CoilSet,
+    coil_params: &[hbt_clearance_core::Params],
+    keys: Vec<CoilAuditKey>,
+) -> Vec<AuditCoil> {
+    let mut used: Vec<u64> = Vec::with_capacity(keys.len());
+    let audit_coils = coils
+        .iter()
+        .zip(coil_params)
+        .zip(keys)
+        .map(|((coil, params), key)| {
+            let cache_key = coil_audit_cache_key(coil, params);
+            used.push(cache_key);
+            let cached = cache.lock().unwrap().get(&cache_key).cloned();
+            let mut entry = cached.unwrap_or_else(|| {
+                let entry = build_cached_audit(coil, params);
+                cache.lock().unwrap().insert(cache_key, entry.clone());
+                entry
+            });
+            if !entry.clashing.is_empty() {
+                warn!(
+                    "audit {}: accessories replayed into the conductor {:?} (name, \
+                     penetrating vertices); this coil is audited conductor-only — its \
+                     hardware and coil-coil gaps exclude clamp bodies that stand \
+                     ~31-36 mm proud on the generating design",
+                    coil.id, entry.clashing
+                );
+            }
+            let trimesh = entry.trimesh.take().unwrap_or_else(|| {
+                // Verdict was cached by the display without a trimesh (the
+                // parametric/fused cases build none for free): build it here,
+                // off the main thread, and backfill so the next job hits.
+                let built = Arc::new(
+                    oriented_coil_trimesh(&hbt_clearance_core::coil_assembly_mesh_with_verdict(
+                        coil,
+                        params,
+                        &entry.clashing,
+                    ))
+                    .unwrap_or_else(|e| {
+                        panic!("coil envelope TriMesh for coil {}: {e:?}", coil.id)
+                    }),
+                );
+                if let Some(stored) = cache.lock().unwrap().get_mut(&cache_key) {
+                    stored.trimesh = Some(Arc::clone(&built));
+                }
+                built
+            });
+            AuditCoil {
+                id: coil.id.clone(),
+                trimesh,
+                key,
+                clashing_accessories: entry.clashing,
+            }
+        })
+        .collect();
+    // Prune only if no newer job has started: a superseded job's body can
+    // still be running here (its future has no await points to cancel at), and
+    // its `used` set must not evict the newer job's freshly built entries. The
+    // generation is read under the cache lock, so any newer job's inserts
+    // (which happen only after it stored a newer generation) cannot interleave
+    // with a stale prune.
+    {
+        let mut guard = cache.lock().unwrap();
+        if generation.load(Ordering::Acquire) == job_id {
+            guard.retain(|key, _| used.contains(key));
+        }
+    }
+    audit_coils
+}
+
+/// The cache-miss path: run the assembly constructor once and package its
+/// verdict, keeping whatever trimesh the constructor produced for free (the
+/// degraded case). Callers own their warnings — the report task warns per
+/// job, the display per rebuild — so this stays log-silent and neither
+/// surface double-logs.
+pub(crate) fn build_cached_audit(
+    coil: &hbt_clearance_core::Coil,
+    params: &hbt_clearance_core::Params,
+) -> CachedAudit {
+    let assembly = hbt_clearance_core::coil_assembly_from_params_framed(coil, params);
+    CachedAudit {
+        trimesh: assembly.oriented.clone(),
+        clashing: assembly.clashing_accessories,
+    }
+}
+
+/// Display-side entry to the shared audit cache: the cached verdict lets the
+/// rebuild skip the clash check (and its dominant trimesh build) for unchanged
+/// coils; a miss pays the constructor once and inserts, so the report job then
+/// hits. Returns the verdict for the caller's mesh construction and warning.
+pub(crate) fn cached_clash_verdict(
+    cache: &CoilAuditCache,
+    coil: &hbt_clearance_core::Coil,
+    params: &hbt_clearance_core::Params,
+) -> Vec<(String, usize)> {
+    let key = coil_audit_cache_key(coil, params);
+    if let Some(entry) = cache.0.lock().unwrap().get(&key) {
+        return entry.clashing.clone();
+    }
+    let entry = build_cached_audit(coil, params);
+    let clashing = entry.clashing.clone();
+    cache.0.lock().unwrap().insert(key, entry);
+    clashing
+}
+
 fn start_report_job(
     loaded_jsons: &LoadedJsonDesigns,
     report_worker: &mut ReportComputeWorker,
@@ -712,8 +935,14 @@ fn start_report_job(
 
     // Each coil is swept at ITS OWN design's section. One `AppParams` names a single
     // design's contract, so sweeping a multi-design scene through it reported every
-    // coil at the most-recently-loaded design's metal.
-    let coil_envelopes = loaded_jsons.coil_envelopes(&coils.0, &params.0);
+    // coil at the most-recently-loaded design's metal. Only the cheap per-coil
+    // params resolution happens here; the assembly sweeps, clash checks, and
+    // ORIENTED trimesh builds all run inside the task, off the main thread.
+    let coil_params = loaded_jsons.coil_design_params(&coils.0, &params.0);
+    let audit_keys = LoadedJsonDesigns::coil_audit_keys(&coils.0);
+    let trimesh_cache = report_worker.trimesh_cache.clone();
+    let cache_generation = Arc::clone(&report_worker.cache_generation);
+    cache_generation.store(job_id, Ordering::Release);
     let coils = coils.0.clone();
     let sections_disagree = loaded_jsons.visible_sections_disagree();
     let cad_coils = machine_meshes.cad_coils.clone();
@@ -721,7 +950,15 @@ fn start_report_job(
 
     report_worker.pending_task = Some(AsyncComputeTaskPool::get().spawn(async move {
         let started_at = Instant::now();
-        let report = shapes.machine_report_with_coil_meshes(&coil_envelopes, HARDWARE_NEAR_MISS_MM);
+        let audit_coils = build_audit_coils(
+            &trimesh_cache.0,
+            &cache_generation,
+            job_id,
+            &coils,
+            &coil_params,
+            audit_keys,
+        );
+        let report = shapes.machine_report_with_audit_coils(&audit_coils, HARDWARE_NEAR_MISS_MM);
         let coil_pair_summary = summarize_coil_pair_contacts(&coils, &report.interference);
         let cad_deviation = if cad_coils.is_empty() {
             None
@@ -1308,6 +1545,163 @@ fn weld_coincident_vertices(positions: Vec<[f32; 3]>, indices: &[u32]) -> geom::
 
 #[cfg(test)]
 mod tests {
+    use super::{build_audit_coils, coil_audit_cache_key};
+    use hbt_clearance_core::{CoilAuditKey, CoilFamily};
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    /// A parametric square coil offset along x — cheap to sweep, and the
+    /// assembly path early-returns (no accessories), so these tests exercise
+    /// exactly the cache logic.
+    fn square_coil(id: &str, x: f64) -> hbt_clearance_core::Coil {
+        hbt_clearance_core::Coil::new(
+            id.to_string(),
+            vec![
+                [x + 0.9, 0.0, 0.0],
+                [x, 0.9, 0.0],
+                [x - 0.9, 0.0, 0.0],
+                [x, -0.9, 0.0],
+            ],
+        )
+    }
+
+    fn banana_key() -> CoilAuditKey {
+        CoilAuditKey {
+            design: 1,
+            family: CoilFamily::Banana,
+        }
+    }
+
+    /// The cache key is the INPUT content — coil geometry and envelope params —
+    /// so identical inputs collide (the cache hit) and any change to either
+    /// side separates. Keying on inputs is what lets a hit skip the assembly
+    /// constructor entirely.
+    #[test]
+    fn audit_cache_key_is_content_addressed_on_inputs() {
+        let params = hbt_clearance_core::Params::default();
+        let a = coil_audit_cache_key(&square_coil("a", 0.0), &params);
+        assert_eq!(a, coil_audit_cache_key(&square_coil("a", 0.0), &params));
+        assert_ne!(
+            a,
+            coil_audit_cache_key(&square_coil("a", 0.001), &params),
+            "moved geometry must key differently"
+        );
+        let fatter = hbt_clearance_core::Params {
+            bracket_w_mm: params.bracket_w_mm + 0.1,
+            ..params.clone()
+        };
+        assert_ne!(
+            a,
+            coil_audit_cache_key(&square_coil("a", 0.0), &fatter),
+            "an envelope-shaping params change must key differently"
+        );
+        let reshaped = hbt_clearance_core::Params {
+            section_shape: hbt_clearance_core::SectionShape::MeasuredStep52mm,
+            ..params.clone()
+        };
+        assert_ne!(
+            a,
+            coil_audit_cache_key(&square_coil("a", 0.0), &reshaped),
+            "the section shape is part of the audited solid's identity"
+        );
+    }
+
+    /// An unchanged coil's audit is reused across jobs (same trimesh Arc), and
+    /// entries the latest job no longer uses are pruned.
+    #[test]
+    fn audit_coil_cache_reuses_and_prunes() {
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let generation = AtomicU64::new(1);
+        let params = vec![
+            hbt_clearance_core::Params::default(),
+            hbt_clearance_core::Params::default(),
+        ];
+
+        let first_set = hbt_clearance_core::CoilSet::from_coils(vec![
+            square_coil("a", 0.0),
+            square_coil("b", 5.0),
+        ]);
+        let first = build_audit_coils(
+            &cache,
+            &generation,
+            1,
+            &first_set,
+            &params,
+            vec![banana_key(); 2],
+        );
+        assert_eq!(cache.lock().unwrap().len(), 2);
+
+        // Second job: coil `a` unchanged, coil `b` replaced by `c` elsewhere.
+        generation.store(2, super::Ordering::Release);
+        let second_set = hbt_clearance_core::CoilSet::from_coils(vec![
+            square_coil("a", 0.0),
+            square_coil("c", 9.0),
+        ]);
+        let second = build_audit_coils(
+            &cache,
+            &generation,
+            2,
+            &second_set,
+            &params,
+            vec![banana_key(); 2],
+        );
+        assert!(
+            Arc::ptr_eq(&first[0].trimesh, &second[0].trimesh),
+            "the unchanged coil must reuse the cached audit, not rebuild it"
+        );
+        assert_eq!(
+            cache.lock().unwrap().len(),
+            2,
+            "the dropped coil's entry is pruned; the cache tracks the latest job"
+        );
+        assert!(
+            !Arc::ptr_eq(&first[1].trimesh, &second[1].trimesh),
+            "a different coil is a different audit"
+        );
+    }
+
+    /// A superseded job's body can still be running after its `Task` handle is
+    /// dropped (no await points to cancel at). Its prune must NOT evict the
+    /// entries a newer job just built — that would silently defeat the cache
+    /// on exactly the rapid-edit sequences it exists for.
+    #[test]
+    fn a_stale_job_does_not_prune_the_newer_jobs_cache() {
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let generation = AtomicU64::new(2);
+        let params = vec![hbt_clearance_core::Params::default()];
+
+        // Newer job (id 2) populates the cache.
+        let newer_set = hbt_clearance_core::CoilSet::from_coils(vec![square_coil("n", 3.0)]);
+        let _newer = build_audit_coils(
+            &cache,
+            &generation,
+            2,
+            &newer_set,
+            &params,
+            vec![banana_key()],
+        );
+        assert_eq!(cache.lock().unwrap().len(), 1);
+
+        // Stale job (id 1) finishes afterwards with a disjoint coil set. Its
+        // prune is skipped, so the newer job's entry survives (2 entries: the
+        // stale job still inserted its own, which the NEXT job will prune).
+        let stale_set = hbt_clearance_core::CoilSet::from_coils(vec![square_coil("s", 7.0)]);
+        let _stale = build_audit_coils(
+            &cache,
+            &generation,
+            1,
+            &stale_set,
+            &params,
+            vec![banana_key()],
+        );
+        assert_eq!(
+            cache.lock().unwrap().len(),
+            2,
+            "stale job must not evict the newer job's entries"
+        );
+    }
+
     use super::*;
     use bevy::tasks::TaskPoolBuilder;
     use hbt_clearance_core::{Coil, CoilSet, Params};
@@ -1340,6 +1734,7 @@ mod tests {
         use hbt_clearance_core::{Contact, Frame, PairContact};
 
         let report = InterferenceReport {
+            degraded: Vec::new(),
             coil_coil: vec![
                 PairContact {
                     a: "banana_a".to_string(),
@@ -1786,7 +2181,7 @@ mod tests {
             section: None,
         }]);
         let params = Params::default();
-        let clearance = compute(&coils, &params);
+        let clearance = hbt_clearance_core::compute(&coils, &params);
 
         let mut app = App::new();
         app.add_message::<CoilsChanged>()

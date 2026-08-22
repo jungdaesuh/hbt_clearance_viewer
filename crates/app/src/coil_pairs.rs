@@ -6,7 +6,8 @@
 
 use bevy::prelude::*;
 use hbt_clearance_core::{
-    coil_pair_contacts, CoilFamily, CoilPairFamily, CoilPairSeverity, CoilSet, PairContact, Witness,
+    coil_pair_contacts_grouped, CoilFamily, CoilPairFamily, CoilPairSeverity, CoilSet, PairContact,
+    Witness,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -303,7 +304,15 @@ fn current_pair_contacts(
             return report.coil_coil.clone();
         }
     }
-    coil_pair_contacts(&coils.0, &params.0)
+    // Same pair-audit rule as the swept-solid report: without the keys, this
+    // synchronous fallback briefly showed the cross-design phantom pairs the
+    // report would never audit, and the panel disagreed with the report it
+    // was standing in for.
+    coil_pair_contacts_grouped(
+        &coils.0,
+        &params.0,
+        &crate::state::LoadedJsonDesigns::coil_audit_keys(&coils.0),
+    )
 }
 
 fn retain_existing_pair(view: &CoilPairView, focused: &mut FocusedCoilPair) {
@@ -504,6 +513,7 @@ mod tests {
 
     fn report(contacts: Vec<PairContact>) -> InterferenceReport {
         InterferenceReport {
+            degraded: Vec::new(),
             coil_coil: contacts,
             coil_vessel: Vec::new(),
             coil_shell: Vec::new(),

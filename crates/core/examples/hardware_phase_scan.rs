@@ -18,7 +18,7 @@
 mod hardware_example_support;
 
 use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
-use hbt_clearance_core::{hardware_violations, parse_boozer_render_artifact, Coil, CoilSet, Frame};
+use hbt_clearance_core::{parse_boozer_render_artifact, Coil, CoilSet, Frame};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -44,7 +44,18 @@ fn main() {
     let mut phi: f64 = 0.0;
     while phi < 360.0 {
         let rotated = rotate_about_z(&coils, phi.to_radians());
-        let contacts = hardware_violations(&rotated, &params, &hardware);
+        let (contacts, degraded) = hbt_clearance_core::hardware_violations_with_degraded(
+            &rotated,
+            &params,
+            &hardware,
+            hbt_clearance_core::HARDWARE_NEAR_MISS_MM,
+        );
+        for (coil, clash) in &degraded {
+            eprintln!(
+                "WARNING {coil}: accessories replayed into the conductor {clash:?}; audited \
+             conductor-only — hardware gaps exclude clamp bodies (~31-36 mm proud)"
+            );
+        }
         let hit_coils: Vec<&_> = contacts.iter().filter(|c| c.overlapping()).collect();
         let mut groups: Vec<&str> = hit_coils
             .iter()

@@ -2340,3 +2340,97 @@ fn engine_overlap_is_wired_to_exact_geometry_not_parry() {
          the exact geometry"
     );
 }
+
+/// The multi-design pair-audit rule: a coil↔coil pair exists in the report only
+/// when the coils share a design or their families differ. Two alternative
+/// banana designs are never installed together, so auditing a coil against its
+/// own variant from another design produced phantom hits (and paid a worst-case
+/// penetration walk for each). Coil↔hardware probes are per-coil and must be
+/// unaffected.
+mod audit_pair_rule {
+    use hbt_clearance_core::{
+        oriented_coil_trimesh, AuditCoil, CoilAuditKey, CoilFamily, HardwareTarget, MachineShapes,
+    };
+    use std::sync::Arc;
+
+    use super::cube;
+
+    fn audit_coil(id: &str, center: [f32; 3], design: u32, family: CoilFamily) -> AuditCoil {
+        AuditCoil {
+            id: id.to_string(),
+            trimesh: Arc::new(
+                oriented_coil_trimesh(&cube(center, 1.0)).expect("cube trimesh builds"),
+            ),
+            key: CoilAuditKey { design, family },
+            clashing_accessories: Vec::new(),
+        }
+    }
+
+    fn shapes() -> MachineShapes {
+        MachineShapes::build(&[
+            HardwareTarget::new("vessel", "Vacuum vessel", cube([20.0, 0.0, 0.0], 1.0)),
+            HardwareTarget::new("shells", "Conducting shells", cube([24.0, 0.0, 0.0], 1.0)),
+        ])
+        .expect("fixture targets build")
+    }
+
+    #[test]
+    fn the_rule_is_same_design_or_different_family() {
+        let key = |design, family| CoilAuditKey { design, family };
+        let banana = CoilFamily::Banana;
+        let umbilic = CoilFamily::Umbilic;
+        assert!(CoilAuditKey::pair_audited(key(0, banana), key(0, banana)));
+        assert!(CoilAuditKey::pair_audited(key(0, banana), key(1, umbilic)));
+        assert!(CoilAuditKey::pair_audited(key(0, umbilic), key(1, banana)));
+        assert!(
+            !CoilAuditKey::pair_audited(key(0, banana), key(1, banana)),
+            "two banana designs are never installed together"
+        );
+        assert!(
+            !CoilAuditKey::pair_audited(key(0, umbilic), key(1, umbilic)),
+            "the rule is family-symmetric, not banana-specific"
+        );
+    }
+
+    /// Two overlapping coils: audited when they share a design, absent — and
+    /// leaving the no-pair sentinel — when they are same-family cross-design.
+    #[test]
+    fn cross_design_same_family_pairs_drop_out_of_the_report() {
+        let shapes = shapes();
+        let overlapping = |a_design, b_design, b_family| {
+            vec![
+                audit_coil("a", [0.0, 0.0, 0.0], a_design, CoilFamily::Banana),
+                audit_coil("b", [0.5, 0.0, 0.0], b_design, b_family),
+            ]
+        };
+
+        let same_design =
+            shapes.machine_report_with_audit_coils(&overlapping(0, 0, CoilFamily::Banana), 5.0);
+        assert_eq!(same_design.interference.coil_coil.len(), 1);
+        assert!(same_design.interference.coil_coil[0].contact.overlapping);
+
+        let cross_design =
+            shapes.machine_report_with_audit_coils(&overlapping(0, 1, CoilFamily::Banana), 5.0);
+        assert!(
+            cross_design.interference.coil_coil.is_empty(),
+            "a banana pair from two designs is not a pair"
+        );
+        assert!(
+            cross_design.interference.cc_min_mm.is_infinite(),
+            "no audited pair leaves the no-pair sentinel, not a phantom hit"
+        );
+
+        let cross_family =
+            shapes.machine_report_with_audit_coils(&overlapping(0, 1, CoilFamily::Umbilic), 5.0);
+        assert_eq!(
+            cross_family.interference.coil_coil.len(),
+            1,
+            "banana↔umbilic across designs is exactly the coexistence check \
+             multi-design loading exists for"
+        );
+
+        // Hardware probes are per-coil: the pair rule must not touch them.
+        assert_eq!(cross_design.hardware.len(), 2);
+        assert_eq!(same_design.hardware, cross_design.hardware);
+    }
+}

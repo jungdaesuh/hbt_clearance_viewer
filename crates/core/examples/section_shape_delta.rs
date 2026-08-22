@@ -23,9 +23,9 @@
 use std::time::Instant;
 
 use hbt_clearance_core::{
-    basis_displacement_mm, coil_assembly_from_params_framed, coil_frames, coil_pair_contacts,
-    decode_boozer_surface_json, interpenetrating_accessories, parse_boozer_render_artifact,
-    BoozerRenderArtifact, CoilSet, Params, SectionShape, MEASURED,
+    basis_displacement_mm, coil_assembly_from_params_framed, coil_pair_contacts,
+    decode_boozer_surface_json, parse_boozer_render_artifact, BoozerRenderArtifact, CoilSet,
+    Params, SectionShape, MEASURED,
 };
 
 fn main() {
@@ -51,7 +51,13 @@ fn report(coils: &CoilSet, params: &Params, label: &str) -> Vec<(String, String,
     let start = Instant::now();
     let triangles: usize = coils
         .iter()
-        .map(|c| coil_assembly_from_params_framed(c, params).indices.len() / 3)
+        .map(|c| {
+            coil_assembly_from_params_framed(c, params)
+                .mesh
+                .indices
+                .len()
+                / 3
+        })
         .sum();
     let build = start.elapsed();
 
@@ -118,13 +124,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     for coil in coils.iter().filter(|c| !c.is_umbilic()) {
-        let fr = coil_frames(coil, measured.winding_r0);
-        let clash = interpenetrating_accessories(&MEASURED, &coil.points, &fr);
+        let clash = coil_assembly_from_params_framed(coil, &measured).clashing_accessories;
         if !clash.is_empty() {
             println!(
                 "WARNING {}: accessories replayed into the conductor {clash:?} \
-                 (name, penetrating vertices). The fused solid self-intersects there, \
-                 so its penetration depths are not trustworthy.",
+                 (name, penetrating vertices); this coil is audited conductor-only.",
                 coil.id
             );
         }

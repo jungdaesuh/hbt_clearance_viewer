@@ -43,9 +43,9 @@ mod hardware_report_json;
 use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
 use hardware_report_json::{coil_contact_json, minimum_signed_gap_by_group};
 use hbt_clearance_core::{
-    hardware_clearances, hardware_clearances_with_coil_meshes, parse_boozer_render_artifact,
-    u_channel_from_params_framed, u_channel_inboard_relief_from_params_framed, HardwareSeverity,
-    HARDWARE_NEAR_MISS_MM,
+    hardware_clearances_with_coil_meshes, hardware_clearances_with_degraded,
+    parse_boozer_render_artifact, u_channel_from_params_framed,
+    u_channel_inboard_relief_from_params_framed, HardwareSeverity, HARDWARE_NEAR_MISS_MM,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -149,7 +149,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
         (contacts, Some(probe_payload))
     } else {
-        (hardware_clearances(&coils, &params, &hardware), None)
+        {
+            let (contacts, degraded) =
+                hardware_clearances_with_degraded(&coils, &params, &hardware);
+            for (coil, clash) in &degraded {
+                eprintln!(
+                    "WARNING {coil}: accessories replayed into the conductor {clash:?}; audited \
+             conductor-only — hardware gaps exclude clamp bodies (~31-36 mm proud)"
+                );
+            }
+            (contacts, None)
+        }
     };
     let hits: Vec<&_> = contacts.iter().filter(|c| c.overlapping()).collect();
     let hardware_groups: Vec<&str> = hardware.iter().map(|target| target.key.as_str()).collect();

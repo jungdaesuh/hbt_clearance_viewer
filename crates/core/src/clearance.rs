@@ -113,8 +113,49 @@ fn dist(a: Point, b: Point) -> f64 {
 /// they differ only in the degenerate 0-or-1-coil report. `wall`/`shell` are
 /// per-coil analytic figures and are finite regardless of coil count.
 pub fn compute(coils: &CoilSet, params: &Params) -> ClearanceReport {
+    compute_grouped(coils, params, None)
+}
+
+/// [`compute`] for a multi-design scene: `groups[i]` is coil `i`'s loaded-design
+/// identity, and a coil↔coil pair is measured only under the multi-design audit
+/// rule — same design, or different family ([`crate::CoilAuditKey`]'s rule,
+/// restated here for the analytic path so the HUD `cc` and the swept-solid
+/// report agree about which pairs exist). Without this, a scene holding several
+/// variants of one design reported `cc` between a coil and its own variant
+/// stacked on top of it — a meaningless, wildly negative as-built number.
+///
+/// `None` measures every pair: the single-design behavior, bit-identical to the
+/// historical [`compute`]. A coil left with no audited partner keeps the
+/// no-neighbour `INFINITY` sentinel documented on [`compute`].
+///
+/// # Panics
+/// If `groups` is `Some` and its length differs from the coil count.
+pub fn compute_grouped(
+    coils: &CoilSet,
+    params: &Params,
+    groups: Option<&[u32]>,
+) -> ClearanceReport {
     let cs: Vec<&crate::coils::Coil> = coils.iter().collect();
     let n = cs.len();
+    if let Some(groups) = groups {
+        assert_eq!(groups.len(), n, "one design group per coil");
+    }
+    // Single source of truth for the rule: the same predicate the swept-solid
+    // report applies, so the HUD and the report can never disagree about which
+    // pairs exist.
+    let pair_measured = |a: usize, b: usize| match groups {
+        None => true,
+        Some(groups) => crate::interference::CoilAuditKey::pair_audited(
+            crate::interference::CoilAuditKey {
+                design: groups[a],
+                family: cs[a].family(),
+            },
+            crate::interference::CoilAuditKey {
+                design: groups[b],
+                family: cs[b].family(),
+            },
+        ),
+    };
 
     // Per-coil wall + shell: independent of the other coils.
     let mut per: Vec<PerCoil> = cs
@@ -147,6 +188,9 @@ pub fn compute(coils: &CoilSet, params: &Params) -> ClearanceReport {
     let mut cc_loc: Option<[Point; 2]> = None;
     for a in 0..n {
         for b in (a + 1)..n {
+            if !pair_measured(a, b) {
+                continue;
+            }
             let mut best = f64::INFINITY;
             let (mut bi, mut bj) = (0usize, 0usize);
             for (i, &pa) in cs[a].points.iter().enumerate() {

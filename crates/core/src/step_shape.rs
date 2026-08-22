@@ -41,9 +41,16 @@
 //! receipt's `run_of_path_right_section_mm` — clean stations, each de-rolled —
 //! measures 52.5675 × 13.1319 mm against the source receipt's 52.5564 × 13.0821
 //! plus this instrument's +0.0125 / +0.0473 calibration bias: agreement to
-//! 1.5 µm and 3 µm. The shipped rings **keep** the roll, the same
-//! keep-and-report treatment as the lateral wander; `face_roll_deg` in the
-//! receipt carries the track. Neighbouring station *outlines* agree to
+//! 1.5 µm and 3 µm. The shipped rings **keep** the roll (`face_roll_deg` in the
+//! receipt carries the track), and they keep the radial (v) centroid track —
+//! the boss moves that centroid as *shape*. The tangential (u) placement
+//! wander, by contrast, is **removed** to the clean-median seat before
+//! shipping: the section's width is constant by construction, so a u-centroid
+//! excursion (up to ±11 mm at the turns, the delivery path's smoothing lurch)
+//! can only be placement error — and left in, a replayed coil planted whole
+//! sections sideways at its turns and collapsed tight coil↔coil gaps to zero,
+//! a verdict the source campaign's own exact-BRep audit (cc_min 2.103 mm on
+//! the real sweep) refutes. Neighbouring station *outlines* agree to
 //! 0.109 mm mean (`neighbour_outline_mm`); the larger per-vertex figure beside
 //! it is parameterization slide along the outline, harmless to the swept solid
 //! and retained only because it is the metric that catches a reversed ring.
@@ -67,13 +74,15 @@
 //!   [`basis_displacement_mm`] turns that into millimetres (0.51 mm at the
 //!   viewer's 0.903 m default against this 0.906 m table, which exceeds the
 //!   table's own 0.29 mm ring fidelity).
-//! - **The accessories.** They are rigid solids seated at a fixed `s/L`. On the
-//!   generating centerline they stand proud of the conductor by 30.9–35.9 mm,
-//!   which is what makes them worth auditing; on a sufficiently different path
-//!   they migrate into it, making the fused assembly self-intersecting and the
-//!   depth walk's classification meaningless there.
-//!   [`interpenetrating_accessories`] reports that rather than leaving it
-//!   silent.
+//! - **The accessories.** They are rigid solids seated at a fixed `s/L`. On
+//!   the delivered CAD they stand proud of the conductor by 30.9–35.9 mm; on
+//!   the *reconstructed* conductor they interpenetrate on every input measured
+//!   so far (the reconstruction interpolates across rejected turn stations —
+//!   exactly where the clamps mount). [`interpenetrating_accessories`] detects
+//!   that, and [`crate::geom::coil_assembly_from_params_framed`] then audits
+//!   and draws the coil conductor-only, carrying the verdict rather than
+//!   shipping a self-intersecting solid whose penetration depths read as
+//!   artifacts.
 
 use std::sync::LazyLock;
 
@@ -344,9 +353,11 @@ pub fn basis_displacement_mm(profile: &ShapeProfile, coil: &[Point], winding_r0:
 /// The accessories are rigid solids seated at a fixed `s/L`. On the generating
 /// centerline they sit clear of the conductor, which is what makes them worth
 /// auditing. On a centerline shaped differently enough they migrate into it,
-/// and then the fused assembly is self-intersecting — at which point the
-/// containment walk behind [`crate::interference::PairContact::deepest_mm`] is
-/// classifying against interior faces and its depths stop meaning anything.
+/// and a fused assembly would be self-intersecting — the containment walk
+/// behind [`crate::interference::PairContact::deepest_mm`] would classify
+/// against interior faces and its depths would stop meaning anything, which is
+/// why [`crate::geom::coil_assembly_from_params_framed`] refuses to fuse and
+/// degrades to conductor-only when this fires.
 /// Even one penetrating vertex is that condition; full burial is not even
 /// geometrically possible (a ~35 mm block cannot fit inside a 3 mm wall), so a
 /// full-burial criterion would never fire. This replaces exactly such a
@@ -366,13 +377,28 @@ pub fn interpenetrating_accessories(
     coil: &[Point],
     fr: &[Frame],
 ) -> Vec<(String, usize)> {
-    use parry3d::math::Vector;
-    use parry3d::query::PointQuery;
     let Ok(sweep) =
         crate::interference::oriented_target_trimesh(&sweep_measured(profile, coil, fr))
     else {
         return Vec::new();
     };
+    interpenetrating_accessories_against(&sweep, profile, coil, fr)
+}
+
+/// [`interpenetrating_accessories`] against a caller-supplied ORIENTED trimesh
+/// of the conductor sweep. The trimesh build (pseudo-normals + BVH over a dense
+/// measured-shape sweep) is by far the expensive part — measured ~145–165 ms (release, machine-dependent) per
+/// 1024-point coil against ~5 ms for everything else — so a caller that already
+/// has the sweep trimesh (the assembly constructor does) must not pay for a
+/// second one.
+pub fn interpenetrating_accessories_against(
+    sweep: &parry3d::shape::TriMesh,
+    profile: &ShapeProfile,
+    coil: &[Point],
+    fr: &[Frame],
+) -> Vec<(String, usize)> {
+    use parry3d::math::Vector;
+    use parry3d::query::PointQuery;
     accessory_meshes(profile, coil, fr)
         .into_iter()
         .filter_map(|(name, mesh)| {

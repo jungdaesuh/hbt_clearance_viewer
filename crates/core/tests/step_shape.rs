@@ -244,9 +244,17 @@ fn the_parametric_path_is_untouched_by_the_new_shape() {
     let channel = u_channel_from_params_framed(&coil, &params);
     let assembly = coil_assembly_from_params_framed(&coil, &params);
     assert_eq!(
-        channel, assembly,
+        channel, assembly.mesh,
         "with no measured shape there are no accessories, so the assembly is \
          exactly the channel"
+    );
+    assert!(
+        assembly.clashing_accessories.is_empty(),
+        "the parametric path has no accessories to clash"
+    );
+    assert!(
+        assembly.oriented.is_none(),
+        "no clash check ran, so there is no trimesh to reuse"
     );
     assert_eq!(channel.positions.len(), 64 * 8, "8-vertex U-channel ring");
 }
@@ -264,31 +272,39 @@ fn display_and_clearance_sweep_the_same_measured_solid() {
     );
 }
 
-/// The clamps are part of the coil for clearance (they stand proud of the
-/// conductor), so the assembly must carry strictly more geometry than the sweep.
+/// The clamps join the audited solid only when they seat clear of the
+/// conductor. On this fixture they do not (the ring-fixture positive control
+/// below proves the detection), so the assembly must degrade to exactly the
+/// conductor sweep and carry the clash verdict — the behavior that replaced
+/// shipping a self-intersecting solid whose cc_min read 0.0 as an artifact.
 #[test]
-fn the_assembly_adds_the_accessories_to_the_measured_sweep() {
+fn a_clashing_assembly_degrades_to_the_conductor_and_says_so() {
     let coil = ring(64);
     let params = measured_params();
     let swept = u_channel_from_params_framed(&coil, &params);
     let assembly = coil_assembly_from_params_framed(&coil, &params);
 
-    let extra_tris: usize = MEASURED
-        .accessories()
-        .iter()
-        .map(|a| a.indices.len() / 3)
-        .sum();
     assert_eq!(
-        assembly.indices.len() / 3,
-        swept.indices.len() / 3 + extra_tris,
-        "assembly should be the sweep plus every accessory"
+        assembly.clashing_accessories.len(),
+        MEASURED.accessories().len(),
+        "this fixture is the known-clashing one; the verdict must say so"
     );
-    assert!(
-        assembly
-            .indices
-            .iter()
-            .all(|&i| (i as usize) < assembly.positions.len()),
-        "accessory indices must be rebased onto the fused vertex buffer"
+    assert_eq!(
+        assembly.mesh, swept,
+        "a clashing assembly must audit and render conductor-only, not fuse a \
+         self-intersecting solid"
+    );
+    // The reuse invariant behind the audit cache: `oriented`, when present,
+    // must BE the trimesh of `mesh`. If it were the conductor trimesh while
+    // `mesh` was fused, the audit would run against a different solid than
+    // the viewer draws — the exact divergence `CoilAssembly` exists to prevent.
+    let oriented = assembly
+        .oriented
+        .expect("a degraded assembly carries its clash-check trimesh");
+    assert_eq!(
+        oriented.vertices().len(),
+        assembly.mesh.positions.len(),
+        "oriented trimesh must be built from the assembly's own mesh"
     );
 }
 
@@ -541,10 +557,11 @@ fn the_interpenetration_detector_fires_on_the_ring_fixture() {
 /// path with different local curvature seats them *into* the conductor: on the
 /// committed edge_m13 fixture every one of the nine accessories penetrates
 /// every coil (11–25 vertices each on banana_001). Only the generating
-/// centerline replays clean. Downstream meaning: on such designs the fused
-/// audited solid self-intersects around the clamps, and penetration *depths*
-/// (never gaps) are unreliable in those pockets — which is exactly why
-/// `section_shape_delta` prints the warning this detector feeds.
+/// centerline replays clean. Downstream meaning: on such designs the assembly
+/// degrades to conductor-only (`coil_assembly_from_params_framed`), the report
+/// carries the verdict (`InterferenceReport::degraded`), and gaps knowingly
+/// exclude the ~31–36 mm-proud clamp bodies — the user-chosen alternative to
+/// fabricating clamp positions the replay cannot justify.
 #[test]
 fn real_non_generating_coils_seat_the_clamps_into_the_conductor() {
     let artifact = hbt_clearance_core::decode_boozer_surface_json(
@@ -840,4 +857,29 @@ fn the_channel_cavity_classifies_as_outside() {
         "only {wall_hits} outboard wall probes classified inside; the \
          containment query looks vacuous again"
     );
+}
+
+/// The display path builds its mesh from a CACHED verdict
+/// (`coil_assembly_mesh_with_verdict`) while the audit builds from the full
+/// constructor; if the two ever diverged for the same inputs, the viewer would
+/// draw a different solid than it audits — the exact divergence `CoilAssembly`
+/// exists to prevent. Pinned on both reachable branches (parametric, and
+/// measured-degraded via the ring fixture); the measured-fused branch has no
+/// in-tree input that reaches it, which is recorded here rather than papered
+/// over with a synthetic verdict that lies about its provenance.
+#[test]
+fn the_verdict_driven_mesh_matches_the_full_constructor() {
+    for (coil, params) in [(ring(64), Params::default()), (ring(64), measured_params())] {
+        let full = hbt_clearance_core::coil_assembly_from_params_framed(&coil, &params);
+        let cheap = hbt_clearance_core::coil_assembly_mesh_with_verdict(
+            &coil,
+            &params,
+            &full.clashing_accessories,
+        );
+        assert_eq!(
+            cheap, full.mesh,
+            "verdict-driven mesh must equal the constructor's for {:?}",
+            params.section_shape
+        );
+    }
 }

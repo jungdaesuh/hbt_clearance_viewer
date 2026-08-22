@@ -4953,10 +4953,16 @@ fn hud_placeholder() -> String {
         .to_string()
 }
 
-/// Round an mm value the way the HTML HUD does (`toFixed(0)`), as `i64` to avoid a
-/// `-0 mm` artifact on tiny negatives.
-fn mm(value: f64) -> i64 {
-    value.round() as i64
+/// Round an mm value the way the HTML HUD does (`toFixed(0)`), as text — via
+/// `i64` to avoid a `-0 mm` artifact on tiny negatives. An infinite value renders
+/// as `∞` rather than saturating to `i64::MAX` — the cc sentinel is worded by its
+/// own call sites, but wall/shell minima still fold to `+∞` on an empty coil set
+/// and reach this directly.
+fn mm(value: f64) -> String {
+    if value.is_infinite() {
+        return if value > 0.0 { "∞" } else { "-∞" }.to_string();
+    }
+    format!("{}", value.round() as i64)
 }
 
 /// How long each progress-dots frame holds, in seconds (≈3 Hz cycle).
@@ -5143,13 +5149,26 @@ fn headline_text(c: &hbt_clearance_core::ClearanceReport) -> String {
     } else {
         "  (frame can't fit outboard)"
     };
+    // Infinite cc = no audited pair (e.g. only same-family cross-design coils
+    // visible): the sentence, not a green "∞ mm" that reads as huge margin.
+    let (cc_text, asbuilt_text) = if c.cc_min.is_infinite() {
+        (
+            "no audited pairs".to_string(),
+            "no audited pairs".to_string(),
+        )
+    } else {
+        (
+            format!("{} mm", mm(c.cc_min)),
+            format!("{} mm", mm(c.cc_asbuilt)),
+        )
+    };
     format!(
-        "Coil-coil (centerline)   {} mm\n\
-           as-built (worst)      {} mm\n\
+        "Coil-coil (centerline)   {}\n\
+           as-built (worst)      {}\n\
          Coil-wall                {} mm{}\n\
          Coil-shell ~             {} mm",
-        mm(c.cc_min),
-        mm(c.cc_asbuilt),
+        cc_text,
+        asbuilt_text,
         mm(c.wall_min),
         wall_suffix,
         mm(c.shell_min),
@@ -5185,6 +5204,35 @@ fn set_interference_text(
     }
 }
 
+/// The swept-solid HUD block, pure so the two honesty-critical lines are
+/// unit-testable: an infinite `cc_min_mm` means NO audited pair (e.g. only
+/// same-family cross-design coils are visible) and is worded rather than
+/// rendered as a green "∞ mm" that reads as excellent clearance, and degraded
+/// coils (clamps dropped; gaps exclude them) are counted, not hidden in a log.
+fn interference_block_text(itf: &hbt_clearance_core::InterferenceReport) -> String {
+    let cc_text = if itf.cc_min_mm.is_infinite() {
+        "no audited pairs".to_string()
+    } else {
+        format!("{} mm", mm(itf.cc_min_mm as f64))
+    };
+    let mut block = format!(
+        "TRUE interference (swept solid)\n\
+         coil-coil   {}\n\
+         vessel      {} mm\n\
+         shell       {} mm",
+        cc_text,
+        mm(itf.vessel_min_mm as f64),
+        mm(itf.shell_min_mm as f64),
+    );
+    if !itf.degraded.is_empty() {
+        block.push_str(&format!(
+            "\n{} coil(s) conductor-only (clamps clash; gaps exclude them)",
+            itf.degraded.len()
+        ));
+    }
+    block
+}
+
 /// Build the TRUE-interference + CAD-overlay block and colour it by the worst
 /// interference severity. While a report is pending it shows the animated
 /// "computing" indicator in the neutral dim colour.
@@ -5205,15 +5253,7 @@ fn write_interference_block(hud_params: &mut HudParams) {
         let severity = interference_severity(itf, &hud_params.params.0);
         color = severity.color();
         block_severity = Some(severity);
-        body.push_str(&format!(
-            "TRUE interference (swept solid)\n\
-             coil-coil   {} mm\n\
-             vessel      {} mm\n\
-             shell       {} mm",
-            mm(itf.cc_min_mm as f64),
-            mm(itf.vessel_min_mm as f64),
-            mm(itf.shell_min_mm as f64),
-        ));
+        body.push_str(&interference_block_text(itf));
     }
     if let Some(cad) = &hud_params.cad_deviation.0 {
         if !body.is_empty() {
@@ -6878,6 +6918,7 @@ mod tests {
     fn interference_severity_uses_the_same_thresholds_as_the_dots() {
         let params = Params::default();
         let mut itf = InterferenceReport {
+            degraded: Vec::new(),
             coil_coil: Vec::new(),
             coil_vessel: Vec::new(),
             coil_shell: Vec::new(),
@@ -6908,6 +6949,51 @@ mod tests {
             shell_min: 20.0,
             shell_asbuilt: 15.0,
         }
+    }
+
+    /// The swept-solid HUD block must carry the same honesty as the headline:
+    /// an infinite `cc_min_mm` is worded, and degraded coils are counted —
+    /// asserted against the real text builder, not a re-implementation.
+    #[test]
+    fn interference_block_names_no_pairs_and_degraded_coils() {
+        let mut itf = InterferenceReport {
+            degraded: vec![(
+                "json1:banana_001".to_string(),
+                vec![("inlet".to_string(), 12)],
+            )],
+            coil_coil: Vec::new(),
+            coil_vessel: Vec::new(),
+            coil_shell: Vec::new(),
+            cc_min_mm: f32::INFINITY,
+            cc_min_pair: [String::new(), String::new()],
+            vessel_min_mm: 4.0,
+            shell_min_mm: 6.0,
+        };
+        let text = interference_block_text(&itf);
+        assert!(text.contains("coil-coil   no audited pairs"));
+        assert!(text.contains("1 coil(s) conductor-only"));
+        assert!(!text.contains("∞"));
+
+        itf.cc_min_mm = 7.5;
+        itf.degraded.clear();
+        let text = interference_block_text(&itf);
+        assert!(text.contains("coil-coil   8 mm"));
+        assert!(!text.contains("conductor-only"));
+    }
+
+    /// An infinite `cc` is "no audited pairs", not a green "∞ mm" — the state a
+    /// multi-design scene reaches when only same-family cross-design coils are
+    /// visible.
+    #[test]
+    fn headline_text_names_the_no_audited_pairs_state() {
+        let report = clearance(f64::INFINITY, true);
+        let text = headline_text(&report);
+        assert!(text.contains("Coil-coil (centerline)   no audited pairs"));
+        assert!(text.contains("as-built (worst)      no audited pairs"));
+        assert!(
+            !text.contains("∞"),
+            "the sentinel must not leak as a number"
+        );
     }
 
     #[test]

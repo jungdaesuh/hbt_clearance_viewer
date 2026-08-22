@@ -818,14 +818,16 @@ def main() -> None:
 
     # Pass 2: reject the cuts the width says are unreliable, then keep the rest.
     #
-    # An earlier version subtracted each station's centroid departure as a
-    # "registration" correction, on the theory that a `smoothed_` sweep follows a
-    # different centerline. The centroid track says otherwise: it is flat
-    # (u ~ 0-2 mm, v ~ 1.67 mm) over ~80% of the path and moves only at the two
-    # turns and at the inlet -- i.e. it tracks bad cuts and real features, not a
-    # smooth drift. Subtracting it would have shifted the section sideways
-    # exactly where the boss is, smearing the feature it exists to capture. The
-    # track is reported instead, and nothing is subtracted.
+    # History of the placement question, because it reversed twice on data:
+    # an early version subtracted the FULL per-station centroid departure (u and
+    # v) as a "registration" correction, which shifted the section radially
+    # exactly where the boss is and smeared the feature -- rejected. Then the
+    # track was kept-and-reported wholesale, which replayed the delivery path's
+    # tangential smoothing lurch onto every design and collapsed tight
+    # coil-coil gaps to zero -- refuted by the source campaign's exact-BRep
+    # audit. The settled rule (the de-wander block below): the u component is
+    # placement error by construction (constant width) and is removed at
+    # emission; the v component carries the boss as shape and is only reported.
     centroids = np.array([r.mean(axis=0) for _, _, r in raw])
     median_width = float(np.median([np.ptp(r[:, 0]) for _, _, r in raw]))
 
@@ -861,6 +863,40 @@ def main() -> None:
     if not kept:
         raise SystemExit("no readable stations; refusing to write an empty profile")
 
+    # -- tangential placement de-wander --------------------------------------
+    # The delivered sweep follows a smoothed path that departs laterally from
+    # the design centerline by up to ~11 mm at the turns, and the measured rings
+    # inherit that as a u-centroid excursion. In u this can only be placement
+    # error, never hardware: the section's width is constant by construction
+    # (the very fact the width gate rejects on), so a laterally displaced ring
+    # is the delivery's smoothing lurch, not shape. Left in, a replayed coil
+    # plants whole sections sideways at its turns and collapses tight coil-coil
+    # gaps to zero — refuted by the source campaign's own exact-BRep audit
+    # (cc_min 2.103 mm on the real sweep). Each ring is therefore shifted in u
+    # to the clean-station median seat. v is deliberately untouched: the boss
+    # lives there, and an asymmetric outline moves its centroid as *shape*.
+    kept_rings = [ring for _, _, ring in kept]
+    u_centroids = np.array([r[:, 0].mean() for r in kept_rings])
+    u_w = np.array([np.ptp(r[:, 0]) for r in kept_rings])
+    u_d = np.array([np.ptp(r[:, 1]) for r in kept_rings])
+    u_clean = (np.abs(u_w - np.median(u_w)) < 0.15) & (np.abs(u_d - np.median(u_d)) < 0.25)
+    if not u_clean.any():
+        raise SystemExit(
+            "no clean stations to define the u placement seat; refusing to "
+            "write a table whose lateral registration would be a guess"
+        )
+    u_seat = float(np.median(u_centroids[u_clean]))
+    # Applied at EMISSION, not here: decimation validates each ring against its
+    # own full-resolution polygon, and shifting the ring without the polygon
+    # would make that fidelity measure the shift itself (fail-closed caught
+    # exactly that: a 9.19 mm shift read as 9.22 mm "infidelity"). Translation
+    # commutes with index-subset selection, so shifting the emitted subset is
+    # identical geometry.
+    u_shift = u_seat - u_centroids
+    print(f"  u placement: seat {u_seat:+.4f} mm, removing per-station wander "
+          f"[{u_shift.min():+.3f}, {u_shift.max():+.3f}] mm at emission "
+          f"(v untouched; the boss lives there)")
+
     # -- shared-index decimation --------------------------------------------
     # The measured rings are perimeter-uniform at `--profile-verts`, which is
     # measurement density, not render density: the outline is mostly straight
@@ -882,8 +918,8 @@ def main() -> None:
           f"mean {float(np.mean(emit_fidelity)):.4f} mm vs full-res outlines")
 
     stations, fidelity = [], emit_fidelity
-    for i, _, ring in kept:
-        emitted = ring[subset]
+    for (i, _, ring), shift in zip(kept, u_shift):
+        emitted = ring[subset] + np.array([shift, 0.0])
         stations.append({
             "s": round(float(cl.frac[i]), 6),
             "width_mm": round(float(np.ptp(emitted[:, 0])), 4),
@@ -900,10 +936,12 @@ def main() -> None:
     # design winding frame along the path. A rolled section's ptp extents are
     # inflated (depth by ~34 mm of lever per radian here), which is exactly what
     # made the raw medians look like a disagreement with the source receipt.
-    # The roll is REPORTED and the shipped rings keep it -- the same
-    # keep-and-report treatment as the lateral wander -- but the right-section
-    # extents below are measured with it removed, because those are the numbers
-    # comparable against a receipt measured in the sweep's own frame.
+    # The roll is REPORTED and the shipped rings keep it (unlike the tangential
+    # placement wander, which is removed at emission -- roll is orientation, and
+    # zeroing it would assert a seating the drawings do not give us), but the
+    # right-section extents below are measured with it removed, because those
+    # are the numbers comparable against a receipt measured in the sweep's own
+    # frame.
     # Registration metrics are computed on the FULL-resolution rings, not the
     # emitted ones: the outboard-face slope fit needs the dense band of face
     # vertices that decimation deliberately drops (a straight face keeps only
@@ -949,8 +987,9 @@ def main() -> None:
           f"range [{roll_deg.min():+.3f}, {roll_deg.max():+.3f}] (reported, kept in rings)")
     print(f"  neighbour outline continuity: mean {np.mean(outline_deltas):.4f} mm "
           f"max {np.max(outline_deltas):.4f} mm")
-    print(f"  centroid track u [{centroids[:, 0].min():+.2f}, {centroids[:, 0].max():+.2f}] "
-          f"v [{centroids[:, 1].min():+.2f}, {centroids[:, 1].max():+.2f}] mm (reported, not corrected)")
+    print(f"  centroid track (raw) u [{centroids[:, 0].min():+.2f}, {centroids[:, 0].max():+.2f}] "
+          f"v [{centroids[:, 1].min():+.2f}, {centroids[:, 1].max():+.2f}] mm "
+          f"(u placement removed at emission; v reported, not corrected)")
 
     # --- accessories -------------------------------------------------------
     accessories = []
@@ -1098,9 +1137,17 @@ def main() -> None:
                         "above it is parameterization slide plus this, kept only "
                         "as the ring-reversal guard",
             },
-            # Reported, not corrected. The centroid track is flat over most of the
-            # path and moves only at the turns and at the inlet, so it measures
-            # cut quality and real features rather than a centerline offset.
+            # u placement wander is REMOVED (see u_placement_mm); the v track is
+            # reported, not corrected — the boss moves the v centroid as shape.
+            "u_placement_mm": {
+                "seat": round(u_seat, 4),
+                "removed_min": round(float(u_shift.min()), 4),
+                "removed_max": round(float(u_shift.max()), 4),
+                "note": "seat is measured on the full-resolution rings; the "
+                        "emitted (decimated) rings' own centroids sit slightly "
+                        "off it because decimation redistributes perimeter "
+                        "weight, not because any placement was reintroduced",
+            },
             "centroid_track_mm": {
                 "median": [round(float(x), 4) for x in np.median(centroids, axis=0)],
                 "u_range": [round(float(centroids[:, 0].min()), 4),

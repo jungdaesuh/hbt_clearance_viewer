@@ -76,6 +76,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let shapes = MachineShapes::build(&hardware)?;
     let report = shapes.machine_report(&coils, &params, HARDWARE_NEAR_MISS_MM);
+    for (coil, clash) in &report.interference.degraded {
+        eprintln!(
+            "WARNING {coil}: accessories replayed into the conductor {clash:?} (name, \
+             penetrating vertices); audited conductor-only — hardware and coil-coil gaps \
+             exclude clamp bodies that stand ~31-36 mm proud on the generating design"
+        );
+    }
 
     let coil_pair_contacts: Vec<_> = report
         .interference

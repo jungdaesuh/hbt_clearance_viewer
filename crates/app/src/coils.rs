@@ -157,10 +157,12 @@ pub(crate) fn to_bevy_mesh(src: geom::Mesh) -> Mesh {
 /// `MachineRoot`, each with its own `ClipMaterial` handle. The fresh entities are
 /// picked up by the `Added<CoilTag>` run conditions next frame, which drives the
 /// view + colour passes.
+#[allow(clippy::too_many_arguments)] // Bevy system: each param is an ECS binding
 fn rebuild_coils(
     mut commands: Commands,
     coils: Res<Coils>,
     params: Res<AppParams>,
+    audit_cache: Res<crate::scene::CoilAuditCache>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ClipMaterial>>,
     existing: Query<Entity, With<CoilTag>>,
@@ -179,8 +181,23 @@ fn rebuild_coils(
             TUBE_RADIUS_M,
             TUBE_RADIAL_SEGMENTS,
         )));
-        let pack = meshes.add(to_bevy_mesh(geom::coil_assembly_from_params_framed(
-            coil, &params.0,
+        // The clash verdict comes from the shared audit cache: unchanged coils
+        // skip the check's dominant trimesh build entirely (a rebuild used to
+        // pay ~24 ms per 128-pt coil for a verdict it only logged), and a miss
+        // here seeds the cache the report job then hits. NOTE the display
+        // sweeps at the single active `AppParams`; in a multi-design scene the
+        // audit-side verdicts (logged by `scene::build_audit_coils` under each
+        // coil's own design params) are the authoritative ones.
+        let clashing = crate::scene::cached_clash_verdict(&audit_cache, coil, &params.0);
+        if !clashing.is_empty() {
+            warn!(
+                "display {}: accessories replayed into the conductor {:?} (name, penetrating \
+                 vertices); rendering conductor-only",
+                coil.id, clashing
+            );
+        }
+        let pack = meshes.add(to_bevy_mesh(geom::coil_assembly_mesh_with_verdict(
+            coil, &params.0, &clashing,
         )));
 
         // Each coil owns its tube + pack material so per-coil colour is mutable;
@@ -848,16 +865,6 @@ fn draw_family_glyph_cap(
     }
 }
 
-/// `[f64; 3]` metre point → `Vec3` (rendering is f32; sub-mm rounding is below any
-/// visible scale). `pub(crate)` so the mounting overlay shares this one converter.
-/// Draw the `half1`/`half2` parting joints as closed section outlines on every
-/// banana coil rendered at the measured shape.
-///
-/// A seam, not material: the joint is where this particular delivered build was
-/// cut in two for manufacture. It is real and worth seeing, but its arc-length
-/// position means nothing on a centerline it was never cut for, so it is never
-/// swept into the audited solid — see `step_shape::parting_rings`. Coils on the
-/// parametric outline have no measured joints and draw nothing.
 /// Cached world-space parting-joint outlines, one polyline per joint per coil,
 /// already in render orientation.
 ///
@@ -918,6 +925,8 @@ fn draw_parting_lines(seams: Res<PartingSeams>, mut gizmos: Gizmos<AidGizmos>) {
     }
 }
 
+/// `[f64; 3]` metre point → `Vec3` (rendering is f32; sub-mm rounding is below any
+/// visible scale). `pub(crate)` so the mounting overlay shares this one converter.
 pub(crate) fn point_to_vec3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
 }

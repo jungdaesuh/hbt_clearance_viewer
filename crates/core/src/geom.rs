@@ -648,26 +648,118 @@ fn append_mesh(into: &mut Mesh, other: Mesh) {
         .extend(other.indices.into_iter().map(|i| i + base));
 }
 
+/// A coil's audited-and-rendered solid, with the verdict on its accessories.
+///
+/// `mesh` is what the clearance engine audits and what the viewer draws — one
+/// solid, so the two cannot disagree about what "the coil" is.
+#[derive(Debug, Clone)]
+pub struct CoilAssembly {
+    pub mesh: Mesh,
+    /// The accessories that could NOT be carried: replayed onto this coil they
+    /// penetrate its own conductor (`(name, penetrating vertex count)`), so
+    /// fusing them would make `mesh` self-intersecting and every penetration
+    /// depth measured against it an artifact. Empty means the accessories are
+    /// fused into `mesh`.
+    ///
+    /// NON-CONSERVATIVE, deliberately and by user decision: a degraded coil's
+    /// hardware and coil↔coil GAPS exclude the clamp bodies, which stand
+    /// 30.9–35.9 mm proud of the conductor on the generating design. The
+    /// alternative — keeping clamps whose replayed position is known-invalid —
+    /// fabricates geometry in both directions. Every path that consumes this
+    /// must surface the verdict, not swallow it: the report carries it
+    /// ([`crate::interference::InterferenceReport::degraded`]), the app logs
+    /// it, and the offline examples print it.
+    pub clashing_accessories: Vec<(String, usize)>,
+    /// The ORIENTED trimesh of `mesh`, when this constructor already had to
+    /// build one — i.e. exactly the degraded measured-shape case, where the
+    /// clash check's conductor trimesh IS the final solid's. `None` when
+    /// `mesh` differs from what was checked (fused) or no check ran
+    /// (parametric/umbilic). Callers that need a trimesh (the report cache)
+    /// reuse this instead of paying the dominant build cost twice.
+    pub oriented: Option<std::sync::Arc<parry3d::shape::TriMesh>>,
+}
+
 /// The whole coil as it is built: the swept section **plus** the accessory
-/// solids that bolt to it (the inlet and the eight joint clamps).
+/// solids that bolt to it (the inlet and the eight joint clamps) — but only
+/// when they actually seat clear of the conductor.
 ///
-/// This is what the clearance engine audits and what the viewer draws, so the
-/// two cannot disagree about what "the coil" is. It matters: a clamp stands
-/// proud of the conductor, so on the measured shape it — not the channel — is
-/// usually the part that comes closest to the vessel.
+/// The accessories are rigid bodies replanted by arc-length fraction, and the
+/// reconstructed conductor near the parting joints (exactly where the clamps
+/// mount, and exactly where turn stations were rejected and interpolated)
+/// deviates from the delivered CAD by millimetres. Flush-mounted clamps
+/// therefore interpenetrate the reconstruction on every input measured so far,
+/// generating centerline included. Shipping that self-intersecting solid gave
+/// artifact `cc_min = 0.0` readings, so a coil whose accessories clash is
+/// audited and drawn **conductor-only**, with the clash reported in
+/// [`CoilAssembly::clashing_accessories`] rather than swallowed.
 ///
-/// Under [`SectionShape::Parametric`] there are no accessories to add and this is
-/// exactly [`u_channel_from_params_framed`], so every existing audit is unchanged.
-pub fn coil_assembly_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
+/// Under [`SectionShape::Parametric`] there are no accessories and `mesh` is
+/// exactly [`u_channel_from_params_framed`], so every historical audit is
+/// unchanged.
+pub fn coil_assembly_from_params_framed(coil: &Coil, params: &Params) -> CoilAssembly {
+    let mut mesh = u_channel_from_params_framed(coil, params);
+    if coil.is_umbilic() || params.section_shape != SectionShape::MeasuredStep52mm {
+        return CoilAssembly {
+            mesh,
+            clashing_accessories: Vec::new(),
+            oriented: None,
+        };
+    }
+    let fr = coil_frames(coil, params.winding_r0);
+    // One trimesh build serves both the clash check and (in the degraded case)
+    // the caller's audit — never two.
+    let sweep_tm = std::sync::Arc::new(
+        crate::interference::oriented_target_trimesh(&mesh)
+            .unwrap_or_else(|e| panic!("conductor sweep TriMesh for coil {}: {e:?}", coil.id)),
+    );
+    let clashing = crate::step_shape::interpenetrating_accessories_against(
+        &sweep_tm,
+        &crate::step_shape::MEASURED,
+        &coil.points,
+        &fr,
+    );
+    if clashing.is_empty() {
+        for (_, accessory) in
+            crate::step_shape::accessory_meshes(&crate::step_shape::MEASURED, &coil.points, &fr)
+        {
+            append_mesh(&mut mesh, accessory);
+        }
+        return CoilAssembly {
+            mesh,
+            clashing_accessories: clashing,
+            oriented: None,
+        };
+    }
+    CoilAssembly {
+        mesh,
+        clashing_accessories: clashing,
+        oriented: Some(sweep_tm),
+    }
+}
+
+/// [`coil_assembly_from_params_framed`] when the clash verdict is ALREADY
+/// known (from the audit cache): builds only the mesh, skipping the clash
+/// check and its ORIENTED trimesh — the ~30–165 ms that dominates the
+/// constructor. The verdict is pure in `(coil, params)`, so a cached one is
+/// exactly as authoritative as a fresh one; passing a verdict computed for
+/// different inputs is a caller bug and produces a solid that disagrees with
+/// the audit.
+pub fn coil_assembly_mesh_with_verdict(
+    coil: &Coil,
+    params: &Params,
+    clashing_accessories: &[(String, usize)],
+) -> Mesh {
     let mut mesh = u_channel_from_params_framed(coil, params);
     if coil.is_umbilic() || params.section_shape != SectionShape::MeasuredStep52mm {
         return mesh;
     }
-    let fr = coil_frames(coil, params.winding_r0);
-    for (_, accessory) in
-        crate::step_shape::accessory_meshes(&crate::step_shape::MEASURED, &coil.points, &fr)
-    {
-        append_mesh(&mut mesh, accessory);
+    if clashing_accessories.is_empty() {
+        let fr = coil_frames(coil, params.winding_r0);
+        for (_, accessory) in
+            crate::step_shape::accessory_meshes(&crate::step_shape::MEASURED, &coil.points, &fr)
+        {
+            append_mesh(&mut mesh, accessory);
+        }
     }
     mesh
 }

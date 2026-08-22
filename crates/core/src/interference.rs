@@ -55,7 +55,7 @@
 //! the analytic engine already flags this as `outboard_fits = false`, and here
 //! it shows up as true surface-overlap regions with honest depths.
 
-use crate::coils::CoilSet;
+use crate::coils::{CoilFamily, CoilSet};
 use crate::geom::{self, coil_assembly_from_params_framed};
 use crate::hardware_targets::HardwareGroup;
 use crate::params::Params;
@@ -73,6 +73,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// How far apart (metres) two surfaces may be and still have their closest
 /// points reported. Set well past the machine's full extent (HBT-EP spans ~2.6 m
@@ -504,15 +505,28 @@ impl HardwareViolation {
 /// Full surface-to-surface interference report; every distance in **mm**.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InterferenceReport {
-    /// Every coil↔coil pair, `C(n, 2)` of them, in iteration order.
+    /// Coils audited conductor-only because their replayed accessories
+    /// penetrate their own conductor: `(coil id, [(accessory, penetrating
+    /// vertices)])`. NON-CONSERVATIVE for gaps — the missing clamps stand
+    /// 30.9–35.9 mm proud of the conductor on the generating design — which is
+    /// why this is report data every consumer can surface, not a log line
+    /// somewhere. Empty on the parametric paths.
+    pub degraded: DegradedCoils,
+    /// Every **audited** coil↔coil pair, in iteration order. On the
+    /// single-design paths that is all `C(n, 2)` of them; on the multi-design
+    /// path ([`MachineShapes::machine_report_with_audit_coils`]) same-family
+    /// cross-design pairs are not audited ([`CoilAuditKey::pair_audited`]) and
+    /// are absent here.
     pub coil_coil: Vec<PairContact>,
     /// Each coil vs the vacuum vessel.
     pub coil_vessel: Vec<StructureContact>,
     /// Each coil vs the conducting shell.
     pub coil_shell: Vec<StructureContact>,
-    /// Smallest coil↔coil gap across all pairs (`+∞` if fewer than two coils).
+    /// Smallest coil↔coil gap across all **audited** pairs (`+∞` when no pair
+    /// is audited: fewer than two coils, or every pair excluded by
+    /// [`CoilAuditKey::pair_audited`]).
     pub cc_min_mm: f32,
-    /// The two coil ids realising `cc_min_mm` (`["", ""]` if fewer than two coils).
+    /// The two coil ids realising `cc_min_mm` (`["", ""]` when no pair is audited).
     pub cc_min_pair: [String; 2],
     /// Smallest coil↔vessel gap (`+∞` if no coils).
     pub vessel_min_mm: f32,
@@ -911,6 +925,87 @@ fn overlap_marker_by_projection(a: &TriMesh, b: &TriMesh) -> Option<Witness> {
         .map(|(_, witness)| witness)
 }
 
+/// Per-coil accessory-degrade verdicts, as carried by
+/// [`InterferenceReport::degraded`]: `(coil id, [(accessory name, penetrating
+/// vertex count)])`.
+pub type DegradedCoils = Vec<(String, Vec<(String, usize)>)>;
+
+/// Which pairs a multi-design scene audits.
+///
+/// Two alternative banana designs are never installed together, so a
+/// cross-design banana↔banana pair is physically meaningless — and in a scene
+/// holding several variants of one design those phantom pairs dominated report
+/// cost (600 of 780 pairs, including ~135 deep self-overlap "hits" between a
+/// coil and its own variant, each driving a worst-case penetration walk). A
+/// banana↔umbilic pair, by contrast, is exactly the cross-check multi-design
+/// loading exists for: one banana design plus one umbilic design *will*
+/// coexist on the machine.
+///
+/// Hence the rule: a pair is audited iff the coils share a design, or their
+/// families differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoilAuditKey {
+    /// Opaque loaded-design identifier; equal values mean "same design".
+    pub design: u32,
+    /// Hardware family, the cross-design coexistence signal.
+    pub family: CoilFamily,
+}
+
+impl CoilAuditKey {
+    /// Whether the pair `(a, b)` is audited: same design, or different family.
+    pub fn pair_audited(a: Self, b: Self) -> bool {
+        a.design == b.design || a.family != b.family
+    }
+}
+
+/// One coil as the multi-design report audits it: its scene id, its prebuilt
+/// [`ORIENTED`](oriented_coil_trimesh) trimesh (shareable across report jobs, so
+/// an incremental design drop does not rebuild every visible coil), and its
+/// [`CoilAuditKey`].
+#[derive(Clone)]
+pub struct AuditCoil {
+    pub id: String,
+    pub trimesh: Arc<TriMesh>,
+    pub key: CoilAuditKey,
+    /// This coil's accessory-clash verdict
+    /// ([`crate::geom::CoilAssembly::clashing_accessories`]): non-empty means
+    /// the audited solid was degraded to conductor-only and the report must
+    /// say so ([`InterferenceReport::degraded`]).
+    pub clashing_accessories: Vec<(String, usize)>,
+}
+
+/// The ORIENTED coil-envelope trimesh build, exposed so callers can cache it:
+/// pseudo-normal construction over a dense measured-shape sweep is the
+/// expensive part of a report job, and it is pure in the mesh.
+pub fn oriented_coil_trimesh(mesh: &geom::Mesh) -> Result<TriMesh, MeshToTriMeshError> {
+    oriented_target_trimesh(mesh)
+}
+
+/// Audit keys for a single-design coil set: one shared design id, real
+/// families. Every pair stays audited (same design), which is exactly the
+/// historical single-design behavior.
+fn single_design_keys(coils: &CoilSet) -> Vec<CoilAuditKey> {
+    coils
+        .iter()
+        .map(|c| CoilAuditKey {
+            design: 0,
+            family: c.family(),
+        })
+        .collect()
+}
+
+/// Audit keys for callers that supply bare envelope meshes with no identity:
+/// one design, one family — all pairs audited, the historical behavior.
+fn same_design_keys(n: usize) -> Vec<CoilAuditKey> {
+    vec![
+        CoilAuditKey {
+            design: 0,
+            family: CoilFamily::Banana,
+        };
+        n
+    ]
+}
+
 /// Build one as-built coil-assembly [`TriMesh`] per coil (via
 /// [`coil_assembly_from_params_framed`]), tagged with the coil id. Shared by
 /// [`interference`] and [`hardware_contacts`] so both check the exact same
@@ -930,27 +1025,43 @@ fn overlap_marker_by_projection(a: &TriMesh, b: &TriMesh) -> Option<Witness> {
 /// If a coil assembly fails [`TriMesh`] construction. The swept section comes from
 /// the golden-pinned [`coil_assembly_from_params_framed`], which always emits a
 /// closed manifold, so this only fires on a genuinely degenerate coil.
-fn coil_trimeshes(coils: &CoilSet, params: &Params) -> Vec<(String, TriMesh)> {
-    coils
+fn coil_trimeshes(
+    coils: &CoilSet,
+    params: &Params,
+) -> (Vec<(String, Arc<TriMesh>)>, DegradedCoils) {
+    let mut degraded = Vec::new();
+    let trimeshes = coils
         .iter()
         .map(|c| {
-            let tm = oriented_target_trimesh(&coil_assembly_from_params_framed(c, params))
-                .unwrap_or_else(|e| panic!("coil assembly TriMesh for coil {}: {e:?}", c.id));
+            let assembly = coil_assembly_from_params_framed(c, params);
+            if !assembly.clashing_accessories.is_empty() {
+                degraded.push((c.id.clone(), assembly.clashing_accessories.clone()));
+            }
+            // A degraded assembly already built its own ORIENTED trimesh for
+            // the clash check, and its mesh IS the checked conductor — reuse
+            // it instead of paying the dominant build cost a second time.
+            let tm =
+                assembly.oriented.unwrap_or_else(|| {
+                    Arc::new(oriented_target_trimesh(&assembly.mesh).unwrap_or_else(|e| {
+                        panic!("coil assembly TriMesh for coil {}: {e:?}", c.id)
+                    }))
+                });
             (c.id.clone(), tm)
         })
-        .collect()
+        .collect();
+    (trimeshes, degraded)
 }
 
 /// [`coil_trimeshes`] for caller-supplied envelope meshes: likewise built
 /// [`ORIENTED`](oriented_target_trimesh) so a supplied coil serves both as the
 /// query surface and as a containment target for coil↔coil depth.
-fn coil_trimeshes_from_meshes(coil_meshes: &[(String, geom::Mesh)]) -> Vec<(String, TriMesh)> {
+fn coil_trimeshes_from_meshes(coil_meshes: &[(String, geom::Mesh)]) -> Vec<(String, Arc<TriMesh>)> {
     coil_meshes
         .iter()
         .map(|(coil_id, mesh)| {
             let tm = oriented_target_trimesh(mesh)
                 .unwrap_or_else(|e| panic!("coil envelope TriMesh for coil {coil_id}: {e:?}"));
-            (coil_id.clone(), tm)
+            (coil_id.clone(), Arc::new(tm))
         })
         .collect()
 }
@@ -976,19 +1087,59 @@ pub fn interference(
     vessel: &geom::Mesh,
     shell: &geom::Mesh,
 ) -> InterferenceReport {
-    let coil_meshes = coil_trimeshes(coils, params);
+    let (coil_meshes, degraded) = coil_trimeshes(coils, params);
 
     let vessel_tm = trimesh_from_mesh(vessel).unwrap_or_else(|e| panic!("vessel TriMesh: {e:?}"));
     let shell_tm = trimesh_from_mesh(shell).unwrap_or_else(|e| panic!("shell TriMesh: {e:?}"));
 
-    interference_from_trimeshes(&coil_meshes, &vessel_tm, &shell_tm)
+    interference_from_trimeshes(
+        &coil_meshes,
+        &single_design_keys(coils),
+        degraded,
+        &vessel_tm,
+        &shell_tm,
+    )
 }
 
 /// Every as-built coil↔coil pair in iteration order, independent of machine
 /// structure meshes.
 pub fn coil_pair_contacts(coils: &CoilSet, params: &Params) -> Vec<PairContact> {
-    let coil_meshes = coil_trimeshes(coils, params);
-    coil_pair_contacts_from_trimeshes(&coil_meshes)
+    coil_pair_contacts_grouped(coils, params, &single_design_keys(coils))
+}
+
+/// [`coil_pair_contacts`] under explicit [`CoilAuditKey`]s — the multi-design
+/// pair rule for callers that compute pairs synchronously (the pairs panel's
+/// fallback path), so no surface can show pairs the report would not audit.
+///
+/// Discards the degrade verdicts: acceptable ONLY for a transient stand-in
+/// whose authoritative surfacing arrives with the async report
+/// ([`InterferenceReport::degraded`] feeds the HUD). Anything that *prints*
+/// gaps must use [`coil_pair_contacts_with_degraded`] instead.
+///
+/// # Panics
+/// If `keys.len()` differs from the coil count.
+pub fn coil_pair_contacts_grouped(
+    coils: &CoilSet,
+    params: &Params,
+    keys: &[CoilAuditKey],
+) -> Vec<PairContact> {
+    let (coil_meshes, _degraded) = coil_trimeshes(coils, params);
+    coil_pair_contacts_from_trimeshes(&coil_meshes, keys)
+}
+
+/// [`coil_pair_contacts`] that also returns the degrade verdicts
+/// ([`InterferenceReport::degraded`]'s shape) instead of discarding them — for
+/// offline audit tools whose output would otherwise silently omit that the
+/// clamps were dropped.
+pub fn coil_pair_contacts_with_degraded(
+    coils: &CoilSet,
+    params: &Params,
+) -> (Vec<PairContact>, DegradedCoils) {
+    let (coil_meshes, degraded) = coil_trimeshes(coils, params);
+    (
+        coil_pair_contacts_from_trimeshes(&coil_meshes, &single_design_keys(coils)),
+        degraded,
+    )
 }
 
 /// Every coil↔coil pair over caller-supplied envelope meshes, in iteration order.
@@ -1002,18 +1153,23 @@ pub fn coil_pair_contacts(coils: &CoilSet, params: &Params) -> Vec<PairContact> 
 pub fn coil_pair_contacts_with_coil_meshes(
     coil_meshes: &[(String, geom::Mesh)],
 ) -> Vec<PairContact> {
-    coil_pair_contacts_from_trimeshes(&coil_trimeshes_from_meshes(coil_meshes))
+    coil_pair_contacts_from_trimeshes(
+        &coil_trimeshes_from_meshes(coil_meshes),
+        &same_design_keys(coil_meshes.len()),
+    )
 }
 
 /// [`interference`] over already-built coil and structure trimeshes. Shared by
 /// the standalone entry point and [`MachineShapes::machine_report`] so both
 /// produce the identical report from the identical queries.
 fn interference_from_trimeshes(
-    coil_meshes: &[(String, TriMesh)],
+    coil_meshes: &[(String, Arc<TriMesh>)],
+    keys: &[CoilAuditKey],
+    degraded: DegradedCoils,
     vessel: &TriMesh,
     shell: &TriMesh,
 ) -> InterferenceReport {
-    let coil_coil = coil_pair_contacts_from_trimeshes(coil_meshes);
+    let coil_coil = coil_pair_contacts_from_trimeshes(coil_meshes, keys);
 
     let mut cc_min_mm = f32::INFINITY;
     let mut cc_min_pair = [String::new(), String::new()];
@@ -1035,6 +1191,7 @@ fn interference_from_trimeshes(
     let shell_min_mm = min_of(&coil_shell);
 
     InterferenceReport {
+        degraded,
         coil_coil,
         coil_vessel,
         coil_shell,
@@ -1058,7 +1215,15 @@ fn interference_from_trimeshes(
 /// its hit but claims no depth ([`DepthPolicy::SuppressedOpenSurface`]), the rule
 /// that stops the pseudo-normal walk running away on a non-containment target.
 /// Disjoint pairs skip the walk entirely and carry no regions.
-fn coil_pair_contacts_from_trimeshes(coil_meshes: &[(String, TriMesh)]) -> Vec<PairContact> {
+fn coil_pair_contacts_from_trimeshes(
+    coil_meshes: &[(String, Arc<TriMesh>)],
+    keys: &[CoilAuditKey],
+) -> Vec<PairContact> {
+    assert_eq!(
+        keys.len(),
+        coil_meshes.len(),
+        "one audit key per coil trimesh"
+    );
     let depth_policies: Vec<DepthPolicy> = coil_meshes
         .iter()
         .map(|(_, tm)| {
@@ -1071,6 +1236,7 @@ fn coil_pair_contacts_from_trimeshes(coil_meshes: &[(String, TriMesh)]) -> Vec<P
         .collect();
     let pairs: Vec<[usize; 2]> = (0..coil_meshes.len())
         .flat_map(|i| ((i + 1)..coil_meshes.len()).map(move |j| [i, j]))
+        .filter(|&[i, j]| CoilAuditKey::pair_audited(keys[i], keys[j]))
         .collect();
     par_map(&pairs, |&[i, j]| {
         let (ref a_id, ref a_tm) = coil_meshes[i];
@@ -1096,7 +1262,7 @@ fn coil_pair_contacts_from_trimeshes(coil_meshes: &[(String, TriMesh)]) -> Vec<P
 /// Each coil's full-margin [`Contact`] against one machine structure, in coil
 /// order, queried concurrently.
 fn structure_contacts(
-    coil_meshes: &[(String, TriMesh)],
+    coil_meshes: &[(String, Arc<TriMesh>)],
     structure: &TriMesh,
 ) -> Vec<StructureContact> {
     par_map(coil_meshes, |(id, tm)| StructureContact {
@@ -1128,7 +1294,26 @@ pub fn hardware_violations_with_threshold(
     hardware: &[HardwareTarget],
     near_threshold_mm: f32,
 ) -> Vec<HardwareViolation> {
-    hardware_violations_from_trimeshes(coil_trimeshes(coils, params), hardware, near_threshold_mm)
+    hardware_violations_with_degraded(coils, params, hardware, near_threshold_mm).0
+}
+
+/// [`hardware_violations_with_threshold`] that also returns the accessory
+/// degrade verdicts ([`DegradedCoils`]) instead of discarding them. A degraded
+/// coil's hardware gaps exclude clamp bodies standing ~31–36 mm proud on the
+/// generating design, so an audit that prints clearances without this verdict
+/// is silently overstating margins — the offline hardware reports consume this
+/// variant for exactly that reason.
+pub fn hardware_violations_with_degraded(
+    coils: &CoilSet,
+    params: &Params,
+    hardware: &[HardwareTarget],
+    near_threshold_mm: f32,
+) -> (Vec<HardwareViolation>, DegradedCoils) {
+    let (coil_meshes, degraded) = coil_trimeshes(coils, params);
+    (
+        hardware_violations_from_trimeshes(coil_meshes, hardware, near_threshold_mm),
+        degraded,
+    )
 }
 
 /// Rich hardware diagnostics for caller-supplied coil envelope meshes. Use this
@@ -1155,7 +1340,23 @@ pub fn hardware_clearances(
     params: &Params,
     hardware: &[HardwareTarget],
 ) -> Vec<HardwareViolation> {
-    hardware_clearances_from_trimeshes(coil_trimeshes(coils, params), hardware)
+    hardware_clearances_with_degraded(coils, params, hardware).0
+}
+
+/// [`hardware_clearances`] that also returns the accessory degrade verdicts
+/// ([`DegradedCoils`]) — same contract as
+/// [`hardware_violations_with_degraded`]: printed clearances must not omit
+/// that a degraded coil's gaps exclude the ~31–36 mm-proud clamp bodies.
+pub fn hardware_clearances_with_degraded(
+    coils: &CoilSet,
+    params: &Params,
+    hardware: &[HardwareTarget],
+) -> (Vec<HardwareViolation>, DegradedCoils) {
+    let (coil_meshes, degraded) = coil_trimeshes(coils, params);
+    (
+        hardware_clearances_from_trimeshes(coil_meshes, hardware),
+        degraded,
+    )
 }
 
 /// Exact all-pair variant of [`hardware_clearances`] for caller-supplied coil
@@ -1168,7 +1369,7 @@ pub fn hardware_clearances_with_coil_meshes(
 }
 
 fn hardware_clearances_from_trimeshes(
-    coil_meshes: Vec<(String, TriMesh)>,
+    coil_meshes: Vec<(String, Arc<TriMesh>)>,
     hardware: &[HardwareTarget],
 ) -> Vec<HardwareViolation> {
     let targets = target_shapes(hardware);
@@ -1198,7 +1399,7 @@ fn hardware_clearances_from_trimeshes(
 }
 
 fn hardware_violations_from_trimeshes(
-    coil_meshes: Vec<(String, TriMesh)>,
+    coil_meshes: Vec<(String, Arc<TriMesh>)>,
     hardware: &[HardwareTarget],
     near_threshold_mm: f32,
 ) -> Vec<HardwareViolation> {
@@ -1801,35 +2002,50 @@ impl MachineShapes {
         params: &Params,
         near_threshold_mm: f32,
     ) -> MachineReport {
-        self.machine_report_from_trimeshes(&coil_trimeshes(coils, params), near_threshold_mm)
-    }
-
-    /// [`MachineShapes::machine_report`] over caller-supplied envelope meshes, one
-    /// per coil, instead of sweeping every coil at a single [`Params`].
-    ///
-    /// Exists because one `Params` cannot describe a scene holding several designs
-    /// with different hardware contracts: sweeping them all at one section reports
-    /// clearances for metal that is not what the viewer draws. The caller builds
-    /// each coil's envelope from its own design's params and passes the result
-    /// here. Ids must match the coil ids the caller reports against.
-    pub fn machine_report_with_coil_meshes(
-        &self,
-        coil_meshes: &[(String, geom::Mesh)],
-        near_threshold_mm: f32,
-    ) -> MachineReport {
+        let (coil_meshes, degraded) = coil_trimeshes(coils, params);
         self.machine_report_from_trimeshes(
-            &coil_trimeshes_from_meshes(coil_meshes),
+            &coil_meshes,
+            &single_design_keys(coils),
+            degraded,
             near_threshold_mm,
         )
     }
 
+    /// [`MachineShapes::machine_report`] for a multi-design scene: each coil
+    /// arrives with its prebuilt ORIENTED trimesh (cacheable
+    /// across jobs — see [`oriented_coil_trimesh`]) and its [`CoilAuditKey`],
+    /// and coil↔coil pairs are audited only under
+    /// [`CoilAuditKey::pair_audited`]. Coil↔hardware probes are per-coil and
+    /// unaffected by the pair rule.
+    pub fn machine_report_with_audit_coils(
+        &self,
+        coils: &[AuditCoil],
+        near_threshold_mm: f32,
+    ) -> MachineReport {
+        let coil_meshes: Vec<(String, Arc<TriMesh>)> = coils
+            .iter()
+            .map(|c| (c.id.clone(), Arc::clone(&c.trimesh)))
+            .collect();
+        let keys: Vec<CoilAuditKey> = coils.iter().map(|c| c.key).collect();
+        let degraded = coils
+            .iter()
+            .filter(|c| !c.clashing_accessories.is_empty())
+            .map(|c| (c.id.clone(), c.clashing_accessories.clone()))
+            .collect();
+        self.machine_report_from_trimeshes(&coil_meshes, &keys, degraded, near_threshold_mm)
+    }
+
     fn machine_report_from_trimeshes(
         &self,
-        coil_meshes: &[(String, TriMesh)],
+        coil_meshes: &[(String, Arc<TriMesh>)],
+        keys: &[CoilAuditKey],
+        degraded: DegradedCoils,
         near_threshold_mm: f32,
     ) -> MachineReport {
         let interference = interference_from_trimeshes(
             coil_meshes,
+            keys,
+            degraded,
             &self.targets[self.vessel].trimesh,
             &self.targets[self.shell].trimesh,
         );
@@ -1903,6 +2119,7 @@ pub fn hardware_contacts(
         .collect();
 
     coil_trimeshes(coils, params)
+        .0
         .into_iter()
         .map(|(coil, tm)| {
             let touching = targets

@@ -74,7 +74,7 @@ mod hardware_example_support;
 
 use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
 use hbt_clearance_core::{
-    coil_pair_contacts, decode_boozer_surface_json, decode_umbilic_coil_txt,
+    coil_pair_contacts_with_degraded, decode_boozer_surface_json, decode_umbilic_coil_txt,
     shell_outboard_segments, translated_fused_mesh, Coil, CoilFamily, CoilPairSeverity, CoilSet,
     Frame, HardwareGroup, HardwareSeverity, HardwareViolation, MachineShapes, PairContact, Params,
     Point, SignedClearance,
@@ -613,7 +613,15 @@ impl Scene {
     }
 
     fn pairs(&self, deg: f64) -> Vec<PairContact> {
-        coil_pair_contacts(&self.coil_set(deg), &self.params)
+        let (contacts, degraded) =
+            coil_pair_contacts_with_degraded(&self.coil_set(deg), &self.params);
+        for (coil, clash) in &degraded {
+            eprintln!(
+                "WARNING {coil}: accessories replayed into the conductor {clash:?}; \
+                 audited conductor-only (clamp bodies excluded from gaps)"
+            );
+        }
+        contacts
     }
 
     /// Per-umbilic-coil static hardware violations at clocking `deg`, or `None`
