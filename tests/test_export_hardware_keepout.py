@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import math
 import sys
 import unittest
@@ -95,6 +97,40 @@ class HardwareKeepoutExporterContractTests(unittest.TestCase):
             exporter.validate_group_completeness(groups[:-1])
         with self.assertRaisesRegex(ValueError, "canonical order"):
             exporter.validate_group_completeness(list(reversed(groups)))
+
+    def test_committed_keepout_header_matches_exporter_contract(self) -> None:
+        keepout_path = VIEWER_ROOT / "tools" / "hardware_keepout.json"
+        keepout = json.loads(keepout_path.read_text())
+        expected_margin_mm = exporter.DEFAULT_SAFETY_MARGIN_MM
+        self.assertAlmostEqual(
+            keepout["recommended_min_distance_m"],
+            exporter.recommended_min_distance_m(expected_margin_mm),
+            places=15,
+        )
+        self.assertEqual(
+            set(keepout["min_distance_derivation"]),
+            {
+                "type_kk_centerline_support_kind",
+                "type_kk_centerline_support_m",
+                "safety_margin_mm",
+                "safety_margin_m",
+                "formula",
+            },
+        )
+        self.assertEqual(
+            keepout["provenance"]["hardware_contract"]["sha256"],
+            exporter.hardware_contract_provenance()["sha256"],
+        )
+        self.assertEqual(
+            keepout["provenance"]["glb_sha256"],
+            hashlib.sha256(exporter.GLB.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(keepout["spacing_m"], 0.006)
+        self.assertEqual(keepout["sampling_seed"], exporter.SEED)
+        self.assertEqual(
+            tuple(str(group["label"]) for group in keepout["groups"]),
+            tuple(exporter.GROUPS),
+        )
 
 
 if __name__ == "__main__":
