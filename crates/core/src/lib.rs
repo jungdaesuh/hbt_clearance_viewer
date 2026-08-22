@@ -38,13 +38,14 @@ pub use geom::{
 };
 pub use hardware_targets::HardwareGroup;
 pub use interference::{
-    cad_surface_deviation, coil_pair_contacts, hardware_contacts, hardware_violations,
+    cad_surface_deviation, coil_pair_contacts, hardware_clearances,
+    hardware_clearances_with_coil_meshes, hardware_contacts, hardware_violations,
     hardware_violations_with_coil_meshes, hardware_violations_with_threshold, interference,
     trimesh_from_mesh, CadCoilDeviation, CadDeviationError, CadDeviationReport, CoilPairSeverity,
     Contact, ContactRegion, DeviationWitness, HardwareContact, HardwareSeverity, HardwareTarget,
     HardwareTargetContact, HardwareViolation, InterferenceReport, MachineReport, MachineShapes,
-    MachineShapesError, MeshToTriMeshError, PairContact, StructureContact, Witness,
-    COIL_COIL_NEAR_MISS_MM, HARDWARE_NEAR_MISS_MM,
+    MachineShapesError, MeshToTriMeshError, PairContact, SignedClearance, StructureContact,
+    Witness, COIL_COIL_NEAR_MISS_MM, HARDWARE_NEAR_MISS_MM,
 };
 pub use params::Params;
 pub use render_artifact::{

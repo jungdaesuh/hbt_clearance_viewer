@@ -270,7 +270,7 @@ pub struct HardwareTargetContact {
     pub target_label: String,
     pub contact: Contact,
     pub severity: HardwareSeverity,
-    /// Marker witness for visual callouts. For disjoint near misses this is the
+    /// Marker witness for visual callouts. For disjoint pairs this is the
     /// closest-points witness; for hits it is anchored at the deepest region's
     /// representative (or, if no region was confirmed, a bounded coil-surface
     /// projection marker near the intersecting region).
@@ -279,7 +279,7 @@ pub struct HardwareTargetContact {
     /// crossing this target (a thin-wall pass yields one region; the entry and
     /// exit faces of a wall thicker than the coil tessellation's axial spacing
     /// may resolve separately — see the module docs); always empty for near
-    /// misses.
+    /// misses and clear pairs.
     pub regions: Vec<ContactRegion>,
     /// Whether the target is a convex polyhedron ([`is_convex`], computed once at
     /// build). Always `false` for an open/non-watertight target, since convexity is
@@ -287,6 +287,30 @@ pub struct HardwareTargetContact {
     /// distinguishes an exact figure from a lower bound — see
     /// [`Self::depth_is_lower_bound`].
     pub target_convex: bool,
+}
+
+/// Honest signed surface clearance for one coil↔hardware pair.
+///
+/// Positive values are exact disjoint-surface separations. Negative values are
+/// emitted only when the overlap depth is exact. An overlap whose depth is
+/// unavailable or merely a lower bound stays explicitly unresolved instead of
+/// being collapsed to the misleading value `-0.0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SignedClearance {
+    ExactSeparation(f32),
+    ExactPenetration(f32),
+    PenetrationDepthUnavailable,
+    PenetrationDepthLowerBoundOnly(f32),
+}
+
+impl SignedClearance {
+    /// Exact signed clearance in millimetres, when the geometry supports one.
+    pub fn exact_mm(self) -> Option<f32> {
+        match self {
+            Self::ExactSeparation(gap_mm) | Self::ExactPenetration(gap_mm) => Some(gap_mm),
+            Self::PenetrationDepthUnavailable | Self::PenetrationDepthLowerBoundOnly(_) => None,
+        }
+    }
 }
 
 impl HardwareTargetContact {
@@ -318,16 +342,31 @@ impl HardwareTargetContact {
     pub fn depth_is_lower_bound(&self) -> bool {
         self.deepest_mm().is_some() && !self.target_convex
     }
+
+    /// Signed-clearance contract for this exact pair (`+gap`, `-depth`).
+    pub fn signed_clearance(&self) -> SignedClearance {
+        if !self.contact.overlapping {
+            return SignedClearance::ExactSeparation(self.contact.gap_mm);
+        }
+        match self.deepest_mm() {
+            None => SignedClearance::PenetrationDepthUnavailable,
+            Some(depth_mm) if self.depth_is_lower_bound() => {
+                SignedClearance::PenetrationDepthLowerBoundOnly(depth_mm)
+            }
+            Some(depth_mm) => SignedClearance::ExactPenetration(-depth_mm),
+        }
+    }
 }
 
 /// Rich per-coil hardware result used by the viewer panel, hit-region markers,
-/// hardware tinting, and the legacy boolean reporter.
+/// hardware tinting, and exact offline reporters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HardwareViolation {
     /// Scene coil id (matches the coil id the app renders and tags).
     pub coil: String,
-    /// Hardware targets that are either overlapping or below the near-miss
-    /// threshold. Empty means the coil is clear.
+    /// Target records selected by the producing API. [`hardware_violations`]
+    /// retains hit/near targets only; [`hardware_clearances`] retains every
+    /// target, including clear pairs beyond the diagnostic band.
     pub targets: Vec<HardwareTargetContact>,
 }
 
@@ -364,7 +403,7 @@ impl HardwareViolation {
             .collect()
     }
 
-    /// Smallest target gap in mm, if this coil has any hit/near target record.
+    /// Smallest retained target gap in mm, if this record has any targets.
     pub fn worst_gap_mm(&self) -> Option<f32> {
         self.targets
             .iter()
@@ -1012,29 +1051,63 @@ pub fn hardware_violations_with_coil_meshes(
     )
 }
 
+/// Exact coil↔hardware surface records for every pair, including pairs beyond
+/// the 5 mm diagnostic band. This is the measurement API for reporters; viewer
+/// callers that want only hit/near records should keep using
+/// [`hardware_violations`].
+pub fn hardware_clearances(
+    coils: &CoilSet,
+    params: &Params,
+    hardware: &[HardwareTarget],
+) -> Vec<HardwareViolation> {
+    hardware_clearances_from_trimeshes(coil_trimeshes(coils, params), hardware)
+}
+
+/// Exact all-pair variant of [`hardware_clearances`] for caller-supplied coil
+/// envelope meshes in the shared physical metre frame.
+pub fn hardware_clearances_with_coil_meshes(
+    coil_meshes: &[(String, geom::Mesh)],
+    hardware: &[HardwareTarget],
+) -> Vec<HardwareViolation> {
+    hardware_clearances_from_trimeshes(coil_trimeshes_from_meshes(coil_meshes), hardware)
+}
+
+fn hardware_clearances_from_trimeshes(
+    coil_meshes: Vec<(String, TriMesh)>,
+    hardware: &[HardwareTarget],
+) -> Vec<HardwareViolation> {
+    let targets = target_shapes(hardware);
+    let probes: Vec<[usize; 2]> = (0..coil_meshes.len())
+        .flat_map(|coil_index| {
+            (0..targets.len()).map(move |target_index| [coil_index, target_index])
+        })
+        .collect();
+    let contacts = par_map(&probes, |&[coil_index, target_index]| {
+        let coil_mesh = &coil_meshes[coil_index].1;
+        hardware_target_clearance(
+            &targets[target_index],
+            contact_between(coil_mesh, &targets[target_index].trimesh),
+            coil_mesh,
+            HARDWARE_NEAR_MISS_MM,
+        )
+    });
+
+    let mut contacts = contacts.into_iter();
+    coil_meshes
+        .into_iter()
+        .map(|(coil, _)| HardwareViolation {
+            coil,
+            targets: contacts.by_ref().take(targets.len()).collect(),
+        })
+        .collect()
+}
+
 fn hardware_violations_from_trimeshes(
     coil_meshes: Vec<(String, TriMesh)>,
     hardware: &[HardwareTarget],
     near_threshold_mm: f32,
 ) -> Vec<HardwareViolation> {
-    let targets: Vec<TargetShape> = hardware
-        .iter()
-        .map(|target| {
-            let trimesh = oriented_target_trimesh(&target.mesh)
-                .unwrap_or_else(|e| panic!("hardware TriMesh for '{}': {e:?}", target.label));
-            let watertight = is_closed_manifold(&trimesh);
-            let depth_policy = depth_policy_for_target(&target.key, watertight);
-            let convex = watertight && is_convex(&trimesh);
-            TargetShape {
-                key: target.key.clone(),
-                label: target.label.clone(),
-                trimesh,
-                depth_policy,
-                convex,
-            }
-        })
-        .collect();
-
+    let targets = target_shapes(hardware);
     // Flat (coil, target) probe list in coil-major target order, queried
     // concurrently at the near-miss margin: a `Disjoint` beyond it is exactly
     // the "clear, drop it" verdict the threshold filter produced before, so the
@@ -1061,6 +1134,26 @@ fn hardware_violations_from_trimeshes(
         .collect()
 }
 
+fn target_shapes(hardware: &[HardwareTarget]) -> Vec<TargetShape> {
+    hardware
+        .iter()
+        .map(|target| {
+            let trimesh = oriented_target_trimesh(&target.mesh)
+                .unwrap_or_else(|e| panic!("hardware TriMesh for '{}': {e:?}", target.label));
+            let watertight = is_closed_manifold(&trimesh);
+            let depth_policy = depth_policy_for_target(&target.key, watertight);
+            let convex = watertight && is_convex(&trimesh);
+            TargetShape {
+                key: target.key.clone(),
+                label: target.label.clone(),
+                trimesh,
+                depth_policy,
+                convex,
+            }
+        })
+        .collect()
+}
+
 /// Classify one coil↔target [`Contact`] into a [`HardwareTargetContact`], or
 /// `None` when the pair is disjoint beyond `near_threshold_mm` (clear). Shared
 /// by the threshold-margin probe path and [`MachineShapes::machine_report`]'s
@@ -1072,11 +1165,6 @@ fn hardware_target_contact(
     coil_tm: &TriMesh,
     near_threshold_mm: f32,
 ) -> Option<HardwareTargetContact> {
-    let target_key = target.key.as_str();
-    let target_label = target.label.as_str();
-    let hw = &target.trimesh;
-    let depth_policy = target.depth_policy;
-    let hw_convex = target.convex;
     // The near band is half-open `[0, near_threshold_mm)`: a gap *at* the
     // threshold is Clear. This matches `surface_contact`'s BVH margin, which
     // admits pairs with `aabb_gap < margin` (exclusive) — so without `>=` a
@@ -1086,8 +1174,23 @@ fn hardware_target_contact(
     if !contact.overlapping && contact.gap_mm >= near_threshold_mm {
         return None;
     }
+    Some(hardware_target_clearance(
+        target,
+        contact,
+        coil_tm,
+        near_threshold_mm,
+    ))
+}
+
+fn hardware_target_clearance(
+    target: &TargetShape,
+    contact: Contact,
+    coil_tm: &TriMesh,
+    near_threshold_mm: f32,
+) -> HardwareTargetContact {
+    let hw = &target.trimesh;
     let regions = if contact.overlapping {
-        contact_regions(coil_tm, hw, depth_policy)
+        contact_regions(coil_tm, hw, target.depth_policy)
     } else {
         Vec::new()
     };
@@ -1113,19 +1216,21 @@ fn hardware_target_contact(
                 .to_array(),
         })
         .or_else(|| contact_marker(coil_tm, hw, contact));
-    Some(HardwareTargetContact {
-        target_key: target_key.to_string(),
-        target_label: target_label.to_string(),
+    HardwareTargetContact {
+        target_key: target.key.clone(),
+        target_label: target.label.clone(),
         contact,
         severity: if contact.overlapping {
             HardwareSeverity::Hit
-        } else {
+        } else if contact.gap_mm < near_threshold_mm {
             HardwareSeverity::Near
+        } else {
+            HardwareSeverity::Clear
         },
         marker,
         regions,
-        target_convex: hw_convex,
-    })
+        target_convex: target.convex,
+    }
 }
 
 /// Connected coil-surface overlap regions for one intersecting coil↔target

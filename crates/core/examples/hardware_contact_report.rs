@@ -24,9 +24,15 @@
 //!    "near_threshold_mm":5.0,
 //!    "hardware_groups":["vessel","shells",...],
 //!    "vessel_shell_included":true,
+//!    "signed_gap_contract":"+separation; -exact penetration; null otherwise",
+//!    "minimum_signed_gap_by_group":[{"key":"vessel",
+//!      "signed_gap_mm":12.3,"status":"EXACT_SEPARATION","reason":null,
+//!      "binding_coil":"banana_004"}],
 //!    "contacts":[{"coil":"<id>","severity":"hit","worst_gap_mm":0.0,
 //!      "targets":[{"key":"vessel","label":"Vacuum vessel","gap_mm":0.0,
-//!      "overlapping":true,"severity":"hit"}]}]}
+//!      "overlapping":true,"severity":"hit","signed_gap_mm":null,
+//!      "signed_gap_status":"PENETRATION_NOT_EXACT",
+//!      "signed_gap_reason":"penetration_depth_lower_bound_only"}]}]}
 //!
 //! Exit code: 0 whether or not there are hits (gate logic lives in Python). Only
 //! a load/processing error exits nonzero, with the message on stderr.
@@ -35,8 +41,9 @@ mod hardware_example_support;
 
 use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
 use hbt_clearance_core::{
-    hardware_violations, hardware_violations_with_coil_meshes, parse_boozer_render_artifact,
+    hardware_clearances, hardware_clearances_with_coil_meshes, parse_boozer_render_artifact,
     u_channel_from_params_framed, u_channel_inboard_relief_from_params_framed, HardwareSeverity,
+    HardwareTarget, HardwareTargetContact, HardwareViolation, SignedClearance,
     HARDWARE_NEAR_MISS_MM,
 };
 use serde_json::json;
@@ -124,8 +131,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
 
-        let contacts =
-            hardware_violations_with_coil_meshes(&coil_meshes, &hardware, HARDWARE_NEAR_MISS_MM);
+        let contacts = hardware_clearances_with_coil_meshes(&coil_meshes, &hardware);
         let probe_payload = json!({
             "coil_selector": probe.coil,
             "applied_coils": applied_coils,
@@ -139,7 +145,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
         (contacts, Some(probe_payload))
     } else {
-        (hardware_violations(&coils, &params, &hardware), None)
+        (hardware_clearances(&coils, &params, &hardware), None)
     };
     let hits: Vec<&_> = contacts.iter().filter(|c| c.overlapping()).collect();
     let hardware_groups: Vec<&str> = hardware.iter().map(|target| target.key.as_str()).collect();
@@ -158,6 +164,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "hardware_glb_sha256": hardware_glb_sha256,
         "hardware_groups": hardware_groups,
         "vessel_shell_included": vessel_shell_included,
+        "signed_gap_contract_version": 1,
+        "signed_gap_contract": "+ exact separation; - exact penetration; null when penetration is unavailable or only bounded",
+        "minimum_signed_gap_by_group": minimum_signed_gap_by_group(&contacts, &hardware),
         "total_coils": contacts.len(),
         "hits": hits.len(),
         "contacts": contacts
@@ -166,18 +175,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map(|c| json!({
                 "coil": &c.coil,
                 "severity": severity_name(c.severity()),
-                "worst_gap_mm": c.worst_gap_mm(),
-                "targets": c.targets.iter().map(|target| json!({
-                    "key": &target.target_key,
-                    "label": &target.target_label,
-                    "severity": severity_name(target.severity()),
-                    "gap_mm": target.contact.gap_mm,
-                    "overlapping": target.contact.overlapping,
-                    "marker": target.marker.map(|marker| json!({
-                        "coil_surface_m": marker.on_a,
-                        "hardware_surface_m": marker.on_b,
-                    })),
-                })).collect::<Vec<_>>()
+                "worst_gap_mm": c.targets.iter()
+                    .filter(|target| target.severity() != HardwareSeverity::Clear)
+                    .map(|target| target.contact.gap_mm)
+                    .reduce(f32::min),
+                "targets": c.targets.iter()
+                    .filter(|target| target.severity() != HardwareSeverity::Clear)
+                    .map(target_json)
+                    .collect::<Vec<_>>()
             }))
             .collect::<Vec<_>>(),
     });
@@ -192,6 +197,147 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("{report}");
     Ok(())
+}
+
+fn target_json(target: &HardwareTargetContact) -> serde_json::Value {
+    let (signed_gap_mm, signed_gap_status, signed_gap_reason, depth_lower_bound_mm) =
+        signed_fields(target.signed_clearance());
+    json!({
+        "key": &target.target_key,
+        "label": &target.target_label,
+        "severity": severity_name(target.severity()),
+        "gap_mm": target.contact.gap_mm,
+        "overlapping": target.contact.overlapping,
+        "signed_gap_mm": signed_gap_mm,
+        "signed_gap_status": signed_gap_status,
+        "signed_gap_reason": signed_gap_reason,
+        "penetration_depth_lower_bound_mm": depth_lower_bound_mm,
+        "marker": target.marker.map(|marker| json!({
+            "coil_surface_m": marker.on_a,
+            "hardware_surface_m": marker.on_b,
+        })),
+    })
+}
+
+fn signed_fields(
+    signed: SignedClearance,
+) -> (Option<f32>, &'static str, Option<&'static str>, Option<f32>) {
+    match signed {
+        SignedClearance::ExactSeparation(gap_mm) => (Some(gap_mm), "EXACT_SEPARATION", None, None),
+        SignedClearance::ExactPenetration(signed_mm) => {
+            (Some(signed_mm), "EXACT_PENETRATION", None, None)
+        }
+        SignedClearance::PenetrationDepthUnavailable => (
+            None,
+            "PENETRATION_NOT_EXACT",
+            Some("penetration_depth_unavailable"),
+            None,
+        ),
+        SignedClearance::PenetrationDepthLowerBoundOnly(depth_mm) => (
+            None,
+            "PENETRATION_NOT_EXACT",
+            Some("penetration_depth_lower_bound_only"),
+            Some(depth_mm),
+        ),
+    }
+}
+
+fn minimum_signed_gap_by_group(
+    contacts: &[HardwareViolation],
+    hardware: &[HardwareTarget],
+) -> Vec<serde_json::Value> {
+    hardware
+        .iter()
+        .map(|hardware_target| {
+            let group_contacts = contacts.iter().filter_map(|coil| {
+                coil.targets
+                    .iter()
+                    .find(|target| target.target_key == hardware_target.key)
+                    .map(|target| (coil.coil.as_str(), target))
+            });
+            let collected = group_contacts.collect::<Vec<_>>();
+            let overlaps = collected
+                .iter()
+                .copied()
+                .filter(|(_, target)| target.contact.overlapping)
+                .collect::<Vec<_>>();
+
+            if overlaps.is_empty() {
+                return match collected
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| a.1.contact.gap_mm.total_cmp(&b.1.contact.gap_mm))
+                {
+                    Some((coil, target)) => json!({
+                        "key": &hardware_target.key,
+                        "signed_gap_mm": target.contact.gap_mm,
+                        "status": "EXACT_SEPARATION",
+                        "reason": null,
+                        "binding_coil": coil,
+                        "penetration_depth_lower_bound_mm": null,
+                    }),
+                    None => json!({
+                        "key": &hardware_target.key,
+                        "signed_gap_mm": null,
+                        "status": "NOT_MEASURED",
+                        "reason": "no_coils",
+                        "binding_coil": null,
+                        "penetration_depth_lower_bound_mm": null,
+                    }),
+                };
+            }
+
+            let has_unavailable_depth = overlaps.iter().any(|(_, target)| {
+                target.signed_clearance() == SignedClearance::PenetrationDepthUnavailable
+            });
+            let lower_bound_mm = overlaps
+                .iter()
+                .filter_map(|(_, target)| match target.signed_clearance() {
+                    SignedClearance::PenetrationDepthLowerBoundOnly(depth_mm) => Some(depth_mm),
+                    SignedClearance::ExactSeparation(_)
+                    | SignedClearance::ExactPenetration(_)
+                    | SignedClearance::PenetrationDepthUnavailable => None,
+                })
+                .reduce(f32::max);
+            if has_unavailable_depth || lower_bound_mm.is_some() {
+                return json!({
+                    "key": &hardware_target.key,
+                    "signed_gap_mm": null,
+                    "status": "PENETRATION_NOT_EXACT",
+                    "reason": if has_unavailable_depth {
+                        "penetration_depth_unavailable"
+                    } else {
+                        "penetration_depth_lower_bound_only"
+                    },
+                    "binding_coil": null,
+                    "penetration_depth_lower_bound_mm": if has_unavailable_depth {
+                        None
+                    } else {
+                        lower_bound_mm
+                    },
+                });
+            }
+
+            let (coil, signed_mm) = overlaps
+                .iter()
+                .filter_map(|(coil, target)| {
+                    target
+                        .signed_clearance()
+                        .exact_mm()
+                        .map(|value| (*coil, value))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("overlap with exact depths has a signed value");
+            json!({
+                "key": &hardware_target.key,
+                "signed_gap_mm": signed_mm,
+                "status": "EXACT_PENETRATION",
+                "reason": null,
+                "binding_coil": coil,
+                "penetration_depth_lower_bound_mm": null,
+            })
+        })
+        .collect()
 }
 
 fn parse_cli(args: Vec<String>) -> Result<Cli, String> {

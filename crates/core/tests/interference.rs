@@ -271,9 +271,10 @@ mod parry_probe {
 /// away does not) without an external GLB.
 mod hardware_contact_probe {
     use hbt_clearance_core::{
-        hardware_contacts, hardware_violations, hardware_violations_with_coil_meshes,
-        hardware_violations_with_threshold, u_channel_from_params, Coil, CoilSet, HardwareSeverity,
-        HardwareTarget, Params, HARDWARE_NEAR_MISS_MM,
+        hardware_clearances_with_coil_meshes, hardware_contacts, hardware_violations,
+        hardware_violations_with_coil_meshes, hardware_violations_with_threshold,
+        u_channel_from_params, Coil, CoilSet, HardwareSeverity, HardwareTarget, Params,
+        SignedClearance, HARDWARE_NEAR_MISS_MM,
     };
 
     use super::cube;
@@ -421,6 +422,18 @@ mod hardware_contact_probe {
         assert!(!coil.overlapping());
         assert_eq!(coil.worst_gap_mm(), None);
         assert!(coil.touching_labels().is_empty());
+
+        let exact_report = hardware_clearances_with_coil_meshes(&clear, &target);
+        let exact_target = &exact_report[0].targets[0];
+        assert_eq!(exact_target.severity(), HardwareSeverity::Clear);
+        assert!(
+            (exact_target.contact.gap_mm - 6.0).abs() < 0.05,
+            "the all-pair API must retain the exact 6 mm gap beyond the reporting band"
+        );
+        assert!(matches!(
+            exact_target.signed_clearance(),
+            SignedClearance::ExactSeparation(gap_mm) if (gap_mm - 6.0).abs() < 0.05
+        ));
     }
 
     #[test]
@@ -475,7 +488,7 @@ mod hardware_contact_probe {
 mod contact_region_probe {
     use hbt_clearance_core::{
         hardware_violations_with_coil_meshes, hardware_violations_with_threshold, tube, Coil,
-        CoilSet, HardwareGroup, HardwareSeverity, HardwareTarget, Mesh, Params,
+        CoilSet, HardwareGroup, HardwareSeverity, HardwareTarget, Mesh, Params, SignedClearance,
     };
 
     use super::{cube, cuboid};
@@ -614,6 +627,11 @@ mod contact_region_probe {
             "expected ~3 mm penetration, got {depth} mm"
         );
         assert_eq!(Some(depth), record.regions[0].deepest_mm);
+        assert!(matches!(
+            record.signed_clearance(),
+            SignedClearance::ExactPenetration(signed_mm)
+                if (signed_mm + 3.0).abs() < 0.05
+        ));
     }
 
     /// Near misses never carry regions — region extraction is hit-only.
@@ -643,6 +661,10 @@ mod contact_region_probe {
             record.regions
         );
         assert_eq!(record.deepest_mm(), None);
+        assert!(matches!(
+            record.signed_clearance(),
+            SignedClearance::ExactSeparation(gap_mm) if gap_mm > 0.0
+        ));
     }
 
     /// Penetration depth is claimed only for closed-manifold targets. A ring
@@ -676,6 +698,10 @@ mod contact_region_probe {
             record.regions
         );
         assert_eq!(record.deepest_mm(), None);
+        assert_eq!(
+            record.signed_clearance(),
+            SignedClearance::PenetrationDepthUnavailable
+        );
 
         // CLOSED plate of the same span (10 mm box) reports a real depth.
         let closed_plate = cuboid([-1.0, -0.2, -0.005], [2.0, 0.4, 0.01]);
@@ -730,6 +756,11 @@ mod contact_region_probe {
             record.depth_is_lower_bound(),
             "non-watertight vessel depth must be qualified as a lower bound"
         );
+        assert!(matches!(
+            record.signed_clearance(),
+            SignedClearance::PenetrationDepthLowerBoundOnly(lower_bound_mm)
+                if (lower_bound_mm - 3.0).abs() < 0.05
+        ));
     }
 
     /// The vessel exception is capped: target-keying the synthetic open-sheet
