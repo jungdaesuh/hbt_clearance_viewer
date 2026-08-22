@@ -67,6 +67,7 @@ use parry3d::partitioning::BvhNode;
 use parry3d::query::{PointQuery, PointQueryWithLocation};
 use parry3d::shape::{TriMesh, TriMeshBuilderError, TriMeshFlags, Triangle};
 use std::cell::Cell;
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -163,6 +164,21 @@ impl PairContact {
     /// nothing to qualify.
     pub fn depth_is_lower_bound(&self) -> bool {
         self.deepest_mm().is_some()
+    }
+
+    /// Signed-clearance contract for this coil↔coil pair (`+gap`, never fake `-0.0`).
+    ///
+    /// Disjoint pairs are exact separations. A present coil↔coil depth is always a
+    /// lower bound ([`Self::depth_is_lower_bound`]); a hit with no depth stays
+    /// unresolved instead of collapsing to `-0.0`.
+    pub fn signed_clearance(&self) -> SignedClearance {
+        if !self.contact.overlapping {
+            return SignedClearance::ExactSeparation(self.contact.gap_mm);
+        }
+        match self.deepest_mm() {
+            None => SignedClearance::PenetrationDepthUnavailable,
+            Some(depth_mm) => SignedClearance::PenetrationDepthLowerBoundOnly(depth_mm),
+        }
     }
 }
 
@@ -310,6 +326,69 @@ impl SignedClearance {
             Self::ExactSeparation(gap_mm) | Self::ExactPenetration(gap_mm) => Some(gap_mm),
             Self::PenetrationDepthUnavailable | Self::PenetrationDepthLowerBoundOnly(_) => None,
         }
+    }
+
+    /// Exact signed millimetres meet `threshold_mm`; unresolved or lower-bound-only
+    /// penetration never does.
+    pub fn meets_threshold(self, threshold_mm: f32) -> bool {
+        self.exact_mm()
+            .is_some_and(|value_mm| value_mm >= threshold_mm)
+    }
+
+    /// Status token for reporters/CSV. Each variant has its own name; inexact
+    /// penetration is not collapsed.
+    pub fn status_name(self) -> &'static str {
+        match self {
+            Self::ExactSeparation(_) => "EXACT_SEPARATION",
+            Self::ExactPenetration(_) => "EXACT_PENETRATION",
+            Self::PenetrationDepthUnavailable => "PENETRATION_DEPTH_UNAVAILABLE",
+            Self::PenetrationDepthLowerBoundOnly(_) => "PENETRATION_DEPTH_LOWER_BOUND_ONLY",
+        }
+    }
+
+    /// Fail-closed minimum: inexact penetration poisons any exact separation, so a
+    /// mixed set cannot look like a clear gap. Mixing a lower bound with an exact
+    /// penetration keeps a lower bound at the worse (larger) depth.
+    pub fn min_fail_closed(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::PenetrationDepthUnavailable, _) | (_, Self::PenetrationDepthUnavailable) => {
+                Self::PenetrationDepthUnavailable
+            }
+            (Self::PenetrationDepthLowerBoundOnly(a), Self::PenetrationDepthLowerBoundOnly(b)) => {
+                Self::PenetrationDepthLowerBoundOnly(a.max(b))
+            }
+            (Self::PenetrationDepthLowerBoundOnly(bound_mm), Self::ExactPenetration(signed_mm))
+            | (Self::ExactPenetration(signed_mm), Self::PenetrationDepthLowerBoundOnly(bound_mm)) => {
+                Self::PenetrationDepthLowerBoundOnly(bound_mm.max(-signed_mm))
+            }
+            (Self::PenetrationDepthLowerBoundOnly(bound_mm), Self::ExactSeparation(_))
+            | (Self::ExactSeparation(_), Self::PenetrationDepthLowerBoundOnly(bound_mm)) => {
+                Self::PenetrationDepthLowerBoundOnly(bound_mm)
+            }
+            (Self::ExactSeparation(a), Self::ExactSeparation(b)) => Self::ExactSeparation(a.min(b)),
+            (Self::ExactPenetration(a), Self::ExactPenetration(b)) => {
+                Self::ExactPenetration(a.min(b))
+            }
+            (Self::ExactSeparation(_), pen @ Self::ExactPenetration(_))
+            | (pen @ Self::ExactPenetration(_), Self::ExactSeparation(_)) => pen,
+        }
+    }
+
+    /// Total order for ranking: larger is safer. Exact separations outrank every
+    /// overlap. Exact penetrations and lower-bound depths share a class ordered by
+    /// signed millimetres; unavailable depth ranks last.
+    pub fn safer_cmp(self, other: Self) -> CmpOrdering {
+        fn rank(value: SignedClearance) -> (u8, f32) {
+            match value {
+                SignedClearance::ExactSeparation(gap_mm) => (3, gap_mm),
+                SignedClearance::ExactPenetration(signed_mm) => (2, signed_mm),
+                SignedClearance::PenetrationDepthLowerBoundOnly(depth_mm) => (2, -depth_mm),
+                SignedClearance::PenetrationDepthUnavailable => (0, f32::NEG_INFINITY),
+            }
+        }
+        let (class_a, key_a) = rank(self);
+        let (class_b, key_b) = rank(other);
+        class_a.cmp(&class_b).then_with(|| key_a.total_cmp(&key_b))
     }
 }
 

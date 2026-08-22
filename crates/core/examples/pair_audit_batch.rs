@@ -18,13 +18,17 @@
 //! matching the core engine. Angles are degrees.
 //!
 //! ## Verdicts (mirror `CoilPairSeverity` / `HardwareSeverity`)
-//! - `hit`   — envelopes intersect; `gap_mm = 0`, `depth_mm` is the penetration
-//!             (a lower bound — non-convex swept solids, see `PairContact::deepest_mm`).
-//! - `near`  — disjoint but within 5 mm; `gap_mm` is the surface gap.
+//! - `hit` — envelopes intersect; `gap_mm = 0`, `depth_mm` is the penetration
+//!   (a lower bound — non-convex swept solids, see `PairContact::deepest_mm`).
+//! - `near` — disjoint but within 5 mm; `gap_mm` is the surface gap.
 //! - `clear` — disjoint beyond 5 mm.
-//! `signed_clearance_mm` folds the two into one comparable scalar: `+gap` when
-//! disjoint, `-depth` when overlapping. Larger is safer; a config "clears" when the
-//! min cross-family `signed_clearance_mm` is `>= 0` (and `>= 2` for a 2 mm margin).
+//!
+//! `signed_clearance_mm` is `+gap` for an exact separation, `-depth` for an exact
+//! penetration, and `-depth` (diagnostic) for a lower-bound-only hit. A hit whose
+//! depth is unavailable leaves that field empty instead of writing `-0.0`.
+//! `signed_clearance_status` names the variant. A config "clears" only when every
+//! cross-family pair has an *exact* signed millimetre meeting the threshold
+//! (`>= 0`, or `>= 2` for a 2 mm margin). Inexact hits never satisfy that gate.
 //!
 //! ## CLI
 //!   pair_audit_batch <bananas.boozer.json> <umbilic1.txt> <umbilic2.txt>
@@ -69,8 +73,9 @@ use hbt_clearance_core::{
     coil_pair_contacts, decode_boozer_surface_json, decode_umbilic_coil_txt,
     shell_outboard_segments, translated_fused_mesh, Coil, CoilFamily, CoilPairSeverity, CoilSet,
     Frame, HardwareGroup, HardwareSeverity, HardwareViolation, MachineShapes, PairContact, Params,
-    Point,
+    Point, SignedClearance,
 };
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -392,22 +397,64 @@ fn pair_moves(a_umbilic: bool, b_umbilic: bool) -> bool {
     a_umbilic || b_umbilic
 }
 
-/// `+gap` when disjoint, `-depth` when overlapping — one comparable scalar where
-/// larger is safer and the zero crossing is first contact.
-fn pair_signed_clearance_mm(pair: &PairContact) -> f32 {
-    if pair.contact.overlapping {
-        -pair.deepest_mm().unwrap_or(0.0)
-    } else {
-        pair.contact.gap_mm
+/// A missing aggregate (no pairs / no matching targets) is treated as clear.
+fn clearance_meets(min_signed: Option<SignedClearance>, threshold_mm: f32) -> bool {
+    min_signed
+        .map(|signed| signed.meets_threshold(threshold_mm))
+        .unwrap_or(true)
+}
+
+fn strictly_positive_exact(min_signed: Option<SignedClearance>) -> bool {
+    min_signed
+        .map(|signed| signed.exact_mm().is_some_and(|value_mm| value_mm > 0.0))
+        .unwrap_or(true)
+}
+
+fn safer_option_cmp(left: Option<SignedClearance>, right: Option<SignedClearance>) -> Ordering {
+    match (left, right) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left_signed), Some(right_signed)) => left_signed.safer_cmp(right_signed),
     }
 }
 
-fn static_signed_clearance_mm(target: &hbt_clearance_core::HardwareTargetContact) -> f32 {
-    if target.contact.overlapping {
-        -target.deepest_mm().unwrap_or(0.0)
-    } else {
-        target.contact.gap_mm
+fn format_signed_display(min_signed: Option<SignedClearance>) -> String {
+    match min_signed {
+        None => "n/a".to_string(),
+        Some(
+            SignedClearance::ExactSeparation(value_mm)
+            | SignedClearance::ExactPenetration(value_mm),
+        ) => {
+            format!("{value_mm:.3}")
+        }
+        Some(SignedClearance::PenetrationDepthLowerBoundOnly(depth_mm)) => {
+            format!("{:.3} (lower bound)", -depth_mm)
+        }
+        Some(SignedClearance::PenetrationDepthUnavailable) => "unavailable".to_string(),
     }
+}
+
+fn csv_signed_mm(signed: SignedClearance) -> String {
+    match signed {
+        SignedClearance::ExactSeparation(value_mm)
+        | SignedClearance::ExactPenetration(value_mm) => {
+            format!("{value_mm:.6}")
+        }
+        SignedClearance::PenetrationDepthLowerBoundOnly(depth_mm) => {
+            format!("{:.6}", -depth_mm)
+        }
+        SignedClearance::PenetrationDepthUnavailable => String::new(),
+    }
+}
+
+fn any_cross_clears<'a>(
+    records: impl IntoIterator<Item = &'a AngleRecord>,
+    threshold_mm: f32,
+) -> bool {
+    records
+        .into_iter()
+        .any(|record| clearance_meets(record.cross.min_signed, threshold_mm))
 }
 
 fn pair_verdict(pair: &PairContact) -> &'static str {
@@ -433,18 +480,36 @@ fn family_name(family: CoilFamily) -> &'static str {
     }
 }
 
-/// The cross-family clearance picture at one clocking: the minimum signed
-/// clearance over all banana↔umbilic pairs, plus the hit/near tallies.
+/// The cross-family clearance picture at one clocking: the fail-closed minimum
+/// signed clearance over all banana↔umbilic pairs, plus the hit/near tallies.
 struct CrossSummary {
-    min_signed_mm: f32,
+    min_signed: Option<SignedClearance>,
     min_pair: (String, String),
     hits: usize,
     near: usize,
     total: usize,
 }
 
+fn take_worse(current: &mut Option<SignedClearance>, incoming: SignedClearance) -> bool {
+    match *current {
+        None => {
+            *current = Some(incoming);
+            true
+        }
+        Some(existing) => {
+            let next = existing.min_fail_closed(incoming);
+            if next != existing {
+                *current = Some(next);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 fn cross_summary<F: Fn(&str) -> CoilFamily>(pairs: &[PairContact], family_of: &F) -> CrossSummary {
-    let mut min_signed_mm = f32::INFINITY;
+    let mut min_signed = None;
     let mut min_pair = (String::new(), String::new());
     let (mut hits, mut near, mut total) = (0usize, 0usize, 0usize);
     for pair in pairs {
@@ -457,14 +522,12 @@ fn cross_summary<F: Fn(&str) -> CoilFamily>(pairs: &[PairContact], family_of: &F
             CoilPairSeverity::Near => near += 1,
             CoilPairSeverity::Clear => {}
         }
-        let signed = pair_signed_clearance_mm(pair);
-        if signed < min_signed_mm {
-            min_signed_mm = signed;
+        if take_worse(&mut min_signed, pair.signed_clearance()) {
             min_pair = (pair.a.clone(), pair.b.clone());
         }
     }
     CrossSummary {
-        min_signed_mm,
+        min_signed,
         min_pair,
         hits,
         near,
@@ -472,35 +535,34 @@ fn cross_summary<F: Fn(&str) -> CoilFamily>(pairs: &[PairContact], family_of: &F
     }
 }
 
-/// The umbilic static picture at one clocking: the worst (most negative) signed
+/// The umbilic static picture at one clocking: the fail-closed worst signed
 /// clearance over the two umbilic coils against all static hardware, plus the
 /// worst specifically against the conducting shells.
 struct StaticSummary {
-    min_signed_mm: f32,
+    min_signed: Option<SignedClearance>,
     min_target: String,
-    shell_min_signed_mm: f32,
+    shell_min_signed: Option<SignedClearance>,
 }
 
 fn static_summary(umbilic_hw: &[HardwareViolation]) -> StaticSummary {
-    let mut min_signed_mm = f32::INFINITY;
+    let mut min_signed = None;
     let mut min_target = String::new();
-    let mut shell_min_signed_mm = f32::INFINITY;
+    let mut shell_min_signed = None;
     for violation in umbilic_hw {
         for target in &violation.targets {
-            let signed = static_signed_clearance_mm(target);
-            if signed < min_signed_mm {
-                min_signed_mm = signed;
+            let signed = target.signed_clearance();
+            if take_worse(&mut min_signed, signed) {
                 min_target = format!("{}⇄{}", violation.coil, target.target_key);
             }
-            if target.target_key == SHELL_KEY && signed < shell_min_signed_mm {
-                shell_min_signed_mm = signed;
+            if target.target_key == SHELL_KEY {
+                take_worse(&mut shell_min_signed, signed);
             }
         }
     }
     StaticSummary {
-        min_signed_mm,
+        min_signed,
         min_target,
-        shell_min_signed_mm,
+        shell_min_signed,
     }
 }
 
@@ -737,16 +799,17 @@ fn run_sweep(scene: &Scene, cli: &Cli, sweep: Sweep) -> Result<(), Box<dyn std::
             static_every,
         );
         eprintln!(
-            "  clock {:7.3}°  cross min {:8.3} mm ({} hit/{} near of {})  {}",
+            "  clock {:7.3}°  cross min {} mm ({} hit/{} near of {})  {}",
             deg,
-            record.cross.min_signed_mm,
+            format_signed_display(record.cross.min_signed),
             record.cross.hits,
             record.cross.near,
             record.cross.total,
             match &record.stat {
                 Some(s) => format!(
-                    "umbilic static min {:8.3} mm (shell {:8.3})",
-                    s.min_signed_mm, s.shell_min_signed_mm
+                    "umbilic static min {} mm (shell {})",
+                    format_signed_display(s.min_signed),
+                    format_signed_display(s.shell_min_signed)
                 ),
                 None => String::new(),
             }
@@ -760,7 +823,7 @@ fn run_sweep(scene: &Scene, cli: &Cli, sweep: Sweep) -> Result<(), Box<dyn std::
     if cli.refine {
         if let Some(best) = records
             .iter()
-            .max_by(|a, b| a.cross.min_signed_mm.total_cmp(&b.cross.min_signed_mm))
+            .max_by(|a, b| safer_option_cmp(a.cross.min_signed, b.cross.min_signed))
         {
             let lo = best.deg - 2.0 * sweep.step;
             let hi = best.deg + 2.0 * sweep.step;
@@ -784,7 +847,7 @@ fn run_sweep(scene: &Scene, cli: &Cli, sweep: Sweep) -> Result<(), Box<dyn std::
             }
             refined = fine_records
                 .into_iter()
-                .max_by(|a, b| a.cross.min_signed_mm.total_cmp(&b.cross.min_signed_mm));
+                .max_by(|a, b| safer_option_cmp(a.cross.min_signed, b.cross.min_signed));
         }
     }
 
@@ -878,8 +941,10 @@ fn print_single_report(
         same_hits,
     );
     println!(
-        "min cross-family signed clearance {:.3} mm at {} ⇄ {}",
-        cross.min_signed_mm, cross.min_pair.0, cross.min_pair.1
+        "min cross-family signed clearance {} mm at {} ⇄ {}",
+        format_signed_display(cross.min_signed),
+        cross.min_pair.0,
+        cross.min_pair.1
     );
 
     println!("\n-- cross-family HITS (penetration, mm) --");
@@ -936,9 +1001,9 @@ fn print_single_report(
                 .iter()
                 .map(|t| {
                     format!(
-                        "{}={:.2}[{}]",
+                        "{}={}[{}]",
                         t.target_key,
-                        static_signed_clearance_mm(t),
+                        format_signed_display(Some(t.signed_clearance())),
                         severity_name(t.severity())
                     )
                 })
@@ -947,8 +1012,10 @@ fn print_single_report(
             println!("  {:>6}: {}", violation.coil, cells.join("  "));
         }
         println!(
-            "  worst umbilic static {:.3} mm at {}  |  shell min {:.3} mm",
-            stat.min_signed_mm, stat.min_target, stat.shell_min_signed_mm
+            "  worst umbilic static {} mm at {}  |  shell min {} mm",
+            format_signed_display(stat.min_signed),
+            stat.min_target,
+            format_signed_display(stat.shell_min_signed)
         );
     }
 }
@@ -956,10 +1023,10 @@ fn print_single_report(
 fn print_sweep_report(scene: &Scene, records: &[AngleRecord], refined: Option<&AngleRecord>) {
     let best_coarse = records
         .iter()
-        .max_by(|a, b| a.cross.min_signed_mm.total_cmp(&b.cross.min_signed_mm));
+        .max_by(|a, b| safer_option_cmp(a.cross.min_signed, b.cross.min_signed));
     let worst_coarse = records
         .iter()
-        .min_by(|a, b| a.cross.min_signed_mm.total_cmp(&b.cross.min_signed_mm));
+        .min_by(|a, b| safer_option_cmp(a.cross.min_signed, b.cross.min_signed));
     let best = refined.or(best_coarse);
 
     println!(
@@ -969,40 +1036,42 @@ fn print_sweep_report(scene: &Scene, records: &[AngleRecord], refined: Option<&A
     );
     if let Some(w) = worst_coarse {
         println!(
-            "worst clocking {:.3}°: cross min {:.3} mm ({} hits)",
-            w.deg, w.cross.min_signed_mm, w.cross.hits
+            "worst clocking {:.3}°: cross min {} mm ({} hits)",
+            w.deg,
+            format_signed_display(w.cross.min_signed),
+            w.cross.hits
         );
     }
     if let Some(b) = best {
         println!(
-            "BEST clocking {:.3}°: cross min {:.3} mm ({} hits, {} near of {})",
-            b.deg, b.cross.min_signed_mm, b.cross.hits, b.cross.near, b.cross.total
+            "BEST clocking {:.3}°: cross min {} mm ({} hits, {} near of {})",
+            b.deg,
+            format_signed_display(b.cross.min_signed),
+            b.cross.hits,
+            b.cross.near,
+            b.cross.total
         );
         // Static picture at the best clocking (recompute so it lands exactly there).
         if let Some(statics) = scene.umbilic_statics(b.deg) {
             let stat = static_summary(&statics);
             println!(
-                "  umbilic statics at best: worst {:.3} mm at {}  |  shell min {:.3} mm",
-                stat.min_signed_mm, stat.min_target, stat.shell_min_signed_mm
+                "  umbilic statics at best: worst {} mm at {}  |  shell min {} mm",
+                format_signed_display(stat.min_signed),
+                stat.min_target,
+                format_signed_display(stat.shell_min_signed)
             );
         }
     }
 
     // Headline coexistence verdict: does ANY clocking clear cross-family with a
     // 2 mm margin AND keep the umbilic off the shells?
-    let clears_2mm = records
-        .iter()
-        .chain(refined)
-        .any(|r| r.cross.min_signed_mm >= 2.0);
-    let clears_0mm = records
-        .iter()
-        .chain(refined)
-        .any(|r| r.cross.min_signed_mm >= 0.0);
+    let clears_2mm = any_cross_clears(records.iter().chain(refined), 2.0);
+    let clears_0mm = any_cross_clears(records.iter().chain(refined), 0.0);
     let shell_clear_somewhere = records
         .iter()
         .chain(refined)
         .filter_map(|r| r.stat.as_ref())
-        .any(|s| s.shell_min_signed_mm > 0.0);
+        .any(|s| strictly_positive_exact(s.shell_min_signed));
     println!(
         "\nHEADLINE: any clocking cross-family >=0 mm: {}  |  >=2 mm: {}  |  umbilic⇄shell >0 somewhere (static grid): {}",
         yes_no(clears_0mm),
@@ -1052,6 +1121,68 @@ mod tests {
             "unexpected error: {error}"
         );
     }
+
+    fn angle_record(min_signed: Option<SignedClearance>) -> AngleRecord {
+        AngleRecord {
+            deg: 0.0,
+            cross: CrossSummary {
+                min_signed,
+                min_pair: (String::new(), String::new()),
+                hits: 0,
+                near: 0,
+                total: 1,
+            },
+            stat: None,
+        }
+    }
+
+    #[test]
+    fn headline_rejects_unknown_penetration_that_used_to_pass_as_minus_zero() {
+        let unknown = angle_record(Some(SignedClearance::PenetrationDepthUnavailable));
+        let lower_bound = angle_record(Some(SignedClearance::PenetrationDepthLowerBoundOnly(0.1)));
+        let exact_half = angle_record(Some(SignedClearance::ExactSeparation(0.5)));
+        let empty = angle_record(None);
+
+        assert!(
+            !any_cross_clears([&unknown], 0.0),
+            "the old unwrap_or(0.0) fold made -0.0 >= 0 true"
+        );
+        assert!(!any_cross_clears([&lower_bound], 0.0));
+        assert!(any_cross_clears([&exact_half], 0.0));
+        assert!(!any_cross_clears([&exact_half], 2.0));
+        assert!(
+            any_cross_clears([&empty], 0.0),
+            "no pairs remains a vacuous clear"
+        );
+    }
+
+    #[test]
+    fn csv_keeps_lower_bound_signed_mm_and_omits_unavailable() {
+        assert_eq!(
+            csv_signed_mm(SignedClearance::PenetrationDepthUnavailable),
+            ""
+        );
+        assert_eq!(
+            csv_signed_mm(SignedClearance::PenetrationDepthLowerBoundOnly(3.0)),
+            "-3.000000"
+        );
+        assert_eq!(
+            csv_signed_mm(SignedClearance::ExactSeparation(6.0)),
+            "6.000000"
+        );
+        assert_eq!(
+            csv_signed_mm(SignedClearance::ExactPenetration(-2.5)),
+            "-2.500000"
+        );
+        assert_eq!(
+            SignedClearance::PenetrationDepthUnavailable.status_name(),
+            "PENETRATION_DEPTH_UNAVAILABLE"
+        );
+        assert_eq!(
+            SignedClearance::PenetrationDepthLowerBoundOnly(3.0).status_name(),
+            "PENETRATION_DEPTH_LOWER_BOUND_ONLY"
+        );
+    }
 }
 
 // -------------------------------------------------------------------- CSV
@@ -1068,7 +1199,7 @@ impl CsvWriter {
         Self::open(
             path,
             "angle_deg,a_id,a_family,b_id,b_family,pair_family,verdict,gap_mm,depth_mm,\
-             signed_clearance_mm,wa_x,wa_y,wa_z,wb_x,wb_y,wb_z\n",
+             signed_clearance_mm,wa_x,wa_y,wa_z,wb_x,wb_y,wb_z,signed_clearance_status\n",
         )
     }
 
@@ -1076,7 +1207,7 @@ impl CsvWriter {
         Self::open(
             path,
             "angle_deg,coil_id,target_key,target_label,severity,overlapping,gap_mm,depth_mm,\
-             signed_clearance_mm\n",
+             signed_clearance_mm,signed_clearance_status\n",
         )
     }
 
@@ -1132,10 +1263,11 @@ impl CsvWriter {
             ),
             None => (",,".to_string(), ",,".to_string()),
         };
+        let signed = pair.signed_clearance();
         self.buffer.clear();
-        let _ = write!(
+        let _ = writeln!(
             self.buffer,
-            "{deg:.4},{},{},{},{},{},{},{:.6},{},{:.6},{},{}\n",
+            "{deg:.4},{},{},{},{},{},{},{:.6},{},{},{},{},{}",
             pair.a,
             family_name(a_family),
             pair.b,
@@ -1144,9 +1276,10 @@ impl CsvWriter {
             pair_verdict(pair),
             pair.contact.gap_mm,
             depth,
-            pair_signed_clearance_mm(pair),
+            csv_signed_mm(signed),
             wa,
             wb,
+            signed.status_name(),
         );
         writer
             .write_all(self.buffer.as_bytes())
@@ -1162,10 +1295,11 @@ impl CsvWriter {
                 .deepest_mm()
                 .map(|d| format!("{d:.6}"))
                 .unwrap_or_default();
+            let signed = target.signed_clearance();
             self.buffer.clear();
-            let _ = write!(
+            let _ = writeln!(
                 self.buffer,
-                "{deg:.4},{},{},{},{},{},{:.6},{},{:.6}\n",
+                "{deg:.4},{},{},{},{},{},{:.6},{},{},{}",
                 violation.coil,
                 target.target_key,
                 target.target_label,
@@ -1173,7 +1307,8 @@ impl CsvWriter {
                 target.contact.overlapping,
                 target.contact.gap_mm,
                 depth,
-                static_signed_clearance_mm(target),
+                csv_signed_mm(signed),
+                signed.status_name(),
             );
             writer
                 .write_all(self.buffer.as_bytes())

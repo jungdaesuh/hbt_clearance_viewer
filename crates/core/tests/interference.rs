@@ -915,7 +915,7 @@ mod contact_region_probe {
 /// added capability.
 mod coil_pair_depth_probe {
     use hbt_clearance_core::interference::coil_pair_contacts_with_coil_meshes;
-    use hbt_clearance_core::Mesh;
+    use hbt_clearance_core::{Mesh, SignedClearance};
 
     use super::{cube, cuboid};
 
@@ -967,6 +967,18 @@ mod coil_pair_depth_probe {
             pair.depth_is_lower_bound(),
             "a present coil↔coil depth is always a lower bound (coil envelopes are never convex)"
         );
+        assert!(
+            matches!(
+                pair.signed_clearance(),
+                SignedClearance::PenetrationDepthLowerBoundOnly(signed_mm)
+                    if (signed_mm - 3.0).abs() < 0.05
+            ),
+            "coil↔coil hits with a depth stay lower-bound-only, never ExactPenetration"
+        );
+        assert!(
+            !pair.signed_clearance().meets_threshold(0.0),
+            "a lower-bound hit must not satisfy a >= 0 mm gate"
+        );
     }
 
     /// A near-miss pair (a 6 mm gap, within the witness margin but disjoint) carries
@@ -985,6 +997,12 @@ mod coil_pair_depth_probe {
             !pair.contact.overlapping,
             "a 6 mm-gap pair must not overlap"
         );
+        assert!(matches!(
+            pair.signed_clearance(),
+            SignedClearance::ExactSeparation(gap_mm) if (gap_mm - 6.0).abs() < 0.05
+        ));
+        assert!(pair.signed_clearance().meets_threshold(0.0));
+        assert!(pair.signed_clearance().meets_threshold(2.0));
         assert!(
             pair.regions.is_empty(),
             "a disjoint pair carries no regions: {:?}",
@@ -1077,6 +1095,14 @@ mod coil_pair_depth_probe {
             !pair.depth_is_lower_bound(),
             "no depth → nothing to qualify as a lower bound"
         );
+        assert_eq!(
+            pair.signed_clearance(),
+            SignedClearance::PenetrationDepthUnavailable
+        );
+        assert!(
+            !pair.signed_clearance().meets_threshold(0.0),
+            "an overlap with no depth must not collapse to -0.0 and pass a >= 0 mm gate"
+        );
     }
 
     /// A MIXED pair — closed cube + open sheet piercing its `x = 1` face — locks the
@@ -1113,6 +1139,111 @@ mod coil_pair_depth_probe {
             (depth - 60.0).abs() < 0.5,
             "depth must be the sheet's 60 mm intrusion into the CLOSED cube — a \
              policy-index swap suppresses it or fabricates a runaway; got {depth} mm"
+        );
+    }
+}
+
+/// Fail-closed signed-clearance arithmetic used by reporters and pair_audit_batch.
+/// These do not need geometry: they pin that inexact penetration cannot look like
+/// a passing millimetre, including the old `unwrap_or(0.0)` false YES.
+mod signed_clearance_probe {
+    use std::cmp::Ordering;
+
+    use hbt_clearance_core::SignedClearance;
+
+    #[test]
+    fn unresolved_penetration_never_meets_a_zero_or_two_mm_gate() {
+        let unavailable = SignedClearance::PenetrationDepthUnavailable;
+        assert_eq!(unavailable.exact_mm(), None);
+        assert!(!unavailable.meets_threshold(0.0));
+        assert!(!unavailable.meets_threshold(2.0));
+        assert_eq!(unavailable.status_name(), "PENETRATION_DEPTH_UNAVAILABLE");
+    }
+
+    #[test]
+    fn lower_bound_penetration_never_meets_a_clearance_gate() {
+        let lower_bound = SignedClearance::PenetrationDepthLowerBoundOnly(3.0);
+        assert_eq!(lower_bound.exact_mm(), None);
+        assert!(!lower_bound.meets_threshold(0.0));
+        assert!(!lower_bound.meets_threshold(-2.0));
+        assert_eq!(
+            lower_bound.status_name(),
+            "PENETRATION_DEPTH_LOWER_BOUND_ONLY"
+        );
+    }
+
+    #[test]
+    fn exact_separation_meets_gates_by_the_gap() {
+        let gap = SignedClearance::ExactSeparation(6.0);
+        assert_eq!(gap.exact_mm(), Some(6.0));
+        assert!(gap.meets_threshold(0.0));
+        assert!(gap.meets_threshold(2.0));
+        assert!(!gap.meets_threshold(6.1));
+        assert_eq!(gap.status_name(), "EXACT_SEPARATION");
+    }
+
+    #[test]
+    fn min_fail_closed_poisons_exact_separation_with_inexact_hits() {
+        let clear = SignedClearance::ExactSeparation(5.0);
+        assert_eq!(
+            clear.min_fail_closed(SignedClearance::PenetrationDepthUnavailable),
+            SignedClearance::PenetrationDepthUnavailable
+        );
+        assert_eq!(
+            clear.min_fail_closed(SignedClearance::PenetrationDepthLowerBoundOnly(1.0)),
+            SignedClearance::PenetrationDepthLowerBoundOnly(1.0)
+        );
+        assert!(
+            !clear
+                .min_fail_closed(SignedClearance::PenetrationDepthUnavailable)
+                .meets_threshold(0.0),
+            "ExactSeparation(5) mixed with an unknown hit must not pass >= 0"
+        );
+    }
+
+    #[test]
+    fn min_fail_closed_keeps_the_worse_exact_value() {
+        assert_eq!(
+            SignedClearance::ExactSeparation(5.0)
+                .min_fail_closed(SignedClearance::ExactSeparation(1.5)),
+            SignedClearance::ExactSeparation(1.5)
+        );
+        assert_eq!(
+            SignedClearance::ExactSeparation(5.0)
+                .min_fail_closed(SignedClearance::ExactPenetration(-2.0)),
+            SignedClearance::ExactPenetration(-2.0)
+        );
+        assert_eq!(
+            SignedClearance::PenetrationDepthLowerBoundOnly(1.0)
+                .min_fail_closed(SignedClearance::PenetrationDepthLowerBoundOnly(4.0)),
+            SignedClearance::PenetrationDepthLowerBoundOnly(4.0)
+        );
+        assert_eq!(
+            SignedClearance::PenetrationDepthLowerBoundOnly(1.0)
+                .min_fail_closed(SignedClearance::ExactPenetration(-50.0)),
+            SignedClearance::PenetrationDepthLowerBoundOnly(50.0),
+            "a 50 mm exact hole must not be dropped for a 1 mm lower bound"
+        );
+    }
+
+    #[test]
+    fn safer_cmp_ranks_unknown_hits_below_exact_separations() {
+        let clear = SignedClearance::ExactSeparation(0.1);
+        let unknown = SignedClearance::PenetrationDepthUnavailable;
+        assert_eq!(clear.safer_cmp(unknown), Ordering::Greater);
+        assert_eq!(
+            SignedClearance::PenetrationDepthLowerBoundOnly(0.1).safer_cmp(unknown),
+            Ordering::Greater
+        );
+        assert_eq!(
+            SignedClearance::ExactSeparation(6.0).safer_cmp(SignedClearance::ExactSeparation(2.0)),
+            Ordering::Greater
+        );
+        assert_eq!(
+            SignedClearance::ExactPenetration(-50.0)
+                .safer_cmp(SignedClearance::PenetrationDepthLowerBoundOnly(0.1)),
+            Ordering::Less,
+            "a 50 mm exact hole must rank less safe than a 0.1 mm lower bound"
         );
     }
 }
