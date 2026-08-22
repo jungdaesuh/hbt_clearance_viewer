@@ -23,7 +23,8 @@ exported clouds must reproduce the viewer's parry-verified contact verdict
 
 Usage:
   uv run tools/export_hardware_keepout.py \
-      [--artifact <viewer-artifact.json>] [--spacing-mm 6] [--out <path>]
+      [--artifact <viewer-artifact.json>] [--spacing-mm 6] \
+      [--safety-margin-mm 5] [--out <path>]
 """
 
 from __future__ import annotations
@@ -119,12 +120,11 @@ CONTEXT_EXCLUDED = {
     },
 }
 
-# Type KK outer-channel bracket: wide face tangent/binormal, depth normal/radial.
-BRACKET_W_MM = hardware_contracts.TYPE_KK_OUTER_CHANNEL_WIDTH_BINORMAL_MM
-BRACKET_D_MM = hardware_contracts.TYPE_KK_OUTER_CHANNEL_DEPTH_NORMAL_MM
-SAFETY_MM = hardware_contracts.HARDWARE_KEEPOUT_SAFETY_MARGIN_M * 1000.0
+# Type KK outer-channel support plus the contract-owned default safety margin.
+DEFAULT_SAFETY_MARGIN_MM = (
+    hardware_contracts.HARDWARE_KEEPOUT_SAFETY_MARGIN_M * 1000.0
+)
 HALF_DIAGONAL_MM = hardware_contracts.TYPE_KK_OUTER_CHANNEL_CORNER_REACH_M * 1000.0
-RECOMMENDED_MIN_DISTANCE_M = hardware_contracts.HARDWARE_KEEPOUT_MIN_DISTANCE_M
 
 SEED = 0
 
@@ -171,7 +171,103 @@ def coil_centerlines(artifact_path: Path) -> dict[str, np.ndarray]:
     return {c["id"]: np.asarray(c["points"], dtype=float) for c in artifact["coils"]}
 
 
-def main() -> None:
+def positive_finite_millimetres(value: str | float) -> float:
+    """Return a strictly positive finite distance expressed in millimetres."""
+    distance_mm = float(value)
+    if not math.isfinite(distance_mm) or distance_mm <= 0.0:
+        raise argparse.ArgumentTypeError(
+            "distance must be finite and strictly positive in millimetres"
+        )
+    return distance_mm
+
+
+def recommended_min_distance_m(safety_margin_mm: float) -> float:
+    """Return Type-KK corner reach plus the requested physical safety margin."""
+    validated_margin_mm = positive_finite_millimetres(safety_margin_mm)
+    return (
+        hardware_contracts.TYPE_KK_OUTER_CHANNEL_CORNER_REACH_M
+        + validated_margin_mm / 1000.0
+    )
+
+
+def hardware_contract_provenance() -> dict[str, object]:
+    """Return the immutable source identity for the imported hardware contract."""
+    contract_path = Path(hardware_contracts.__file__).resolve()
+    return {
+        "module": hardware_contracts.__name__,
+        "path": str(contract_path),
+        "sha256": hashlib.sha256(contract_path.read_bytes()).hexdigest(),
+        "default_safety_margin_m": float(
+            hardware_contracts.HARDWARE_KEEPOUT_SAFETY_MARGIN_M
+        ),
+        "type_kk_outer_channel_corner_reach_m": float(
+            hardware_contracts.TYPE_KK_OUTER_CHANNEL_CORNER_REACH_M
+        ),
+    }
+
+
+def validate_group_completeness(groups_out: list[dict[str, object]]) -> None:
+    """Require every canonical hardware group exactly once and in stable order."""
+    observed_labels = tuple(str(group["label"]) for group in groups_out)
+    expected_labels = tuple(GROUPS)
+    if observed_labels != expected_labels:
+        raise ValueError(
+            "hardware keep-out groups must match canonical order exactly: "
+            f"expected {expected_labels}, observed {observed_labels}"
+        )
+
+
+def build_keepout_payload(
+    *,
+    spacing_m: float,
+    safety_margin_mm: float,
+    groups_out: list[dict[str, object]],
+    glb_sha256: str,
+    cross_validated_against: str,
+    generated_at_utc: str,
+    trimesh_version: str,
+) -> dict[str, object]:
+    """Build a deterministic payload from fully materialized export inputs."""
+    validate_group_completeness(groups_out)
+    validated_margin_mm = positive_finite_millimetres(safety_margin_mm)
+    centerline_support_m = float(
+        hardware_contracts.TYPE_KK_OUTER_CHANNEL_CORNER_REACH_M
+    )
+    return {
+        "schema_version": 1,
+        "frame": "machine_metres_zup",
+        "units": "m",
+        "spacing_m": spacing_m,
+        "sampling_seed": SEED,
+        "recommended_min_distance_m": recommended_min_distance_m(
+            validated_margin_mm
+        ),
+        "min_distance_derivation": {
+            "type_kk_centerline_support_kind": "outer_channel_corner_reach",
+            "type_kk_centerline_support_m": centerline_support_m,
+            "safety_margin_mm": validated_margin_mm,
+            "safety_margin_m": validated_margin_mm / 1000.0,
+            "formula": (
+                "recommended_min_distance_m = "
+                "type_kk_centerline_support_m + safety_margin_m"
+            ),
+        },
+        "groups": groups_out,
+        "excluded": EXCLUDED,
+        "context_excluded": CONTEXT_EXCLUDED,
+        "provenance": {
+            "glb": _provenance_path(GLB),
+            "glb_sha256": glb_sha256,
+            "generator": "tools/export_hardware_keepout.py",
+            "generated_at_utc": generated_at_utc,
+            "trimesh_version": trimesh_version,
+            "cross_validated_against": cross_validated_against,
+            "hardware_contract": hardware_contract_provenance(),
+        },
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--artifact",
@@ -180,10 +276,25 @@ def main() -> None:
         help="reference viewer artifact used for contact cross-validation",
     )
     parser.add_argument("--spacing-mm", type=float, default=6.0)
+    parser.add_argument(
+        "--safety-margin-mm",
+        type=positive_finite_millimetres,
+        default=DEFAULT_SAFETY_MARGIN_MM,
+        help=(
+            "Physical clearance outside the Type-KK outer-channel corner reach, "
+            "in millimetres. Defaults to the imported hardware contract."
+        ),
+    )
     parser.add_argument("--out", type=Path, default=REPO / "tools" / "hardware_keepout.json")
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_arg_parser().parse_args(argv)
 
     spacing_m = args.spacing_mm / 1000.0
+    safety_margin_mm = positive_finite_millimetres(args.safety_margin_mm)
+    keepout_min_distance_m = recommended_min_distance_m(safety_margin_mm)
     glb_bytes = GLB.read_bytes()
     scene = trimesh.load(GLB, force="scene")
     meshes = world_meshes(scene)
@@ -219,7 +330,7 @@ def main() -> None:
         "sensors": {"touch": ["banana_002", "banana_003", "banana_006", "banana_009"]},
         "solenoid": {"touch": ["banana_006"]},
     }
-    print(f"\ncross-validation (threshold {RECOMMENDED_MIN_DISTANCE_M * 1000:.1f} mm):")
+    print(f"\ncross-validation (threshold {keepout_min_distance_m * 1000:.1f} mm):")
     failures = []
     for label, spec in expected.items():
         tree = cKDTree(clouds[label])
@@ -228,7 +339,11 @@ def main() -> None:
             should_touch = coil_id in spec["touch"]
             # The parry check uses the swept U-channel; the centerline sits within
             # the bracket half-diagonal of any surface the channel intersects.
-            ok = d_mm <= HALF_DIAGONAL_MM + SAFETY_MM if should_touch else d_mm > 0.0
+            ok = (
+                d_mm <= HALF_DIAGONAL_MM + safety_margin_mm
+                if should_touch
+                else d_mm > 0.0
+            )
             verdict = "touch" if should_touch else "clear"
             flag = "ok" if ok else "FAIL"
             if should_touch or d_mm < 50.0:
@@ -238,36 +353,15 @@ def main() -> None:
     if failures:
         raise SystemExit(f"cross-validation FAILED: {failures}")
 
-    out = {
-        "schema_version": 1,
-        "frame": "machine_metres_zup",
-        "units": "m",
-        "spacing_m": spacing_m,
-        "sampling_seed": SEED,
-        "recommended_min_distance_m": RECOMMENDED_MIN_DISTANCE_M,
-        "min_distance_derivation": {
-            "bracket_w_mm": BRACKET_W_MM,
-            "bracket_d_mm": BRACKET_D_MM,
-            "centerline_half_diagonal_mm": round(HALF_DIAGONAL_MM, 2),
-            "safety_margin_mm": SAFETY_MM,
-            "note": "threshold measured from the coil CENTERLINE; the optimizer "
-            "sees centerlines but the swept U-channel is what collides",
-        },
-        "groups": groups_out,
-        "excluded": EXCLUDED,
-        "context_excluded": CONTEXT_EXCLUDED,
-        "provenance": {
-            "glb": _provenance_path(GLB),
-            "glb_sha256": hashlib.sha256(glb_bytes).hexdigest(),
-            "generator": "tools/export_hardware_keepout.py",
-            "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "trimesh_version": trimesh.__version__,
-            # Repo-relative when the artifact lives in this repository, so a
-            # committed cloud does not carry the generating machine's
-            # directory layout. Absolute only for an out-of-tree override.
-            "cross_validated_against": _provenance_path(args.artifact),
-        },
-    }
+    out = build_keepout_payload(
+        spacing_m=spacing_m,
+        safety_margin_mm=safety_margin_mm,
+        groups_out=groups_out,
+        glb_sha256=hashlib.sha256(glb_bytes).hexdigest(),
+        cross_validated_against=_provenance_path(args.artifact),
+        generated_at_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        trimesh_version=trimesh.__version__,
+    )
     args.out.write_text(json.dumps(out))
     size_mb = args.out.stat().st_size / 1e6
     total = sum(g["point_count"] for g in groups_out)
