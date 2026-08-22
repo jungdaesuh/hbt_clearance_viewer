@@ -26,9 +26,13 @@
 //! with `hardware_groups` extended by `"limiters-axisym"`.
 
 mod hardware_example_support;
+mod hardware_report_json;
 
 use hardware_example_support::{load_hardware_targets, load_static_hardware, HARDWARE_GLB_PATH};
-use hbt_clearance_core::{hardware_violations, parse_boozer_render_artifact, HardwareSeverity};
+use hardware_report_json::{coil_contact_json, minimum_signed_gap_by_group};
+use hbt_clearance_core::{
+    hardware_clearances, parse_boozer_render_artifact, HardwareSeverity, HARDWARE_NEAR_MISS_MM,
+};
 use serde_json::json;
 
 /// Dedicated real-limiter asset (node `limiters_axisym`), built by
@@ -91,42 +95,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("import limiter GLB '{LIMITER_AXISYM_GLB_PATH}': {e}"))?,
     );
 
-    let contacts = hardware_violations(&coils, &params, &hardware);
+    let contacts = hardware_clearances(&coils, &params, &hardware);
     let hits: Vec<&_> = contacts.iter().filter(|c| c.overlapping()).collect();
     let hardware_groups: Vec<&str> = hardware.iter().map(|target| target.key.as_str()).collect();
     let vessel_shell_included =
         hardware_groups.contains(&"vessel") && hardware_groups.contains(&"shells");
 
     let report = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "design": artifact.source.display_name,
         "winding_R0_m": params.winding_r0,
         "winding_a_m": params.winding_a,
         "bracket_width_mm": params.bracket_w_mm,
         "bracket_depth_mm": params.bracket_d_mm,
+        "near_threshold_mm": HARDWARE_NEAR_MISS_MM,
         "hardware_groups": hardware_groups,
         "vessel_shell_included": vessel_shell_included,
+        "signed_gap_contract_version": 1,
+        "signed_gap_contract": "+ exact separation; - exact penetration; null when penetration is unavailable or only bounded",
+        "minimum_signed_gap_by_group": minimum_signed_gap_by_group(&contacts, &hardware),
         "total_coils": contacts.len(),
         "hits": hits.len(),
         "contacts": contacts
             .iter()
             .filter(|contact| contact.severity() != HardwareSeverity::Clear)
-            .map(|c| json!({
-                "coil": &c.coil,
-                "severity": severity_name(c.severity()),
-                "worst_gap_mm": c.worst_gap_mm(),
-                "targets": c.targets.iter().map(|target| json!({
-                    "key": &target.target_key,
-                    "label": &target.target_label,
-                    "severity": severity_name(target.severity()),
-                    "gap_mm": target.contact.gap_mm,
-                    "overlapping": target.contact.overlapping,
-                    "marker": target.marker.map(|marker| json!({
-                        "coil_surface_m": marker.on_a,
-                        "hardware_surface_m": marker.on_b,
-                    })),
-                })).collect::<Vec<_>>()
-            }))
+            .map(coil_contact_json)
             .collect::<Vec<_>>(),
     });
     println!("{report}");
@@ -143,14 +136,6 @@ fn parse_f64(label: &str, value: &str) -> Result<f64, String> {
     Ok(parsed)
 }
 
-fn severity_name(severity: HardwareSeverity) -> &'static str {
-    match severity {
-        HardwareSeverity::Clear => "clear",
-        HardwareSeverity::Near => "near",
-        HardwareSeverity::Hit => "hit",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +145,16 @@ mod tests {
         let error = parse_f64("bracket-width-mm", "NaN")
             .expect_err("NaN must not reach swept-solid geometry");
         assert_eq!(error, "bracket-width-mm must be finite, got 'NaN'");
+    }
+
+    #[test]
+    fn signed_gap_fields_do_not_collapse_unknown_depth_to_zero() {
+        let (mm, status, reason, bound) = hardware_report_json::signed_fields(
+            hbt_clearance_core::SignedClearance::PenetrationDepthUnavailable,
+        );
+        assert_eq!(mm, None);
+        assert_eq!(status, "PENETRATION_NOT_EXACT");
+        assert_eq!(reason, Some("penetration_depth_unavailable"));
+        assert_eq!(bound, None);
     }
 }

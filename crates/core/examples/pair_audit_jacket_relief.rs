@@ -61,7 +61,7 @@ use hbt_clearance_core::interference::coil_pair_contacts_with_coil_meshes;
 use hbt_clearance_core::{
     decode_boozer_surface_json, decode_umbilic_coil_txt, hardware_violations_with_coil_meshes,
     u_channel_from_params_framed, Coil, Frame, HardwareSeverity, HardwareTargetContact,
-    HardwareViolation, Mesh, PairContact, Params, Point,
+    HardwareViolation, Mesh, PairContact, Params, Point, SignedClearance,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -407,20 +407,16 @@ impl Scene {
 
 // --------------------------------------------------------------------- summaries
 
+fn ranking_signed_mm(signed: SignedClearance) -> f32 {
+    signed.ranking_mm().unwrap_or(f32::NEG_INFINITY)
+}
+
 fn pair_signed_mm(pair: &PairContact) -> f32 {
-    if pair.contact.overlapping {
-        -pair.deepest_mm().unwrap_or(0.0)
-    } else {
-        pair.contact.gap_mm
-    }
+    ranking_signed_mm(pair.signed_clearance())
 }
 
 fn static_signed_mm(t: &HardwareTargetContact) -> f32 {
-    if t.contact.overlapping {
-        -t.deepest_mm().unwrap_or(0.0)
-    } else {
-        t.contact.gap_mm
-    }
+    ranking_signed_mm(t.signed_clearance())
 }
 
 fn severity_name(s: HardwareSeverity) -> &'static str {
@@ -467,7 +463,7 @@ fn audit(pairs: &[PairContact], scene: &Scene) -> AuditRow {
         Some((s, p)) => (
             *s,
             (p.a.clone(), p.b.clone()),
-            p.deepest_mm().unwrap_or(0.0),
+            p.deepest_mm().unwrap_or(f32::NAN),
         ),
         None => (f32::INFINITY, (String::new(), String::new()), 0.0),
     };
@@ -1032,6 +1028,20 @@ impl CsvWriter {
 mod tests {
     use super::*;
     use hbt_clearance_core::{UmbilicSection, WireLayout};
+
+    #[test]
+    fn unknown_overlap_cannot_pass_a_zero_mm_gate() {
+        assert!(
+            ranking_signed_mm(SignedClearance::PenetrationDepthUnavailable) < 0.0,
+            "the old unwrap_or(0.0) fold made -0.0 >= 0 true"
+        );
+        assert!(ranking_signed_mm(SignedClearance::PenetrationDepthLowerBoundOnly(0.1)) < 0.0);
+        assert!(ranking_signed_mm(SignedClearance::ExactSeparation(0.5)) >= 0.0);
+        assert!(
+            !SignedClearance::PenetrationDepthLowerBoundOnly(0.0).meets_threshold(0.0),
+            "LowerBoundOnly(0) ranks as -0.0; IEEE -0.0 >= 0 must not YES"
+        );
+    }
 
     /// A tiny closed umbilic coil (unit square in z=0, outward-radial frames)
     /// carrying floor143's audited 24 × 7 mm section — deliberately distinct from the

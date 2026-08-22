@@ -328,6 +328,16 @@ impl SignedClearance {
         }
     }
 
+    /// Ranking/CSV millimetres: exact values as-is, lower bounds as `-depth`.
+    /// Unavailable depth is `None` — never `0.0`.
+    pub fn ranking_mm(self) -> Option<f32> {
+        match self {
+            Self::ExactSeparation(value_mm) | Self::ExactPenetration(value_mm) => Some(value_mm),
+            Self::PenetrationDepthLowerBoundOnly(depth_mm) => Some(-depth_mm),
+            Self::PenetrationDepthUnavailable => None,
+        }
+    }
+
     /// Exact signed millimetres meet `threshold_mm`; unresolved or lower-bound-only
     /// penetration never does.
     pub fn meets_threshold(self, threshold_mm: f32) -> bool {

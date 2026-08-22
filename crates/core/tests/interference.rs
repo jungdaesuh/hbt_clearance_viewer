@@ -1155,6 +1155,7 @@ mod signed_clearance_probe {
     fn unresolved_penetration_never_meets_a_zero_or_two_mm_gate() {
         let unavailable = SignedClearance::PenetrationDepthUnavailable;
         assert_eq!(unavailable.exact_mm(), None);
+        assert_eq!(unavailable.ranking_mm(), None);
         assert!(!unavailable.meets_threshold(0.0));
         assert!(!unavailable.meets_threshold(2.0));
         assert_eq!(unavailable.status_name(), "PENETRATION_DEPTH_UNAVAILABLE");
@@ -1164,6 +1165,7 @@ mod signed_clearance_probe {
     fn lower_bound_penetration_never_meets_a_clearance_gate() {
         let lower_bound = SignedClearance::PenetrationDepthLowerBoundOnly(3.0);
         assert_eq!(lower_bound.exact_mm(), None);
+        assert_eq!(lower_bound.ranking_mm(), Some(-3.0));
         assert!(!lower_bound.meets_threshold(0.0));
         assert!(!lower_bound.meets_threshold(-2.0));
         assert_eq!(
@@ -1176,6 +1178,7 @@ mod signed_clearance_probe {
     fn exact_separation_meets_gates_by_the_gap() {
         let gap = SignedClearance::ExactSeparation(6.0);
         assert_eq!(gap.exact_mm(), Some(6.0));
+        assert_eq!(gap.ranking_mm(), Some(6.0));
         assert!(gap.meets_threshold(0.0));
         assert!(gap.meets_threshold(2.0));
         assert!(!gap.meets_threshold(6.1));

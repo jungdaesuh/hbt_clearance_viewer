@@ -18,7 +18,8 @@
 //! bananas are prebuilt once and reused, only the two umbilic envelopes rebuild
 //! per scene (banana⇄banana pairs are clocking-invariant and dropped from output).
 //! δ=0/rigid diagonal reproduces Wave-1 exactly. Units: metres in / millimetres
-//! out; angles degrees. Signed clearance: +gap disjoint, −depth overlapping.
+//! out; angles degrees. Signed clearance: +gap disjoint, −depth overlapping;
+//! unknown overlap ranks as −∞ so it cannot pass a `>= 0` gate as `-0.0`.
 //!
 //! ## CLI
 //!   pair_audit_2d_clocking <bananas.json> <u1.txt> <u2.txt>
@@ -34,7 +35,7 @@ use hardware_example_support::{load_static_hardware, HARDWARE_GLB_PATH};
 use hbt_clearance_core::interference::coil_pair_contacts_with_coil_meshes;
 use hbt_clearance_core::{
     decode_boozer_surface_json, decode_umbilic_coil_txt, hardware_violations_with_coil_meshes,
-    u_channel_from_params_framed, Coil, Frame, Mesh, PairContact, Params, Point,
+    u_channel_from_params_framed, Coil, Frame, Mesh, PairContact, Params, Point, SignedClearance,
 };
 use std::io::Write as _;
 
@@ -77,12 +78,18 @@ fn clock_umbilic(coil: &Coil, deg: f64) -> Coil {
     }
 }
 
+fn ranking_signed_mm(signed: SignedClearance) -> f32 {
+    signed.ranking_mm().unwrap_or(f32::NEG_INFINITY)
+}
+
 fn signed_mm(pair: &PairContact) -> f32 {
-    if pair.contact.overlapping {
-        -pair.deepest_mm().unwrap_or(0.0)
-    } else {
-        pair.contact.gap_mm
-    }
+    ranking_signed_mm(pair.signed_clearance())
+}
+
+fn option_clears(signed: Option<SignedClearance>, threshold_mm: f32) -> bool {
+    signed
+        .map(|value| value.meets_threshold(threshold_mm))
+        .unwrap_or(true)
 }
 
 struct Scene {
@@ -112,14 +119,17 @@ impl Scene {
 /// genuinely-2D umbilic⇄umbilic clearance.
 struct Readout {
     f1: f32,
+    f1_signed: Option<SignedClearance>,
     f1_banana: String,
     f2: f32,
+    f2_signed: Option<SignedClearance>,
     f2_banana: String,
     umb_umb: f32,
 }
 
 fn readout(pairs: &[PairContact]) -> Readout {
     let (mut f1, mut f2, mut umb) = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let (mut f1_signed, mut f2_signed) = (None, None);
     let (mut f1b, mut f2b) = (String::new(), String::new());
     for p in pairs {
         let a1 = p.a == "coil1" || p.b == "coil1";
@@ -128,9 +138,11 @@ fn readout(pairs: &[PairContact]) -> Readout {
         if a1 && a2 {
             umb = umb.min(signed_mm(p));
         } else if banana && a1 {
-            let s = signed_mm(p);
+            let signed = p.signed_clearance();
+            let s = ranking_signed_mm(signed);
             if s < f1 {
                 f1 = s;
+                f1_signed = Some(signed);
                 f1b = if p.a == "coil1" {
                     p.b.clone()
                 } else {
@@ -138,9 +150,11 @@ fn readout(pairs: &[PairContact]) -> Readout {
                 };
             }
         } else if banana && a2 {
-            let s = signed_mm(p);
+            let signed = p.signed_clearance();
+            let s = ranking_signed_mm(signed);
             if s < f2 {
                 f2 = s;
+                f2_signed = Some(signed);
                 f2b = if p.a == "coil2" {
                     p.b.clone()
                 } else {
@@ -151,8 +165,10 @@ fn readout(pairs: &[PairContact]) -> Readout {
     }
     Readout {
         f1,
+        f1_signed,
         f1_banana: f1b,
         f2,
+        f2_signed,
         f2_banana: f2b,
         umb_umb: umb,
     }
@@ -225,17 +241,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Per-coil 1D curves (f1 depends only on φ1, f2 only on φ2) — computed once by
     // holding the other coil at 0 (its position cannot affect a cross-family pair).
-    let mut f1_curve: Vec<(f64, f32, String)> = Vec::new();
-    let mut f2_curve: Vec<(f64, f32, String)> = Vec::new();
+    let mut f1_curve: Vec<(f64, f32, String, Option<SignedClearance>)> = Vec::new();
+    let mut f2_curve: Vec<(f64, f32, String, Option<SignedClearance>)> = Vec::new();
     for &phi in &angles {
         let r1 = readout(&coil_pair_contacts_with_coil_meshes(
             &scene.meshes(phi, 0.0),
         ));
-        f1_curve.push((phi, r1.f1, r1.f1_banana));
+        f1_curve.push((phi, r1.f1, r1.f1_banana, r1.f1_signed));
         let r2 = readout(&coil_pair_contacts_with_coil_meshes(
             &scene.meshes(0.0, phi),
         ));
-        f2_curve.push((phi, r2.f2, r2.f2_banana));
+        f2_curve.push((phi, r2.f2, r2.f2_banana, r2.f2_signed));
     }
     if let Some(p) = percoil_path.as_deref() {
         let mut w = open_csv(p, "phi_deg,coil1_cross_min_mm,coil1_binding_banana,coil2_cross_min_mm,coil2_binding_banana\n")?;
@@ -292,19 +308,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Best possible independent-clocking point (separable optimum).
     let f1_best = f1_curve
         .iter()
-        .map(|x| (x.1, x.0))
-        .fold(
-            (f32::NEG_INFINITY, 0.0),
-            |a, b| if b.0 > a.0 { b } else { a },
-        );
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("f1 curve");
     let f2_best = f2_curve
         .iter()
-        .map(|x| (x.1, x.0))
-        .fold(
-            (f32::NEG_INFINITY, 0.0),
-            |a, b| if b.0 > a.0 { b } else { a },
-        );
-    let closest = f1_best.0.min(f2_best.0);
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("f2 curve");
+    let closest = f1_best.1.min(f2_best.1);
+    let closest_clears_0 = option_clears(f1_best.3, 0.0) && option_clears(f2_best.3, 0.0);
+    let closest_clears_2 = option_clears(f1_best.3, 2.0) && option_clears(f2_best.3, 2.0);
     println!("=== independent (Δφ1,Δφ2) 2D clocking scan ===");
     println!(
         "grid {}×{}; separability max |Δ| between joint and 1D f1/f2: {:.2e} mm",
@@ -314,10 +326,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!(
         "coil1 best f1 = {:.3} mm @ φ1={:.1}°   coil2 best f2 = {:.3} mm @ φ2={:.1}°",
-        f1_best.0, f1_best.1, f2_best.0, f2_best.1
+        f1_best.1, f1_best.0, f2_best.1, f2_best.0
     );
     println!("CLOSEST APPROACH (Δφ1={:.1}, Δφ2={:.1}): cross-family = {:.3} mm  -> clears >=0? {}   >=+2? {}",
-        f1_best.1, f2_best.1, closest, yn(closest >= 0.0), yn(closest >= 2.0));
+        f1_best.0, f2_best.0, closest, yn(closest_clears_0), yn(closest_clears_2));
     println!(
         "umbilic⇄umbilic minimum over whole grid: {:.3} mm  (clear? {})",
         umb_min,
@@ -366,17 +378,11 @@ fn coil1_static_min(
         .iter()
         .filter(|v| v.coil == "coil1")
         .flat_map(|v| v.targets.iter())
-        .map(|t| {
-            if t.contact.overlapping {
-                -t.deepest_mm().unwrap_or(0.0)
-            } else {
-                t.contact.gap_mm
-            }
-        })
+        .map(|t| ranking_signed_mm(t.signed_clearance()))
         .fold(f32::INFINITY, f32::min)
 }
 
-fn curve_at(curve: &[(f64, f32, String)], phi: f64) -> f32 {
+fn curve_at(curve: &[(f64, f32, String, Option<SignedClearance>)], phi: f64) -> f32 {
     curve
         .iter()
         .min_by(|a, b| (a.0 - phi).abs().total_cmp(&(b.0 - phi).abs()))
@@ -430,5 +436,31 @@ fn yn(b: bool) -> &'static str {
         "YES"
     } else {
         "NO"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_overlap_cannot_pass_a_zero_mm_gate() {
+        assert!(
+            ranking_signed_mm(SignedClearance::PenetrationDepthUnavailable) < 0.0,
+            "the old unwrap_or(0.0) fold made -0.0 >= 0 true"
+        );
+        assert!(ranking_signed_mm(SignedClearance::PenetrationDepthLowerBoundOnly(0.1)) < 0.0);
+        assert!(ranking_signed_mm(SignedClearance::ExactSeparation(0.5)) >= 0.0);
+        assert!(
+            !option_clears(
+                Some(SignedClearance::PenetrationDepthLowerBoundOnly(0.0)),
+                0.0
+            ),
+            "LowerBoundOnly(0) ranks as -0.0; IEEE -0.0 >= 0 must not YES"
+        );
+        assert!(option_clears(
+            Some(SignedClearance::ExactSeparation(0.0)),
+            0.0
+        ));
     }
 }
