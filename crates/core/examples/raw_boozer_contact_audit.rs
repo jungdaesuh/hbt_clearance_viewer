@@ -2,10 +2,15 @@
 //! hardware-contact log for a *raw* Simsopt/SIMSON BoozerSurface JSON, plus a
 //! centerline dump for independent (Python) cross-checking.
 //!
-//! Mirrors the app path exactly: `decode_boozer_surface_json` → `to_params()`
-//! (canonical defaults; raw decode carries no winding/hardware contract) →
+//! Mirrors the app path exactly: `decode_boozer_surface_json` → `to_params()` →
 //! `MachineShapes::machine_report` at `HARDWARE_NEAR_MISS_MM`, against the same
 //! `hbt_assembly.glb` static-hardware groups the viewer harvests.
+//!
+//! A raw JSON carries no winding or hardware contract of its own, so the decode
+//! supplies the measured run-of-path section of the corrected 52 mm customer
+//! sweep (52.5564 x 13.0821 mm, `step_52mm_hardware_contract`). It is NOT the
+//! Type KK 46.1772 x 16.256 mm `Params::default` pack; numbers from before that
+//! change are at the old section and are not comparable.
 //!
 //! Usage:
 //!   cargo run --release -p hbt-clearance-core --example raw_boozer_contact_audit -- \

@@ -339,3 +339,56 @@ fn eqdsk_lcfs_fixture_value() -> Value {
         }
     })
 }
+
+/// An offset that reaches half the depth puts one face of the section on the
+/// centerline; past that the swept profile inverts and the solid turns inside
+/// out. The producer is told loudly rather than the viewer rendering a
+/// negative-thickness pack and auditing clearances against it.
+#[test]
+fn a_hardware_contract_offset_that_inverts_the_section_is_rejected() {
+    let mut payload = fixture_value();
+    payload["hardware_contract"] = json!({
+        "contract_id": "inverted",
+        "bracket_width_mm": 52.5564,
+        "bracket_depth_mm": 13.0821,
+        "bracket_depth_offset_mm": 6.54105,
+    });
+
+    let err = parse_boozer_render_artifact(&payload.to_string()).unwrap_err();
+    assert!(matches!(err, RenderArtifactError::InvalidHardwareContract));
+}
+
+/// The boundary case one step inside the bar must survive, so the guard rejects
+/// inversion rather than merely rejecting asymmetry.
+#[test]
+fn a_hardware_contract_with_a_legal_offset_is_accepted() {
+    let mut payload = fixture_value();
+    payload["hardware_contract"] = json!({
+        "contract_id": "boss_like",
+        "bracket_width_mm": 52.5564,
+        "bracket_depth_mm": 18.161,
+        "bracket_depth_offset_mm": 2.535,
+    });
+
+    let artifact = parse_boozer_render_artifact(&payload.to_string())
+        .expect("an off-centre but non-inverting section is legal");
+    let params = artifact.to_params();
+    assert_eq!(params.bracket_d_offset_mm, 2.535);
+    assert_eq!(params.bracket_d_mm, 18.161);
+}
+
+/// A contract written before the offset field existed must keep meaning what its
+/// author meant: a section centred on the centerline.
+#[test]
+fn a_contract_without_an_offset_field_stays_centred() {
+    let mut payload = fixture_value();
+    payload["hardware_contract"] = json!({
+        "contract_id": "legacy_type_kk",
+        "bracket_width_mm": 46.1772,
+        "bracket_depth_mm": 16.256,
+    });
+
+    let artifact = parse_boozer_render_artifact(&payload.to_string())
+        .expect("a legacy contract must still parse");
+    assert_eq!(artifact.to_params().bracket_d_offset_mm, 0.0);
+}

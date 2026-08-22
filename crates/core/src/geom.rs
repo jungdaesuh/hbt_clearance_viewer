@@ -214,7 +214,20 @@ fn profile_with_radial_halves(w: f64, negative_h: f64, positive_h: f64, t: f64) 
 /// solid Type KK conductor-pack jacket outline — the filled analogue of the hollow
 /// U-channel [`profile`].
 fn rect_profile(w: f64, h: f64) -> [(f64, f64); 4] {
-    [(-w, -h), (w, -h), (w, h), (-w, h)]
+    rect_profile_with_radial_halves(w, h, h)
+}
+
+/// [`rect_profile`] with independent inboard (`negative_h`) and outboard
+/// (`positive_h`) radial half-depths, so a section whose centre is displaced from
+/// the centerline can be swept. The filled analogue of
+/// [`profile_with_radial_halves`].
+fn rect_profile_with_radial_halves(w: f64, negative_h: f64, positive_h: f64) -> [(f64, f64); 4] {
+    [
+        (-w, -negative_h),
+        (w, -negative_h),
+        (w, positive_h),
+        (-w, positive_h),
+    ]
 }
 
 /// Closed-mesh signed volume (×6) from the divergence theorem over its triangles;
@@ -312,6 +325,25 @@ pub fn u_channel_with_frames(
     sweep_closed_profile(coil, fr, &profile(half_w, half_d, wall))
 }
 
+/// [`u_channel_with_frames`] with the section displaced radially by
+/// `radial_offset` metres (positive = outboard), so a cross-section that is not
+/// centred on the centerline can be swept. `radial_offset = 0.0` is bit-identical
+/// to [`u_channel_with_frames`].
+pub fn u_channel_with_frames_offset(
+    coil: &[Point],
+    fr: &[Frame],
+    half_w: f64,
+    half_d: f64,
+    radial_offset: f64,
+    wall: f64,
+) -> Mesh {
+    sweep_closed_profile(
+        coil,
+        fr,
+        &profile_with_radial_halves(half_w, half_d - radial_offset, half_d + radial_offset, wall),
+    )
+}
+
 /// As-built **filled rectangular winding pack** for one closed coil: the solid Type
 /// KK conductor-pack jacket. Sweeps a sharp-cornered rectangle (half-width `half_w`
 /// tangential, half-depth `half_d` radial) along the closed centerline with the
@@ -330,6 +362,23 @@ pub fn winding_pack(coil: &[Point], r0: f64, half_w: f64, half_d: f64) -> Mesh {
 /// [`winding_pack_from_params_framed`]). `fr.len()` must equal `coil.len()`.
 pub fn winding_pack_with_frames(coil: &[Point], fr: &[Frame], half_w: f64, half_d: f64) -> Mesh {
     sweep_closed_profile(coil, fr, &rect_profile(half_w, half_d))
+}
+
+/// [`winding_pack_with_frames`] with the section displaced radially by
+/// `radial_offset` metres (positive = outboard). `radial_offset = 0.0` is
+/// bit-identical to [`winding_pack_with_frames`].
+pub fn winding_pack_with_frames_offset(
+    coil: &[Point],
+    fr: &[Frame],
+    half_w: f64,
+    half_d: f64,
+    radial_offset: f64,
+) -> Mesh {
+    sweep_closed_profile(
+        coil,
+        fr,
+        &rect_profile_with_radial_halves(half_w, half_d - radial_offset, half_d + radial_offset),
+    )
 }
 
 /// As-built U-channel with selected inboard rings shortened to
@@ -423,20 +472,22 @@ fn u_channel_inboard_relief_with_frames(
 }
 
 /// [`u_channel`] with the viewer's parameters: `half_w = bracket_w_mm/2000`,
-/// `half_d = bracket_d_mm/2000`, `wall = 0.003 m`, `r0 = winding_r0` (so the
-/// frame follows the active `Params`; defaults are the Type KK
-/// 46.1772 x 16.256 mm channel with a 3 mm wall).
+/// `half_d = bracket_d_mm/2000`, displaced radially by `bracket_d_offset_mm/1000`,
+/// `wall = 0.003 m`, `r0 = winding_r0` (so the frame follows the active `Params`;
+/// `Params::default` is still the Type KK 46.1772 x 16.256 mm channel with a 3 mm
+/// wall and a centred section, but a loaded artifact usually overrides it).
 pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
-    u_channel(
+    u_channel_with_frames_offset(
         coil,
-        params.winding_r0,
+        &frames(coil, params.winding_r0),
         params.bracket_w_mm / 2000.0,
         params.bracket_d_mm / 2000.0,
+        params.bracket_d_offset_mm / 1000.0,
         U_CHANNEL_WALL_M,
     )
 }
 
-/// Outer half-extents `(half_w tangential, half_d radial)` of a coil's as-built
+/// Outer half-extents `(half_w tangential, half_d radial, radial_offset)` of a coil's as-built
 /// metal envelope, in metres, resolved by family: a banana coil takes the active
 /// `Params` bracket size; an umbilic coil resolves, in precedence order, an
 /// explicit `Params` `umb_jacket_{w,d}_mm` override (what-if re-laid jacket
@@ -444,12 +495,18 @@ pub fn u_channel_from_params(coil: &[Point], params: &Params) -> Mesh {
 /// jacket. The single source of truth for "how big is this coil's envelope",
 /// shared by the clearance U-channel and the as-built pack so display and
 /// clearance never disagree on outer size.
-fn coil_outer_half_extents(coil: &Coil, params: &Params) -> (f64, f64) {
+fn coil_outer_half_extents(coil: &Coil, params: &Params) -> (f64, f64, f64) {
     if coil.is_umbilic() {
+        // An umbilic jacket is centred on its own centerline; the banana bracket
+        // offset is a banana-section property and must not leak onto it.
         let section = resolved_umbilic_section(coil, params);
-        (section.jacket_w_m / 2.0, section.jacket_d_m / 2.0)
+        (section.jacket_w_m / 2.0, section.jacket_d_m / 2.0, 0.0)
     } else {
-        (params.bracket_w_mm / 2000.0, params.bracket_d_mm / 2000.0)
+        (
+            params.bracket_w_mm / 2000.0,
+            params.bracket_d_mm / 2000.0,
+            params.bracket_d_offset_mm / 1000.0,
+        )
     }
 }
 
@@ -481,26 +538,29 @@ fn resolved_umbilic_section(coil: &Coil, params: &Params) -> UmbilicSection {
 /// clearance/interference engine builds every coil envelope through this, so each
 /// coil's true cross-section orientation *and* extent flow into signed penetration.
 pub fn u_channel_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
-    let (half_w, half_d) = coil_outer_half_extents(coil, params);
-    u_channel_with_frames(
+    let (half_w, half_d, radial_offset) = coil_outer_half_extents(coil, params);
+    u_channel_with_frames_offset(
         &coil.points,
         &coil_frames(coil, params.winding_r0),
         half_w,
         half_d,
+        radial_offset,
         U_CHANNEL_WALL_M,
     )
 }
 
 /// [`winding_pack`] with the viewer's parameters: `half_w = bracket_w_mm/2000`,
-/// `half_d = bracket_d_mm/2000`, `r0 = winding_r0` (defaults are the Type KK
-/// 46.1772 x 16.256 mm outer jacket). The filled-rectangle analogue of
+/// `half_d = bracket_d_mm/2000`, displaced radially by `bracket_d_offset_mm/1000`,
+/// `r0 = winding_r0` (`Params::default` is the Type KK 46.1772 x 16.256 mm outer
+/// jacket, centred). The filled-rectangle analogue of
 /// [`u_channel_from_params`], for the as-built solid coil display.
 pub fn winding_pack_from_params(coil: &[Point], params: &Params) -> Mesh {
-    winding_pack(
+    winding_pack_with_frames_offset(
         coil,
-        params.winding_r0,
+        &frames(coil, params.winding_r0),
         params.bracket_w_mm / 2000.0,
         params.bracket_d_mm / 2000.0,
+        params.bracket_d_offset_mm / 1000.0,
     )
 }
 
@@ -622,8 +682,8 @@ pub fn winding_pack_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
     if coil.is_umbilic() {
         umbilic_pack_with_frames(&coil.points, &fr, resolved_umbilic_section(coil, params))
     } else {
-        let (half_w, half_d) = coil_outer_half_extents(coil, params);
-        winding_pack_with_frames(&coil.points, &fr, half_w, half_d)
+        let (half_w, half_d, radial_offset) = coil_outer_half_extents(coil, params);
+        winding_pack_with_frames_offset(&coil.points, &fr, half_w, half_d, radial_offset)
     }
 }
 
@@ -656,7 +716,7 @@ pub fn u_channel_inboard_relief_from_params_framed(
     inboard_half_depth_mm: f64,
     cylindrical_radius_le_m: Option<f64>,
 ) -> Mesh {
-    let (half_w, half_d) = coil_outer_half_extents(coil, params);
+    let (half_w, half_d, _radial_offset) = coil_outer_half_extents(coil, params);
     u_channel_inboard_relief_with_frames(
         &coil.points,
         &coil_frames(coil, params.winding_r0),

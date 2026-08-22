@@ -612,3 +612,116 @@ fn winding_pack_framed_is_unchanged_for_banana_coils() {
         "banana as-built pack must stay identical to the pre-umbilic rect sweep"
     );
 }
+
+/// A raw Boozer-surface JSON carries no hardware information, so the section it
+/// is rendered and audited at is a decision the viewer makes on its behalf. That
+/// decision used to be the Type KK 46.1772 x 16.256 mm pack; it is now the
+/// measured run-of-path section of the corrected 52 mm customer sweep. Pin it,
+/// because nothing else in the suite did — this change was invisible to all 391
+/// existing tests.
+#[test]
+fn raw_boozer_json_renders_at_the_measured_52mm_section() {
+    let artifact = hbt_clearance_core::decode_boozer_surface_json(
+        include_str!("fixtures/boozer_raw_edge_m13.json"),
+        "boozer_raw_edge_m13.json",
+    )
+    .expect("raw fixture should decode");
+
+    let params = artifact.to_params();
+    assert_eq!(params.bracket_w_mm, hbt_clearance_core::STEP_52MM_WIDTH_MM);
+    assert_eq!(params.bracket_d_mm, hbt_clearance_core::STEP_52MM_DEPTH_MM);
+    assert_eq!(
+        params.bracket_d_offset_mm, 0.0,
+        "the run-of-path section is centred on the centerline to 0.001 mm rms"
+    );
+    assert_ne!(
+        params.bracket_d_mm, 16.256,
+        "must no longer fall back to the Type KK depth"
+    );
+}
+
+/// The fallback is a fallback: an artifact that states its own contract keeps it.
+/// Guards against the decode default leaking onto the viewer-JSON path, which
+/// would silently restate every delivered receipt's envelope.
+#[test]
+fn a_stated_hardware_contract_still_beats_the_52mm_fallback() {
+    let mut artifact = hbt_clearance_core::decode_boozer_surface_json(
+        include_str!("fixtures/boozer_raw_edge_m13.json"),
+        "boozer_raw_edge_m13.json",
+    )
+    .expect("raw fixture should decode");
+
+    artifact.hardware_contract = Some(hbt_clearance_core::RenderHardwareContract {
+        contract_id: "type_kk_legacy".to_string(),
+        bracket_width_mm: 46.1772,
+        bracket_depth_mm: 16.256,
+        bracket_depth_offset_mm: 0.0,
+        orientation: None,
+    });
+
+    let params = artifact.to_params();
+    assert_eq!(params.bracket_w_mm, 46.1772);
+    assert_eq!(params.bracket_d_mm, 16.256);
+}
+
+/// A zero offset must reproduce the historical symmetric sweep bit-for-bit, and a
+/// non-zero offset must actually move the solid radially by that amount — not
+/// resize it. Asserted on the swept mesh, not on the parameter that produced it.
+#[test]
+fn radial_offset_translates_the_pack_without_resizing_it() {
+    let coil = [
+        [0.9, 0.0, 0.0],
+        [0.0, 0.9, 0.0],
+        [-0.9, 0.0, 0.0],
+        [0.0, -0.9, 0.0],
+    ];
+    let fr = frames(&coil, 0.903);
+    let (half_w, half_d) = (0.0262782, 0.00654105);
+    let offset = 0.0025;
+
+    let centred = hbt_clearance_core::winding_pack_with_frames(&coil, &fr, half_w, half_d);
+    let same = hbt_clearance_core::winding_pack_with_frames_offset(&coil, &fr, half_w, half_d, 0.0);
+    assert_eq!(
+        centred.positions, same.positions,
+        "offset 0.0 must be bit-identical to the symmetric sweep"
+    );
+
+    let shifted =
+        hbt_clearance_core::winding_pack_with_frames_offset(&coil, &fr, half_w, half_d, offset);
+    assert_eq!(shifted.positions.len(), centred.positions.len());
+    assert_eq!(
+        shifted.indices, centred.indices,
+        "topology must be unchanged"
+    );
+
+    // The offset shifts both radial faces by the same amount, so the sweep is a
+    // pure translation along each station's own radial direction: every vertex
+    // must move by exactly `offset`, and none may move by any other distance.
+    // (Cylindrical radius is the wrong probe here -- a corner's radius mixes in
+    // the tangential half-width, which is why the span test it replaces failed.)
+    let displacements: Vec<f64> = centred
+        .positions
+        .iter()
+        .zip(shifted.positions.iter())
+        .map(|(a, b)| {
+            let d = [
+                (b[0] - a[0]) as f64,
+                (b[1] - a[1]) as f64,
+                (b[2] - a[2]) as f64,
+            ];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        })
+        .collect();
+    let worst = displacements
+        .iter()
+        .map(|d| (d - offset).abs())
+        .fold(0.0_f64, f64::max);
+    // Mesh positions are stored as f32, so at a ~0.9 m radius the representable
+    // resolution is ~1e-7 m. 1e-6 m is comfortably above that noise floor and
+    // 2500x below the 2.5 mm offset being asserted, so it still fails loudly if
+    // the sweep scales instead of translating.
+    assert!(
+        worst < 1e-6,
+        "every vertex must translate by exactly the offset; worst deviation {worst:e} m"
+    );
+}

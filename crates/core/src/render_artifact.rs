@@ -8,6 +8,7 @@
 //! metre-frame centerlines, optional display meshes, optional flux-surface
 //! meshes, and source provenance.
 
+use crate::params::{STEP_52MM_DEPTH_MM, STEP_52MM_WIDTH_MM};
 use crate::{Coil, CoilSet, Frame, Mesh, Params, Point, UmbilicSection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -80,6 +81,7 @@ impl BoozerRenderArtifact {
         if let Some(contract) = &self.hardware_contract {
             params.bracket_w_mm = contract.bracket_width_mm;
             params.bracket_d_mm = contract.bracket_depth_mm;
+            params.bracket_d_offset_mm = contract.bracket_depth_offset_mm;
         }
         params.tf_ka = self.tf_current_ka;
         params
@@ -181,8 +183,31 @@ pub struct RenderHardwareContract {
     pub contract_id: String,
     pub bracket_width_mm: f64,
     pub bracket_depth_mm: f64,
+    /// Radial displacement of the section centre from the centerline, mm,
+    /// positive outboard. Absent in every artifact written before this field
+    /// existed, which `serde(default)` reads as the centred section they meant.
+    #[serde(default)]
+    pub bracket_depth_offset_mm: f64,
     #[serde(default)]
     pub orientation: Option<String>,
+}
+
+/// The measured run-of-path section of the corrected 52 mm customer sweep, as a
+/// hardware contract. Used as the fallback for a raw Boozer-surface JSON, which
+/// carries no hardware information of its own and would otherwise be rendered
+/// and audited at the Type KK 46.1772 x 16.256 mm default — a section this
+/// machine no longer uses. See [`STEP_52MM_WIDTH_MM`] for provenance and for what
+/// the constant section deliberately omits.
+pub fn step_52mm_hardware_contract() -> RenderHardwareContract {
+    RenderHardwareContract {
+        contract_id: "step_52mm_run_of_path_c9794e82".to_string(),
+        bracket_width_mm: STEP_52MM_WIDTH_MM,
+        bracket_depth_mm: STEP_52MM_DEPTH_MM,
+        // Measured on the centerline to 0.001 mm rms: the run-of-path section is
+        // centred. The boss is the only asymmetry and it is not modelled here.
+        bracket_depth_offset_mm: 0.0,
+        orientation: None,
+    }
 }
 
 /// One rendered coil centerline.
@@ -583,6 +608,14 @@ fn validate_hardware_contract(
             || !contract.bracket_depth_mm.is_finite()
             || contract.bracket_width_mm <= 0.0
             || contract.bracket_depth_mm <= 0.0
+        {
+            return Err(RenderArtifactError::InvalidHardwareContract);
+        }
+        // An offset that reaches half the depth puts one face of the section on
+        // the centerline; beyond that the profile inverts and sweeps a negative
+        // half-depth, so reject it here rather than emit an inside-out solid.
+        if !contract.bracket_depth_offset_mm.is_finite()
+            || contract.bracket_depth_offset_mm.abs() >= contract.bracket_depth_mm / 2.0
         {
             return Err(RenderArtifactError::InvalidHardwareContract);
         }

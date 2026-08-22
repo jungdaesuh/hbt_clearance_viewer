@@ -8,8 +8,10 @@
 //! It routes through the exact same swept-solid engine the GUI hardware report
 //! uses (`coil_pair_contacts` for pairs; the cached `MachineShapes::machine_report`
 //! for statics), so its numbers are the GUI's numbers by construction — the
-//! banana U-channel is the canonical 46.1772 × 16.256 mm envelope
-//! (`Params::default`), and each umbilic coil sweeps its as-built Type-KK jacket
+//! banana U-channel is the measured run-of-path section of the corrected 52 mm
+//! customer sweep (52.5564 × 13.0821 mm, supplied by `decode_boozer_surface_json`
+//! via `step_52mm_hardware_contract`, NOT `Params::default`), and each umbilic
+//! coil sweeps its as-built Type-KK jacket
 //! (27.5844 × 16.256 mm, overridable via `--umb-jacket-{w,d}-mm`) via its
 //! supplied design frame (`Coil::is_umbilic`).
 //!
@@ -50,10 +52,12 @@
 //!                                       (default 0 = as-installed; NOMINAL vectors — the
 //!                                       as-built ROMER tracks deviate ≤~2°, ≤0.5 mm at 13 mm)
 //!       [--bracket-w-mm W]              override the banana U-channel bracket width
-//!                                       (default = the artifact's canonical 46.1772 mm;
-//!                                       15 = the proposed ENG-1 casing slimming scenario)
+//!                                       (default = the measured 52.5564 mm 52 mm-sweep
+//!                                       section; 15 = the proposed ENG-1 casing slimming
+//!                                       scenario)
 //!       [--bracket-d-mm D]              override the banana U-channel bracket depth
-//!                                       (default = the artifact's canonical 16.256 mm)
+//!                                       (default = the measured 13.0821 mm 52 mm-sweep
+//!                                       section)
 //!       [--umb-jacket-w-mm W]           override the umbilic Type-KK jacket outer width
 //!                                       (default = the as-built 27.5844 mm / 1.086 in;
 //!                                       41 = the re-laid slim-jacket candidate)

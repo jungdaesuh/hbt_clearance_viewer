@@ -34,6 +34,17 @@ pub struct Params {
     pub bracket_w_mm: f64,
     /// U-channel frame outer depth (radial), mm; compared against coil↔wall room.
     pub bracket_d_mm: f64,
+    /// Radial displacement of the section centre from the centerline, mm,
+    /// positive outboard. `0.0` (the default) is a section centred on the
+    /// centerline and reproduces the historical symmetric sweep bit-for-bit.
+    ///
+    /// Exists because a real customer sweep need not be centred: the corrected
+    /// 52 mm STEP carries a one-sided radially-outboard boss. This displaces the
+    /// swept solid; it does NOT change `bracket_d_mm`, which stays the single
+    /// source of truth for total radial depth and for the analytic scalars in
+    /// `clearance.rs`.
+    #[serde(default)]
+    pub bracket_d_offset_mm: f64,
     /// Optional override of the umbilic jacket outer width (tangential), mm.
     /// `None` = the as-built Type KK jacket width (1.086 in / 27.5844 mm). Set
     /// only by what-if audits (e.g. a re-laid slim jacket); the clearance engine
@@ -58,6 +69,27 @@ pub struct Params {
     pub tf_ka: Option<f64>,
 }
 
+/// Run-of-path tangential width of the corrected 52 mm customer sweep, mm.
+///
+/// Measured from `smoothed_id_r00p906_a0p145_trunc32_surfsearch_b6_s3_r0p9060_\
+/// a0p145__909_910_coil1_sweep.step` (sha256 `c9794e82…`) at 775 stations:
+/// constant across 723 of them with std 0.0057 mm. The same procedure recovers
+/// the known 46.1772 x 16.256 mm calibration sweep to <6e-11 mm, so the
+/// instrument is calibrated, not assumed.
+///
+/// Receipt: autoresearch `campaigns/o32_a0p142_52mm_2mm_clearance_repair_2026-08-21/`
+/// `phi_edit/envelope/ENVELOPE_TRUTH.json`, key `ANSWER.run_of_path_pair_width_x_depth_mm`.
+pub const STEP_52MM_WIDTH_MM: f64 = 52.5564;
+
+/// Run-of-path radial depth of that same sweep, mm (std 0.0017 mm over 723
+/// stations; section centre on the centerline to 0.001 mm rms, hence no offset).
+///
+/// NOT represented by this constant: the one-sided radially-outboard boss at
+/// stations 767–831, where depth reaches 18.161 mm (envelope v_max +11.6205 mm).
+/// A constant section cannot carry a feature that exists on 52 of 775 stations;
+/// modelling it needs a station-dependent profile.
+pub const STEP_52MM_DEPTH_MM: f64 = 13.0821;
+
 impl Default for Params {
     /// The canonical Type KK HBT-EP banana-coil contract values. CSV metadata
     /// overlays these via [`Params::apply_meta`].
@@ -73,6 +105,7 @@ impl Default for Params {
             winding_a: 0.142,
             bracket_w_mm: 46.1772,
             bracket_d_mm: 16.256,
+            bracket_d_offset_mm: 0.0,
             umb_jacket_w_mm: None,
             umb_jacket_d_mm: None,
             cable_d_mm: 10.0,
@@ -110,6 +143,7 @@ impl Params {
                 "shell_r0_m" => set_num(&mut self.shell_r0, value),
                 "bracket_width_mm" => set_num(&mut self.bracket_w_mm, value),
                 "bracket_depth_mm" => set_num(&mut self.bracket_d_mm, value),
+                "bracket_depth_offset_mm" => set_num(&mut self.bracket_d_offset_mm, value),
                 "tf_current_ka" => self.tf_ka = value.trim().parse().ok(),
                 "run_id" => self.run_id = value.trim().to_string(),
                 _ => {}

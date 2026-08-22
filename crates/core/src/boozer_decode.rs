@@ -35,8 +35,8 @@
 //! so an unknown curve `@class` is a hard, loud error rather than a silent skip.
 
 use crate::render_artifact::{
-    BoozerRenderArtifact, BoozerRenderSource, RenderedCoil, ARTIFACT_TYPE, COORDINATE_FRAME,
-    SCHEMA_VERSION,
+    step_52mm_hardware_contract, BoozerRenderArtifact, BoozerRenderSource, RenderedCoil,
+    ARTIFACT_TYPE, COORDINATE_FRAME, SCHEMA_VERSION,
 };
 use crate::simson_graph::{
     as_f64, as_i64, as_u64, parse_parenthesized_indices, sanitize_non_finite, Graph,
@@ -268,7 +268,13 @@ pub fn decode_boozer_surface_json(
         units: "m".to_string(),
         coordinate_frame: COORDINATE_FRAME.to_string(),
         winding_surface: None,
-        hardware_contract: None,
+        // A raw Boozer-surface JSON carries no hardware information. Rendering
+        // and auditing it at the Type KK 46.1772 x 16.256 mm default silently
+        // depicted a section this machine no longer uses; the measured
+        // run-of-path section of the corrected 52 mm sweep is the honest
+        // fallback. A viewer artifact that states its own contract still wins,
+        // because that path never reaches here.
+        hardware_contract: Some(step_52mm_hardware_contract()),
         tf_current_ka: tf_current_a.map(|current| current / 1000.0),
         coils,
         generated_meshes: Vec::new(),
