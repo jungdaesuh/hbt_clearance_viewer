@@ -62,8 +62,8 @@ pub use shell_layout::{
     ShellSegment,
 };
 pub use step_shape::{
-    accessory_meshes, arc_fractions, basis_displacement_mm, buried_accessories, parting_rings,
-    sweep_measured, Accessory, PartingLine, ShapeProfile, Station, MEASURED,
+    accessory_meshes, arc_fractions, basis_displacement_mm, interpenetrating_accessories,
+    parting_rings, sweep_measured, Accessory, PartingLine, ShapeProfile, Station, MEASURED,
 };
 pub use surface_fourier::{
     decode_flux_surface_json, decode_flux_surface_render_artifact,

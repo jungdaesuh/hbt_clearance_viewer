@@ -641,13 +641,19 @@ pub fn trimesh_from_mesh(mesh: &geom::Mesh) -> Result<TriMesh, MeshToTriMeshErro
 /// [`trimesh_from_mesh`] with [`TriMeshFlags::ORIENTED`], for static-hardware
 /// **target** meshes: the flag precomputes pseudo-normals once at build time,
 /// which is what makes `PointProjection::is_inside` winding-derived — the
-/// containment signal [`region_depth_mm`] classifies coil vertices with
+/// containment signal [`region_depth_mm`] classifies coil vertices with.
+///
+/// API footgun, measured on parry3d 0.28 with a unit cube: only
+/// `project_local_point_and_get_location` and `contains_local_point` honor the
+/// pseudo-normals. Plain `project_local_point` returns `is_inside == false`
+/// for an interior point even on an ORIENTED mesh, so any containment check
+/// routed through it is silently vacuous
 /// (parry3d 0.28.0, `src/query/point/point_composite_shape.rs`). The flag
 /// changes no vertex/index data, so distance/closest-point results are
 /// identical to a plain build. On a non-watertight target the classification
 /// degrades to the nearest-face winding test (still the locally correct sign
 /// for a wall crossing), never to a silent failure.
-fn oriented_target_trimesh(mesh: &geom::Mesh) -> Result<TriMesh, MeshToTriMeshError> {
+pub(crate) fn oriented_target_trimesh(mesh: &geom::Mesh) -> Result<TriMesh, MeshToTriMeshError> {
     let (vertices, indices) = trimesh_buffers(mesh)?;
     TriMesh::with_flags(vertices, indices, TriMeshFlags::ORIENTED)
         .map_err(MeshToTriMeshError::InvalidTriMesh)

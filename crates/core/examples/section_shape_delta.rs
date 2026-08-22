@@ -23,8 +23,8 @@
 use std::time::Instant;
 
 use hbt_clearance_core::{
-    basis_displacement_mm, buried_accessories, coil_assembly_from_params_framed, coil_frames,
-    coil_pair_contacts, decode_boozer_surface_json, parse_boozer_render_artifact,
+    basis_displacement_mm, coil_assembly_from_params_framed, coil_frames, coil_pair_contacts,
+    decode_boozer_surface_json, interpenetrating_accessories, parse_boozer_render_artifact,
     BoozerRenderArtifact, CoilSet, Params, SectionShape, MEASURED,
 };
 
@@ -119,13 +119,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     for coil in coils.iter().filter(|c| !c.is_umbilic()) {
         let fr = coil_frames(coil, measured.winding_r0);
-        let buried = buried_accessories(&MEASURED, &coil.points, &fr);
-        if !buried.is_empty() {
+        let clash = interpenetrating_accessories(&MEASURED, &coil.points, &fr);
+        if !clash.is_empty() {
             println!(
-                "WARNING {}: {} accessor(ies) replayed *inside* the conductor: {buried:?}. \
-                 They add nothing to the envelope and make the audited solid self-intersecting.",
-                coil.id,
-                buried.len()
+                "WARNING {}: accessories replayed into the conductor {clash:?} \
+                 (name, penetrating vertices). The fused solid self-intersects there, \
+                 so its penetration depths are not trustworthy.",
+                coil.id
             );
         }
     }

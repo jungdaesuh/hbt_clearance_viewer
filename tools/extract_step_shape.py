@@ -488,6 +488,47 @@ def alignment_residual(previous: np.ndarray, ring: np.ndarray) -> float:
     return float(np.linalg.norm(ring - previous, axis=1).mean())
 
 
+def outboard_face_roll(ring: np.ndarray) -> float:
+    """Roll (rad) of the section's outboard flat face relative to the u-axis.
+
+    The physical roll estimator. A principal-axis angle is biased by the
+    section's asymmetric leg feet (validated: de-rolling by it *increases* the
+    depth spread), whereas the outboard face is genuinely flat -- fitted rms
+    0.0016 mm on run-of-path stations -- so its slope reads the frame
+    disagreement directly. NaN when the face band is too sparse to fit.
+    """
+    v_max = ring[:, 1].max()
+    band = (ring[:, 1] > v_max - 0.8) & (np.abs(ring[:, 0] - ring[:, 0].mean()) < 18.0)
+    if band.sum() < 6:
+        return float("nan")
+    x, y = ring[band, 0], ring[band, 1]
+    k = np.linalg.lstsq(np.vstack([x, np.ones(len(x))]).T, y, rcond=None)[0][0]
+    return float(np.arctan(k))
+
+
+def deroll(ring: np.ndarray, phi: float) -> np.ndarray:
+    """`ring` rotated about its centroid so a face at slope `phi` reads flat."""
+    c = ring.mean(axis=0)
+    q = ring - c
+    cp, sp = np.cos(phi), np.sin(phi)
+    return np.column_stack([cp * q[:, 0] + sp * q[:, 1], -sp * q[:, 0] + cp * q[:, 1]]) + c
+
+
+def outline_distance(a: np.ndarray, b: np.ndarray) -> float:
+    """Mean distance from `b`'s vertices to `a`'s closed polyline, mm.
+
+    The geometric neighbour metric. The per-vertex residual conflates
+    parameterization slide along the outline (harmless to the swept solid) with
+    true shape change; this one measures only the outline. The per-vertex
+    residual stays as the reversal guard, because a reversed ring has *zero*
+    outline distance and only the per-vertex figure catches it.
+    """
+    from shapely.geometry import LineString, Point as ShapelyPoint
+
+    line = LineString(np.vstack([a, a[:1]]))
+    return float(np.mean([line.distance(ShapelyPoint(p)) for p in b]))
+
+
 def aligned_ring(poly: Polygon, count: int, previous: np.ndarray | None) -> np.ndarray:
     """Resample `poly` into `count` points corresponding to `previous`.
 
@@ -736,6 +777,37 @@ def main() -> None:
         raise SystemExit("no readable stations; refusing to write an empty profile")
     widths = np.array([s["width_mm"] for s in stations])
     depths = np.array([s["depth_mm"] for s in stations])
+
+    # -- registration roll + right-section extents -------------------------
+    # The delivered sweep's frame rolls a fraction of a degree relative to the
+    # design winding frame along the path. A rolled section's ptp extents are
+    # inflated (depth by ~34 mm of lever per radian here), which is exactly what
+    # made the raw medians look like a disagreement with the source receipt.
+    # The roll is REPORTED and the shipped rings keep it -- the same
+    # keep-and-report treatment as the lateral wander -- but the right-section
+    # extents below are measured with it removed, because those are the numbers
+    # comparable against a receipt measured in the sweep's own frame.
+    rings = [np.array(s["uv_mm"]) for s in stations]
+    rolls = np.array([outboard_face_roll(r) for r in rings])
+    clean = (
+        np.isfinite(rolls)
+        & (np.abs(widths - np.median(widths)) < 0.15)
+        & (np.abs(depths - np.median(depths)) < 0.25)
+    )
+    derolled = [deroll(r, phi) for r, phi in zip(rings, np.nan_to_num(rolls))]
+    rs_w = np.array([np.ptp(r[:, 0]) for r in derolled])[clean]
+    rs_d = np.array([np.ptp(r[:, 1]) for r in derolled])[clean]
+    roll_deg = np.degrees(rolls[np.isfinite(rolls)])
+
+    # -- geometric neighbour continuity -------------------------------------
+    # Only truly adjacent pairs (no rejection gap between them): a pair
+    # bridging a rejected feature zone legitimately differs.
+    station_arc = np.array([s["s"] for s in stations]) * cl.length
+    outline_deltas = [
+        outline_distance(a, b)
+        for a, b, gap in zip(rings, rings[1:], np.diff(station_arc))
+        if gap < 6.0
+    ]
     print(f"stations: {len(stations)} readable, {len(outliers)} rejected")
     for reason, count in sorted(
         Counter(o["reason"] for o in outliers).items(), key=lambda kv: -kv[1]
@@ -745,7 +817,14 @@ def main() -> None:
     print(f"  depth  mean {depths.mean():.4f} std {depths.std():.4f} mm")
     print(f"  ring fidelity max {max(fidelity):.4f} mm at {args.profile_verts} verts")
     print(f"  neighbour alignment max {max(residuals):.4f} mm mean {np.mean(residuals):.4f} mm")
-    print(f"  run-of-path width {median_width:.4f} mm (+/-{WIDTH_AGREEMENT_MM} accepted)")
+    print(f"  width gate centre {median_width:.4f} mm (+/-{WIDTH_AGREEMENT_MM} accepted)")
+    print(f"  right section (de-rolled, {clean.sum()} clean stations): "
+          f"{np.median(rs_w):.4f} x {np.median(rs_d):.4f} mm "
+          f"(std {rs_w.std():.4f} / {rs_d.std():.4f})")
+    print(f"  face roll: median {np.median(roll_deg):+.4f} deg, "
+          f"range [{roll_deg.min():+.3f}, {roll_deg.max():+.3f}] (reported, kept in rings)")
+    print(f"  neighbour outline continuity: mean {np.mean(outline_deltas):.4f} mm "
+          f"max {np.max(outline_deltas):.4f} mm")
     print(f"  centroid track u [{centroids[:, 0].min():+.2f}, {centroids[:, 0].max():+.2f}] "
           f"v [{centroids[:, 1].min():+.2f}, {centroids[:, 1].max():+.2f}] mm (reported, not corrected)")
 
@@ -855,8 +934,38 @@ def main() -> None:
                                  "mean": round(float(np.mean(fidelity)), 4)},
             "neighbour_alignment_mm": {"max": round(float(max(residuals)), 4),
                                        "mean": round(float(np.mean(residuals)), 4)},
-            "run_of_path_width_mm": round(median_width, 4),
+            # Centre of the width-agreement gate: the median over every cut in
+            # the sanity band, INCLUDING oblique turn cuts. A gate reference,
+            # not the section's width -- that is `run_of_path_right_section_mm`.
+            "width_gate_center_mm": round(median_width, 4),
             "width_agreement_mm": WIDTH_AGREEMENT_MM,
+            # The section as the hardware receipt would measure it: clean
+            # stations (both extents near median), each de-rolled by its own
+            # outboard-face slope. On this source these reproduce the
+            # ENVELOPE_TRUTH values plus this tool's calibration bias to
+            # microns; the shipped rings themselves keep the roll.
+            "run_of_path_right_section_mm": {
+                "width": round(float(np.median(rs_w)), 4),
+                "width_std": round(float(rs_w.std()), 4),
+                "depth": round(float(np.median(rs_d)), 4),
+                "depth_std": round(float(rs_d.std()), 4),
+                "clean_stations": int(clean.sum()),
+            },
+            "face_roll_deg": {
+                "median": round(float(np.median(roll_deg)), 4),
+                "abs_mean": round(float(np.abs(roll_deg).mean()), 4),
+                "min": round(float(roll_deg.min()), 4),
+                "max": round(float(roll_deg.max()), 4),
+                "track": [round(float(x), 3) for x in np.degrees(np.nan_to_num(rolls))],
+            },
+            "neighbour_outline_mm": {
+                "mean": round(float(np.mean(outline_deltas)), 4),
+                "max": round(float(np.max(outline_deltas)), 4),
+                "note": "outline-to-outline distance between truly adjacent kept "
+                        "stations; the per-vertex neighbour_alignment_mm figure "
+                        "above it is parameterization slide plus this, kept only "
+                        "as the ring-reversal guard",
+            },
             # Reported, not corrected. The centroid track is flat over most of the
             # path and moves only at the turns and at the inlet, so it measures
             # cut quality and real features rather than a centerline offset.

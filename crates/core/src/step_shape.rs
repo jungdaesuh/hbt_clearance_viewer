@@ -33,6 +33,21 @@
 //! crown doubles back on itself the two limbs cross one cut plane, and rejecting
 //! is the only honest answer available to a plane-cut instrument.
 //!
+//! The table reconciles with its source receipt to microns once the reference
+//! frames are separated. The delivered sweep's frame **rolls** up to ±0.6°
+//! against the design winding frame along the run of path (outboard-face
+//! slope, the estimator validated by this very reconciliation); a rolled
+//! section's ptp extents read fat, ~34 mm of lever per radian on depth. The
+//! receipt's `run_of_path_right_section_mm` — clean stations, each de-rolled —
+//! measures 52.5675 × 13.1319 mm against the source receipt's 52.5564 × 13.0821
+//! plus this instrument's +0.0125 / +0.0473 calibration bias: agreement to
+//! 1.5 µm and 3 µm. The shipped rings **keep** the roll, the same
+//! keep-and-report treatment as the lateral wander; `face_roll_deg` in the
+//! receipt carries the track. Neighbouring station *outlines* agree to
+//! 0.109 mm mean (`neighbour_outline_mm`); the larger per-vertex figure beside
+//! it is parameterization slide along the outline, harmless to the swept solid
+//! and retained only because it is the metric that catches a reversed ring.
+//!
 //! # Arc-length replay
 //!
 //! Stations are indexed by normalized arc length `s ∈ [0, 1)` along the
@@ -55,9 +70,10 @@
 //! - **The accessories.** They are rigid solids seated at a fixed `s/L`. On the
 //!   generating centerline they stand proud of the conductor by 30.9–35.9 mm,
 //!   which is what makes them worth auditing; on a sufficiently different path
-//!   they can migrate *inside* it, contributing nothing to the envelope and
-//!   making the fused assembly self-intersecting. [`buried_accessories`] reports
-//!   that rather than leaving it silent.
+//!   they migrate into it, making the fused assembly self-intersecting and the
+//!   depth walk's classification meaningless there.
+//!   [`interpenetrating_accessories`] reports that rather than leaving it
+//!   silent.
 
 use std::sync::LazyLock;
 
@@ -321,41 +337,56 @@ pub fn basis_displacement_mm(profile: &ShapeProfile, coil: &[Point], winding_r0:
         / MM_TO_M
 }
 
-/// Whether any accessory solid ends up *inside* the swept conductor when the
-/// table is replayed onto `coil` — the signal that arc-length replay has broken
-/// down for this design.
+/// The accessory solids that *interpenetrate* the swept conductor when the
+/// table is replayed onto `coil` — the signal that arc-length replay has
+/// broken down for this design.
 ///
-/// The accessories are rigid solids seated at a fixed `s/L`. On the centerline
-/// they were cut from they sit proud of the conductor, which is what makes them
-/// worth auditing. On a centerline shaped differently enough they can migrate
-/// into the conductor, where they contribute nothing to the outer envelope and
-/// make the fused assembly self-intersecting — at which point the containment
-/// walk behind [`crate::interference::PairContact::deepest_mm`] is measuring
-/// against interior faces.
+/// The accessories are rigid solids seated at a fixed `s/L`. On the generating
+/// centerline they sit clear of the conductor, which is what makes them worth
+/// auditing. On a centerline shaped differently enough they migrate into it,
+/// and then the fused assembly is self-intersecting — at which point the
+/// containment walk behind [`crate::interference::PairContact::deepest_mm`] is
+/// classifying against interior faces and its depths stop meaning anything.
+/// Even one penetrating vertex is that condition; full burial is not even
+/// geometrically possible (a ~35 mm block cannot fit inside a 3 mm wall), so a
+/// full-burial criterion would never fire. This replaces exactly such a
+/// detector, which was doubly vacuous: it demanded full burial, and it asked
+/// parry's plain `project_local_point` for `is_inside`, which never reports
+/// containment on a `TriMesh` — only `contains_local_point` /
+/// `project_local_point_and_get_location` on an ORIENTED mesh do (measured on
+/// a unit cube, parry3d 0.28).
 ///
-/// Returns the names of the offending accessories. Empty is the healthy case,
-/// and is what the generating centerline gives.
-pub fn buried_accessories(profile: &ShapeProfile, coil: &[Point], fr: &[Frame]) -> Vec<String> {
+/// Returns `(name, penetrating_vertex_count)` per offending accessory. Empty
+/// is the healthy case. Vertex-based, so a face crossing the conductor without
+/// carrying a vertex inside it is not caught; the accessories are tessellated
+/// at ~5 mm edges against a 3 mm wall, which makes that window narrow but not
+/// zero.
+pub fn interpenetrating_accessories(
+    profile: &ShapeProfile,
+    coil: &[Point],
+    fr: &[Frame],
+) -> Vec<(String, usize)> {
     use parry3d::math::Vector;
     use parry3d::query::PointQuery;
-    let Ok(sweep) = crate::interference::trimesh_from_mesh(&sweep_measured(profile, coil, fr))
+    let Ok(sweep) =
+        crate::interference::oriented_target_trimesh(&sweep_measured(profile, coil, fr))
     else {
         return Vec::new();
     };
     accessory_meshes(profile, coil, fr)
         .into_iter()
-        .filter(|(_, mesh)| {
-            mesh.positions.iter().all(|p| {
-                sweep
-                    .project_local_point(Vector::new(p[0], p[1], p[2]), true)
-                    .is_inside
-            })
+        .filter_map(|(name, mesh)| {
+            let hits = mesh
+                .positions
+                .iter()
+                .filter(|p| sweep.contains_local_point(Vector::new(p[0], p[1], p[2])))
+                .count();
+            (hits > 0).then_some((name, hits))
         })
-        .map(|(name, _)| name)
         .collect()
 }
 
-/// Normalized cumulative arc length of each point of a **closed** centerline,
+/// Normalized cumulative arc length of each point of a **closed** centerline,/// Normalized cumulative arc length of each point of a **closed** centerline,
 /// in `[0, 1)`, anchored at index 0 and increasing with index.
 ///
 /// This is the replay convention documented on [`ShapeProfile`]: it is what maps

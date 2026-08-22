@@ -511,20 +511,333 @@ fn a_different_winding_radius_visibly_rotates_the_section() {
     );
 }
 
-/// On the centerline the accessories were cut from they sit proud of the
-/// conductor — that is what makes them worth auditing under `5c`. The detector
-/// must agree, or it is not measuring what it claims.
+/// The interpenetration detector must actually fire. On the circular ring
+/// fixture the replayed accessories genuinely cut into the sweep (13–25
+/// vertices each, established with an f64 ray-parity oracle independent of
+/// parry), so all nine must be reported. Its predecessor passed a test like
+/// this vacuously twice over: it demanded full burial — geometrically
+/// impossible for a 35 mm block against a 3 mm wall — and it read `is_inside`
+/// from parry's plain `project_local_point`, which never reports containment
+/// on a TriMesh.
 #[test]
-fn accessories_are_not_buried_on_a_faithful_replay() {
-    let coil = ring(512);
-    let r0 = MEASURED.frame_winding_r0_m();
-    let fr = hbt_clearance_core::coil_frames(&coil, r0);
-    let buried = hbt_clearance_core::buried_accessories(&MEASURED, &coil.points, &fr);
-    // A clean circular ring is not the generating centerline, so this asserts
-    // the detector runs and returns a definite answer rather than pinning a
-    // specific set; the generating-centerline case is covered by the receipt.
+fn the_interpenetration_detector_fires_on_the_ring_fixture() {
+    let coil = ring(96);
+    let fr = hbt_clearance_core::coil_frames(&coil, MEASURED.frame_winding_r0_m());
+    let clash = hbt_clearance_core::interpenetrating_accessories(&MEASURED, &coil.points, &fr);
+    assert_eq!(
+        clash.len(),
+        MEASURED.accessories().len(),
+        "oracle says every accessory penetrates the sweep on this fixture; \
+         detector reported only {clash:?}"
+    );
+    for (name, hits) in &clash {
+        assert!(*hits > 0, "{name} reported with zero penetrating vertices");
+    }
+}
+
+/// …and on real non-generating banana geometry it fires too — that is a
+/// measured fact this test pins, not a defect it tolerates. The joint clamps
+/// wrap the channel with millimetre clearance, so a rigid s/L replant onto a
+/// path with different local curvature seats them *into* the conductor: on the
+/// committed edge_m13 fixture every one of the nine accessories penetrates
+/// every coil (11–25 vertices each on banana_001). Only the generating
+/// centerline replays clean. Downstream meaning: on such designs the fused
+/// audited solid self-intersects around the clamps, and penetration *depths*
+/// (never gaps) are unreliable in those pockets — which is exactly why
+/// `section_shape_delta` prints the warning this detector feeds.
+#[test]
+fn real_non_generating_coils_seat_the_clamps_into_the_conductor() {
+    let artifact = hbt_clearance_core::decode_boozer_surface_json(
+        include_str!("fixtures/boozer_raw_edge_m13.json"),
+        "boozer_raw_edge_m13.json",
+    )
+    .expect("raw fixture should decode");
+    let params = artifact.to_params();
+    for coil in artifact.to_coil_set().iter() {
+        let fr = hbt_clearance_core::coil_frames(coil, params.winding_r0);
+        let clash = hbt_clearance_core::interpenetrating_accessories(&MEASURED, &coil.points, &fr);
+        assert!(
+            !clash.is_empty(),
+            "coil {}: no accessory interpenetration reported. If a change made \
+             real replays seat cleanly, celebrate — and update this pin plus the \
+             self-intersection caveats in step_shape.rs and the docs.",
+            coil.id
+        );
+    }
+}
+
+// --- suspicion 3: parry containment on multi-component assemblies -----------
+
+/// Signed volume (×6) of a mesh via the divergence theorem: positive iff the
+/// winding is globally outward — the invariant parry's pseudo-normal
+/// containment classification rests on.
+fn signed_volume_x6(mesh: &hbt_clearance_core::Mesh) -> f64 {
+    mesh.indices
+        .chunks_exact(3)
+        .map(|f| {
+            let p = |i: u32| {
+                let v = mesh.positions[i as usize];
+                [v[0] as f64, v[1] as f64, v[2] as f64]
+            };
+            let (a, b, c) = (p(f[0]), p(f[1]), p(f[2]));
+            a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0])
+        })
+        .sum()
+}
+
+/// Every accessory must be wound outward once replayed into world space. The
+/// sweep normalises its own winding; the accessories come from tessellated STL
+/// via the extraction tool and are trusted as-is, so this is the invariant test
+/// that keeps the depth-walk classification honest across table regenerations.
+#[test]
+fn accessories_are_wound_outward_in_world_space() {
+    let coil = ring(96);
+    let fr = hbt_clearance_core::coil_frames(&coil, MEASURED.frame_winding_r0_m());
+    for (name, mesh) in hbt_clearance_core::accessory_meshes(&MEASURED, &coil.points, &fr) {
+        let vol = signed_volume_x6(&mesh);
+        assert!(
+            vol > 0.0,
+            "accessory {name} is wound inward (signed volume {vol:.3e}); parry's \
+             pseudo-normals would classify its neighbourhood inside-out"
+        );
+    }
+}
+
+/// Ray-parity inside/outside oracle, independent of parry: count crossings of a
+/// +X ray in f64. Returns `None` when a crossing is too close to a triangle
+/// edge or to the probe itself to call — the caller jitters and retries.
+fn ray_parity_inside(mesh: &hbt_clearance_core::Mesh, p: [f64; 3]) -> Option<bool> {
+    let mut crossings = 0usize;
+    for f in mesh.indices.chunks_exact(3) {
+        let v = |i: u32| {
+            let q = mesh.positions[i as usize];
+            [q[0] as f64, q[1] as f64, q[2] as f64]
+        };
+        let (a, b, c) = (v(f[0]), v(f[1]), v(f[2]));
+        let (ylo, yhi) = (a[1].min(b[1]).min(c[1]), a[1].max(b[1]).max(c[1]));
+        let (zlo, zhi) = (a[2].min(b[2]).min(c[2]), a[2].max(b[2]).max(c[2]));
+        if p[1] < ylo || p[1] > yhi || p[2] < zlo || p[2] > zhi {
+            continue;
+        }
+        if a[0].max(b[0]).max(c[0]) < p[0] {
+            continue;
+        }
+        // Möller–Trumbore specialised to dir = +X
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let det = e1[1] * (-e2[2]) + e1[2] * e2[1];
+        if det.abs() < 1e-14 {
+            continue; // ray parallel to the plane: no transversal crossing
+        }
+        let inv = 1.0 / det;
+        let s = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+        let u = (s[1] * (-e2[2]) + s[2] * e2[1]) * inv;
+        let q = [
+            s[1] * e1[2] - s[2] * e1[1],
+            s[2] * e1[0] - s[0] * e1[2],
+            s[0] * e1[1] - s[1] * e1[0],
+        ];
+        let w = q[0] * inv;
+        let t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
+        const EDGE_EPS: f64 = 1e-7;
+        if u < -EDGE_EPS || w < -EDGE_EPS || u + w > 1.0 + EDGE_EPS || t < -1e-9 {
+            continue;
+        }
+        if u < EDGE_EPS || w < EDGE_EPS || u + w > 1.0 - EDGE_EPS || t < 1e-9 {
+            return None; // grazing an edge or the probe itself: ambiguous
+        }
+        crossings += 1;
+    }
+    Some(crossings % 2 == 1)
+}
+
+/// The depth walk behind `PairContact::deepest_mm` classifies coil vertices
+/// against the fused, ten-component assembly with parry's ORIENTED
+/// pseudo-normals — topology the single-solid U-channel never exercised. This
+/// pits `contains_local_point` against an independent f64 ray-parity oracle on
+/// a fused mesh whose components are **disjoint by construction** (each
+/// accessory lifted to its own z-shelf), and accepts zero disagreements away
+/// from the surface.
+///
+/// Disjointness is the point of the fixture: on the naive replay the
+/// accessories partially interpenetrate the sweep (13–25 vertices each, by the
+/// same oracle), and on a self-intersecting mesh parity and pseudo-normals are
+/// *both* ill-defined — a disagreement there indicts the fixture, not parry.
+/// That situation on real inputs is what `interpenetrating_accessories` flags.
+#[test]
+fn parry_containment_matches_ray_parity_on_disjoint_components() {
+    use parry3d::math::Vector;
+    use parry3d::query::PointQuery;
+    use parry3d::shape::{TriMesh, TriMeshFlags};
+
+    let coil = ring(96);
+    let params = measured_params();
+    let sweep = u_channel_from_params_framed(&coil, &params);
+    let fr = hbt_clearance_core::coil_frames(&coil, params.winding_r0);
+
+    let mut fused = sweep.clone();
+    for (i, (_, acc)) in hbt_clearance_core::accessory_meshes(&MEASURED, &coil.points, &fr)
+        .into_iter()
+        .enumerate()
+    {
+        let lift = 0.5 + 0.12 * i as f32;
+        let base = fused.positions.len() as u32;
+        fused
+            .positions
+            .extend(acc.positions.iter().map(|&[x, y, z]| [x, y, z + lift]));
+        fused.indices.extend(acc.indices.iter().map(|&k| k + base));
+    }
+    let sweep_z_max = sweep
+        .positions
+        .iter()
+        .map(|p| p[2])
+        .fold(f32::MIN, f32::max);
     assert!(
-        buried.len() < MEASURED.accessories().len(),
-        "every accessory buried ({buried:?}) means the replay is degenerate"
+        sweep_z_max < 0.45,
+        "fixture broken: sweep reaches z={sweep_z_max}, accessories start at 0.5"
+    );
+
+    let vertices: Vec<Vector> = fused
+        .positions
+        .iter()
+        .map(|&[x, y, z]| Vector::new(x, y, z))
+        .collect();
+    let indices: Vec<[u32; 3]> = fused
+        .indices
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    let tm = TriMesh::with_flags(vertices, indices, TriMeshFlags::ORIENTED)
+        .expect("fused disjoint assembly must build an oriented TriMesh");
+
+    // Probes: triangle centroids offset 1.5 mm inward along the outward
+    // winding normal (interior of any wall thicker than that), the same
+    // centroids offset 5 mm outward (free space near every component), and the
+    // channel-cavity centerline (outside, concave). The oracle supplies every
+    // verdict; the seeds only steer coverage.
+    let mut probes: Vec<[f64; 3]> = Vec::new();
+    for (stride, offset_m) in [(151usize, -0.0015f64), (157, 0.005)] {
+        for f in fused.indices.chunks_exact(3).step_by(stride) {
+            let v = |i: u32| {
+                let q = fused.positions[i as usize];
+                [q[0] as f64, q[1] as f64, q[2] as f64]
+            };
+            let (a, b, c) = (v(f[0]), v(f[1]), v(f[2]));
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if len < 1e-12 {
+                continue;
+            }
+            probes.push(std::array::from_fn(|k| {
+                (a[k] + b[k] + c[k]) / 3.0 + n[k] / len * offset_m
+            }));
+        }
+    }
+    for p in coil.points.iter().step_by(7) {
+        probes.push(*p);
+    }
+
+    let (mut inside_seen, mut outside_seen, mut jitters) = (0usize, 0usize, 0usize);
+    let mut disagreements = Vec::new();
+    'probe: for mut p in probes {
+        let truth = loop {
+            match ray_parity_inside(&fused, p) {
+                Some(t) => break t,
+                None => {
+                    p[1] += 1.7e-6;
+                    p[2] += 2.3e-6;
+                    jitters += 1;
+                    if jitters > 100_000 {
+                        continue 'probe;
+                    }
+                }
+            }
+        };
+        let pv = Vector::new(p[0] as f32, p[1] as f32, p[2] as f32);
+        // Projection only feeds the near-surface skip. The verdict comes from
+        // contains_local_point: plain project_local_point never sets is_inside
+        // on a TriMesh, even ORIENTED (measured on a unit cube, parry3d 0.28).
+        let proj = tm.project_local_point(pv, true);
+        if (pv - proj.point).length() < 1.0e-3 {
+            continue;
+        }
+        if truth {
+            inside_seen += 1;
+        } else {
+            outside_seen += 1;
+        }
+        if tm.contains_local_point(pv) != truth {
+            disagreements.push((p, truth));
+        }
+    }
+    assert!(
+        inside_seen > 20 && outside_seen > 20,
+        "probe seeding failed to sample both sides ({inside_seen} in / {outside_seen} out)"
+    );
+    assert!(
+        disagreements.is_empty(),
+        "parry disagrees with ray parity at {} of {} probes on DISJOINT components; first: {:?}",
+        disagreements.len(),
+        inside_seen + outside_seen,
+        disagreements.first()
+    );
+}
+
+/// The channel cavity is the concave case the pseudo-normals must get right:
+/// every centerline point sits in the mouth, millimetres from material, and
+/// must classify OUTSIDE — while a point pushed into the outboard wall at the
+/// same station must classify INSIDE, which is what keeps this test from
+/// passing vacuously the way its `project_local_point` predecessor did.
+#[test]
+fn the_channel_cavity_classifies_as_outside() {
+    use parry3d::math::Vector;
+    use parry3d::query::PointQuery;
+    use parry3d::shape::{TriMesh, TriMeshFlags};
+
+    let coil = ring(96);
+    let params = measured_params();
+    let mesh = u_channel_from_params_framed(&coil, &params);
+    let vertices: Vec<Vector> = mesh
+        .positions
+        .iter()
+        .map(|&[x, y, z]| Vector::new(x, y, z))
+        .collect();
+    let indices: Vec<[u32; 3]> = mesh
+        .indices
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    let tm = TriMesh::with_flags(vertices, indices, TriMeshFlags::ORIENTED).unwrap();
+    let fr = hbt_clearance_core::coil_frames(&coil, params.winding_r0);
+
+    let mut wall_hits = 0usize;
+    for (p, f) in coil.points.iter().zip(&fr) {
+        let pv = Vector::new(p[0] as f32, p[1] as f32, p[2] as f32);
+        assert!(
+            !tm.contains_local_point(pv),
+            "centerline point {p:?} classified INSIDE the swept channel; the \
+             cavity mouth has become interior to the pseudo-normal test"
+        );
+        // 5.5 mm outboard of the centerline lands in the outboard wall band
+        let ov = Vector::new(
+            (p[0] + f.radial[0] * 0.0055) as f32,
+            (p[1] + f.radial[1] * 0.0055) as f32,
+            (p[2] + f.radial[2] * 0.0055) as f32,
+        );
+        if tm.contains_local_point(ov) {
+            wall_hits += 1;
+        }
+    }
+    assert!(
+        wall_hits > coil.points.len() / 2,
+        "only {wall_hits} outboard wall probes classified inside; the \
+         containment query looks vacuous again"
     );
 }
