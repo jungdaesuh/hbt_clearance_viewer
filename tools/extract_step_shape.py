@@ -592,6 +592,87 @@ def local_mesh(mesh: trimesh.Trimesh, cl: Centerline, i: int) -> dict:
     }
 
 
+def douglas_peucker_indices(ring: np.ndarray, tol_mm: float) -> set[int]:
+    """Indices a Douglas–Peucker pass keeps on one closed ring."""
+    n = len(ring)
+    # anchor the closed ring at index 0 and its farthest vertex
+    far = int(np.argmax(np.linalg.norm(ring - ring[0], axis=1)))
+    keep = {0, far}
+    stack = [(0, far), (far, n)]  # second arc wraps via index n == 0
+    while stack:
+        a, b = stack.pop()
+        pa = ring[a % n]
+        pb = ring[b % n]
+        seg = pb - pa
+        denom = float(seg @ seg)
+        worst, worst_i = 0.0, -1
+        for i in range(a + 1, b):
+            q = ring[i % n]
+            t_par = 0.0 if denom == 0.0 else float(np.clip((q - pa) @ seg / denom, 0.0, 1.0))
+            d = float(np.linalg.norm(q - (pa + t_par * seg)))
+            if d > worst:
+                worst, worst_i = d, i
+        if worst > tol_mm and worst_i > 0:
+            keep.add(worst_i % n)
+            stack.append((a, worst_i))
+            stack.append((worst_i, b))
+    return keep
+
+
+def shared_ring_indices(
+    rings: list[np.ndarray],
+    polys: list[Polygon],
+    tol_mm: float,
+    target_mm: float,
+    max_gap: int,
+) -> tuple[list[int], list[float]]:
+    """One index subset that simplifies EVERY station's ring, with proof.
+
+    Per-station decimation would give each station its own vertex pattern and
+    destroy the cross-station correspondence that per-vertex interpolation and
+    the sweep topology depend on, so a single subset is grown to cover all of
+    them: seed with Douglas–Peucker keeps from representative stations, then
+    repeatedly validate every station's emitted ring against its own
+    full-resolution outline and fold in DP keeps from the current worst
+    offender. Sampling representatives alone is not enough — the boss ramp
+    puts corners at different ring indices station by station, and the first
+    version shipped a station 1.44 mm off before validation caught it.
+
+    `max_gap` bounds the longest skipped run so interpolation between stations
+    cannot slide unbounded along a straight. Returns the subset and the final
+    per-station fidelity, already proven ≤ `target_mm`.
+    """
+    n = len(rings[0])
+    deepest = int(np.argmax([np.ptp(r[:, 1]) for r in rings]))
+    keep: set[int] = set()
+    for k in sorted(set(range(0, len(rings), 40)) | {deepest}):
+        keep |= douglas_peucker_indices(rings[k], tol_mm)
+
+    def with_gap_fill(indices: set[int]) -> list[int]:
+        ordered = sorted(indices)
+        filled: list[int] = []
+        for a, b in zip(ordered, ordered[1:] + [ordered[0] + n]):
+            filled.append(a)
+            gap = b - a
+            if gap > max_gap:
+                extra = int(np.ceil(gap / max_gap)) - 1
+                for j in range(1, extra + 1):
+                    filled.append((a + j * gap // (extra + 1)) % n)
+        return sorted(set(filled))
+
+    for _ in range(60):
+        subset = with_gap_fill(keep)
+        fidelity = [ring_fidelity(poly, ring[subset]) for poly, ring in zip(polys, rings)]
+        worst = int(np.argmax(fidelity))
+        if fidelity[worst] <= target_mm:
+            return subset, fidelity
+        keep |= douglas_peucker_indices(rings[worst], tol_mm)
+    raise SystemExit(
+        f"shared-index decimation failed to converge below {target_mm} mm "
+        f"(worst station still {max(fidelity):.4f} mm at {len(subset)} verts)"
+    )
+
+
 def parting_joints(halves: dict[str, trimesh.Trimesh], cl: Centerline) -> list[float]:
     """The two ``s/L`` fractions where half1 and half2 butt together.
 
@@ -642,6 +723,15 @@ def main() -> None:
     )
     ap.add_argument("--stations", type=int, default=512)
     ap.add_argument("--profile-verts", type=int, default=256)
+    ap.add_argument(
+        "--emit-tol-mm", type=float, default=0.1,
+        help="Douglas-Peucker tolerance for the shared-index ring decimation",
+    )
+    ap.add_argument(
+        "--emit-max-fidelity-mm", type=float, default=0.32,
+        help="reject the decimation if any station's emitted ring departs from "
+             "its full-resolution outline by more than this",
+    )
     ap.add_argument("--tol-mm", type=float, default=0.02)
     ap.add_argument("--ang-rad", type=float, default=0.05)
     # The accessories are chunky blocks whose shape carries no fine detail, so
@@ -739,7 +829,8 @@ def main() -> None:
     centroids = np.array([r.mean(axis=0) for _, _, r in raw])
     median_width = float(np.median([np.ptp(r[:, 0]) for _, _, r in raw]))
 
-    stations, fidelity, residuals = [], [], []
+    kept: list[tuple[int, Polygon, np.ndarray]] = []
+    residuals = []
     previous = None
     for i, poly, ring in raw:
         width = float(np.ptp(ring[:, 0]))
@@ -766,12 +857,38 @@ def main() -> None:
             })
             continue
         residuals.append(residual)
-        fidelity.append(ring_fidelity(poly, ring))
+        kept.append((i, poly, ring))
+    if not kept:
+        raise SystemExit("no readable stations; refusing to write an empty profile")
+
+    # -- shared-index decimation --------------------------------------------
+    # The measured rings are perimeter-uniform at `--profile-verts`, which is
+    # measurement density, not render density: the outline is mostly straight
+    # faces, so most vertices carry no shape. Sweeping every coil at full
+    # density cost 32x the parametric triangle count (an 18 s clearance job and
+    # ~9 MB of GPU per coil on a 40-coil scene). One curvature-adaptive index
+    # subset — shared by all stations so correspondence survives — keeps the
+    # corners and drops the straights, and the emitted fidelity is validated
+    # against every station's own full-resolution outline, not assumed.
+    subset, emit_fidelity = shared_ring_indices(
+        [r for _, _, r in kept],
+        [poly for _, poly, _ in kept],
+        args.emit_tol_mm,
+        args.emit_max_fidelity_mm,
+        max_gap=24,
+    )
+    print(f"  emitted ring: {len(subset)}/{args.profile_verts} verts "
+          f"(shared indices), fidelity max {max(emit_fidelity):.4f} mm "
+          f"mean {float(np.mean(emit_fidelity)):.4f} mm vs full-res outlines")
+
+    stations, fidelity = [], emit_fidelity
+    for i, _, ring in kept:
+        emitted = ring[subset]
         stations.append({
             "s": round(float(cl.frac[i]), 6),
-            "width_mm": round(width, 4),
-            "depth_mm": round(float(np.ptp(ring[:, 1])), 4),
-            "uv_mm": np.round(ring, 4).tolist(),
+            "width_mm": round(float(np.ptp(emitted[:, 0])), 4),
+            "depth_mm": round(float(np.ptp(emitted[:, 1])), 4),
+            "uv_mm": np.round(emitted, 4).tolist(),
         })
     if not stations:
         raise SystemExit("no readable stations; refusing to write an empty profile")
@@ -787,12 +904,19 @@ def main() -> None:
     # keep-and-report treatment as the lateral wander -- but the right-section
     # extents below are measured with it removed, because those are the numbers
     # comparable against a receipt measured in the sweep's own frame.
-    rings = [np.array(s["uv_mm"]) for s in stations]
+    # Registration metrics are computed on the FULL-resolution rings, not the
+    # emitted ones: the outboard-face slope fit needs the dense band of face
+    # vertices that decimation deliberately drops (a straight face keeps only
+    # its endpoints), and these numbers describe the measurement rather than
+    # the render contract.
+    rings = [ring for _, _, ring in kept]
+    full_w = np.array([np.ptp(r[:, 0]) for r in rings])
+    full_d = np.array([np.ptp(r[:, 1]) for r in rings])
     rolls = np.array([outboard_face_roll(r) for r in rings])
     clean = (
         np.isfinite(rolls)
-        & (np.abs(widths - np.median(widths)) < 0.15)
-        & (np.abs(depths - np.median(depths)) < 0.25)
+        & (np.abs(full_w - np.median(full_w)) < 0.15)
+        & (np.abs(full_d - np.median(full_d)) < 0.25)
     )
     derolled = [deroll(r, phi) for r, phi in zip(rings, np.nan_to_num(rolls))]
     rs_w = np.array([np.ptp(r[:, 0]) for r in derolled])[clean]
@@ -815,7 +939,7 @@ def main() -> None:
         print(f"    {count:4d}  {reason}")
     print(f"  width  mean {widths.mean():.4f} std {widths.std():.4f} mm")
     print(f"  depth  mean {depths.mean():.4f} std {depths.std():.4f} mm")
-    print(f"  ring fidelity max {max(fidelity):.4f} mm at {args.profile_verts} verts")
+    print(f"  ring fidelity max {max(fidelity):.4f} mm at {len(subset)} emitted verts")
     print(f"  neighbour alignment max {max(residuals):.4f} mm mean {np.mean(residuals):.4f} mm")
     print(f"  width gate centre {median_width:.4f} mm (+/-{WIDTH_AGREEMENT_MM} accepted)")
     print(f"  right section (de-rolled, {clean.sum()} clean stations): "
@@ -900,7 +1024,7 @@ def main() -> None:
         },
         "section": {
             "axes": "u = tangential (CSV binorm), v = radial (CSV norm), mm",
-            "vertex_count": args.profile_verts,
+            "vertex_count": len(subset),
             "parameterization": "even perimeter arc length, cyclically aligned to the previous station",
             "stations": stations,
         },
@@ -932,6 +1056,14 @@ def main() -> None:
                          "min": round(float(depths.min()), 4), "max": round(float(depths.max()), 4)},
             "ring_fidelity_mm": {"max": round(float(max(fidelity)), 4),
                                  "mean": round(float(np.mean(fidelity)), 4)},
+            "decimation": {
+                "measured_verts": args.profile_verts,
+                "emitted_verts": len(subset),
+                "shared_indices": True,
+                "dp_tol_mm": args.emit_tol_mm,
+                "note": "fidelity above is the EMITTED ring against each "
+                        "station's full-resolution outline",
+            },
             "neighbour_alignment_mm": {"max": round(float(max(residuals)), 4),
                                        "mean": round(float(np.mean(residuals)), 4)},
             # Centre of the width-agreement gate: the median over every cut in
