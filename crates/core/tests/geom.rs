@@ -669,11 +669,18 @@ fn a_stated_hardware_contract_still_beats_the_52mm_fallback() {
         bracket_depth_mm: 16.256,
         bracket_depth_offset_mm: 0.0,
         orientation: None,
+        section_shape: None,
     });
 
     let params = artifact.to_params();
     assert_eq!(params.bracket_w_mm, 46.1772);
     assert_eq!(params.bracket_d_mm, 16.256);
+    assert_eq!(
+        params.section_shape,
+        hbt_clearance_core::SectionShape::Parametric,
+        "a contract that names no shape keeps the parametric outline; the \
+         measured 52 mm shape belongs to the 52 mm section, not to this one"
+    );
 }
 
 /// A zero offset must reproduce the historical symmetric sweep bit-for-bit, and a

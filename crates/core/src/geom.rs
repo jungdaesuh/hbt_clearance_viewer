@@ -7,7 +7,7 @@
 //! display-only conductor sweep (never used by clearances or interference).
 
 use crate::coils::{Coil, Point};
-use crate::params::Params;
+use crate::params::{Params, SectionShape};
 use glam::DVec3;
 
 /// As-built U-channel wall thickness (m): the Type KK 3 mm channel wall. The
@@ -281,8 +281,47 @@ fn flip_winding(indices: &mut [u32]) {
 /// [`u_channel`] and [`winding_pack`]; the per-ring relief variant
 /// [`u_channel_inboard_relief`] inlines its own because its profile varies by ring.
 fn sweep_closed_profile(coil: &[Point], fr: &[Frame], prof: &[(f64, f64)]) -> Mesh {
+    sweep_ring_at(coil, fr, prof.len(), |_| prof)
+}
+
+/// Sweep a **station-varying** closed cross-section: `rings[i]` is the profile at
+/// `coil[i]`, all of the same vertex count. The generalisation of
+/// [`sweep_closed_profile`], which is the constant-`rings` case and stays
+/// bit-identical through it. Lets a measured section that changes along the path
+/// — a boss on some stations and not others — be swept without the caller
+/// hand-stitching topology.
+///
+/// # Panics
+/// If `rings.len() != coil.len()`, or the rings disagree on vertex count, or
+/// `rings` is empty. All three are caller bugs that would otherwise produce a
+/// silently malformed solid.
+pub fn sweep_rings(coil: &[Point], fr: &[Frame], rings: &[Vec<(f64, f64)>]) -> Mesh {
+    assert_eq!(
+        rings.len(),
+        coil.len(),
+        "sweep_rings needs one ring per centerline point"
+    );
+    let m = rings.first().map(Vec::len).unwrap_or(0);
+    assert!(m > 0, "sweep_rings needs a non-empty profile");
+    assert!(
+        rings.iter().all(|r| r.len() == m),
+        "every ring must carry the same vertex count"
+    );
+    sweep_ring_at(coil, fr, m, |i| rings[i].as_slice())
+}
+
+/// Shared sweep core: stitch `n × m` ring vertices into a boundary-free
+/// torus-topology surface (`j2 = (j+1) % m`, `i2 = (i+1) % n`) of `2·n·m`
+/// triangles, winding-normalised globally outward. `ring(i)` supplies station
+/// `i`'s profile, which lets the constant and station-varying sweeps share one
+/// implementation and therefore one topology.
+fn sweep_ring_at<'a>(
+    coil: &[Point],
+    fr: &[Frame],
+    m: usize,
+    ring: impl Fn(usize) -> &'a [(f64, f64)],
+) -> Mesh {
     let n = coil.len();
-    let m = prof.len();
 
     let positions: Vec<[f32; 3]> = (0..n)
         .flat_map(|i| {
@@ -290,8 +329,10 @@ fn sweep_closed_profile(coil: &[Point], fr: &[Frame], prof: &[(f64, f64)]) -> Me
             let f = fr[i];
             let tang = DVec3::from(f.tangential);
             let rad = DVec3::from(f.radial);
-            prof.iter()
+            ring(i)
+                .iter()
                 .map(move |&(u, v)| (p + u * tang + v * rad).as_vec3().to_array())
+                .collect::<Vec<_>>()
         })
         .collect();
 
@@ -582,12 +623,76 @@ fn resolved_umbilic_section(coil: &Coil, params: &Params) -> UmbilicSection {
 /// clearance/interference engine builds every coil envelope through this, so each
 /// coil's true cross-section orientation *and* extent flow into signed penetration.
 pub fn u_channel_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
+    if let Some(mesh) = measured_sweep(coil, params) {
+        return mesh;
+    }
     u_channel_with_frames_offset(
         &coil.points,
         &coil_frames(coil, params.winding_r0),
         coil_outer_half_extents(coil, params),
         U_CHANNEL_WALL_M,
     )
+}
+
+/// Append `other`'s triangles to `into`, rebasing its indices.
+///
+/// The result is a multi-component mesh, which is exactly what a coil plus its
+/// bolted-on clamps is. parry3d's surface-crossing distance queries do not
+/// require a single component, and containment is well defined as "inside any
+/// component" provided each one is closed — see
+/// [`crate::step_shape::Accessory::watertight`] for the one that is not.
+fn append_mesh(into: &mut Mesh, other: Mesh) {
+    let base = into.positions.len() as u32;
+    into.positions.extend(other.positions);
+    into.indices
+        .extend(other.indices.into_iter().map(|i| i + base));
+}
+
+/// The whole coil as it is built: the swept section **plus** the accessory
+/// solids that bolt to it (the inlet and the eight joint clamps).
+///
+/// This is what the clearance engine audits and what the viewer draws, so the
+/// two cannot disagree about what "the coil" is. It matters: a clamp stands
+/// proud of the conductor, so on the measured shape it — not the channel — is
+/// usually the part that comes closest to the vessel.
+///
+/// Under [`SectionShape::Parametric`] there are no accessories to add and this is
+/// exactly [`u_channel_from_params_framed`], so every existing audit is unchanged.
+pub fn coil_assembly_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
+    let mut mesh = u_channel_from_params_framed(coil, params);
+    if coil.is_umbilic() || params.section_shape != SectionShape::MeasuredStep52mm {
+        return mesh;
+    }
+    let fr = coil_frames(coil, params.winding_r0);
+    for (_, accessory) in
+        crate::step_shape::accessory_meshes(&crate::step_shape::MEASURED, &coil.points, &fr)
+    {
+        append_mesh(&mut mesh, accessory);
+    }
+    mesh
+}
+
+/// The measured-shape sweep for this coil, or `None` when the parametric outline
+/// applies.
+///
+/// The measured section is a real hollow U-channel with real walls, so it *is*
+/// both the display solid and the clearance envelope — there is no second,
+/// separately-derived envelope to keep in step. That is why the same function
+/// serves [`u_channel_from_params_framed`] and
+/// [`winding_pack_from_params_framed`]: under
+/// [`SectionShape::MeasuredStep52mm`] the viewer draws exactly what it audits.
+///
+/// Umbilic coils are never measured-shape: the table is a banana-coil section,
+/// and an umbilic jacket has its own `#UMBILIC_SECTION` contract.
+fn measured_sweep(coil: &Coil, params: &Params) -> Option<Mesh> {
+    if coil.is_umbilic() || params.section_shape != SectionShape::MeasuredStep52mm {
+        return None;
+    }
+    Some(crate::step_shape::sweep_measured(
+        &crate::step_shape::MEASURED,
+        &coil.points,
+        &coil_frames(coil, params.winding_r0),
+    ))
 }
 
 /// [`winding_pack`] with the viewer's parameters: `half_w = bracket_w_mm/2000`,
@@ -717,6 +822,9 @@ fn umbilic_pack_with_frames(coil: &[Point], fr: &[Frame], section: UmbilicSectio
 /// [`UmbilicSection`]) swept with its supplied design frame. The As-built display
 /// sweep for every coil.
 pub fn winding_pack_from_params_framed(coil: &Coil, params: &Params) -> Mesh {
+    if let Some(mesh) = measured_sweep(coil, params) {
+        return mesh;
+    }
     let fr = coil_frames(coil, params.winding_r0);
     if coil.is_umbilic() {
         umbilic_pack_with_frames(&coil.points, &fr, resolved_umbilic_section(coil, params))

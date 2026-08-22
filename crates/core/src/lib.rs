@@ -21,6 +21,7 @@ pub mod render_artifact;
 pub mod shell_layout;
 mod simson_graph;
 mod source_hash;
+pub mod step_shape;
 pub mod surface_fourier;
 mod tri_geom;
 pub mod umbilic;
@@ -30,10 +31,10 @@ pub use clearance::{compute, ClearanceReport, PerCoil, Status};
 pub use coils::{Coil, CoilFamily, CoilPairFamily, CoilSet, Point};
 pub use csv::{parse_coil_csv, CsvParseError, ParsedCsv};
 pub use geom::{
-    coil_frames, frames, tube, u_channel, u_channel_from_params, u_channel_from_params_framed,
-    u_channel_inboard_relief, u_channel_inboard_relief_from_params,
-    u_channel_inboard_relief_from_params_framed, u_channel_with_frames,
-    u_channel_with_frames_offset, winding_pack, winding_pack_from_params,
+    coil_assembly_from_params_framed, coil_frames, frames, sweep_rings, tube, u_channel,
+    u_channel_from_params, u_channel_from_params_framed, u_channel_inboard_relief,
+    u_channel_inboard_relief_from_params, u_channel_inboard_relief_from_params_framed,
+    u_channel_with_frames, u_channel_with_frames_offset, winding_pack, winding_pack_from_params,
     winding_pack_from_params_framed, winding_pack_with_frames, winding_pack_with_frames_offset,
     wrapped_grid_mesh, Frame, Mesh, SectionExtents, UmbilicSection, WireLayout,
 };
@@ -48,7 +49,7 @@ pub use interference::{
     MachineShapesError, MeshToTriMeshError, PairContact, SignedClearance, StructureContact,
     Witness, COIL_COIL_NEAR_MISS_MM, HARDWARE_NEAR_MISS_MM,
 };
-pub use params::{Params, STEP_52MM_DEPTH_MM, STEP_52MM_WIDTH_MM};
+pub use params::{Params, SectionShape, STEP_52MM_DEPTH_MM, STEP_52MM_WIDTH_MM};
 pub use render_artifact::{
     parse_boozer_render_artifact, step_52mm_hardware_contract, BoozerRenderArtifact,
     BoozerRenderSource, CoilForce, FluxSurfaceMesh, RenderArtifactError, RenderHardwareContract,
@@ -59,6 +60,10 @@ pub use render_artifact::{
 pub use shell_layout::{
     shell_outboard_segments, split_at_midplane, split_shell_solids, translated_fused_mesh,
     ShellSegment,
+};
+pub use step_shape::{
+    accessory_meshes, arc_fractions, basis_displacement_mm, buried_accessories, parting_rings,
+    sweep_measured, Accessory, PartingLine, ShapeProfile, Station, MEASURED,
 };
 pub use surface_fourier::{
     decode_flux_surface_json, decode_flux_surface_render_artifact,

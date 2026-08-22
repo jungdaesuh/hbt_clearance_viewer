@@ -18,7 +18,10 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use hbt_clearance_core::geom;
-use hbt_clearance_core::{Coil, CoilFamily, CoilPairSeverity, CoilSet, Status};
+use hbt_clearance_core::{
+    coil_frames, parting_rings, Coil, CoilFamily, CoilPairSeverity, CoilSet, SectionShape, Status,
+    MEASURED,
+};
 
 use crate::coil_pairs::{CoilPairKey, CoilPairRow, CoilPairView, FocusedCoilPair, HoveredCoilPair};
 use crate::materials::{clip_material, ClipMaterial};
@@ -37,6 +40,7 @@ pub struct CoilsPlugin;
 
 impl Plugin for CoilsPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<PartingSeams>();
         app.add_systems(
             Update,
             (
@@ -45,6 +49,8 @@ impl Plugin for CoilsPlugin {
                 apply_color.run_if(color_dirty),
                 apply_solid_color.run_if(solid_color_dirty),
                 draw_callout,
+                rebuild_parting_seams.run_if(parting_seams_dirty),
+                draw_parting_lines,
             ),
         );
     }
@@ -173,7 +179,7 @@ fn rebuild_coils(
             TUBE_RADIUS_M,
             TUBE_RADIAL_SEGMENTS,
         )));
-        let pack = meshes.add(to_bevy_mesh(geom::winding_pack_from_params_framed(
+        let pack = meshes.add(to_bevy_mesh(geom::coil_assembly_from_params_framed(
             coil, &params.0,
         )));
 
@@ -844,6 +850,74 @@ fn draw_family_glyph_cap(
 
 /// `[f64; 3]` metre point → `Vec3` (rendering is f32; sub-mm rounding is below any
 /// visible scale). `pub(crate)` so the mounting overlay shares this one converter.
+/// Draw the `half1`/`half2` parting joints as closed section outlines on every
+/// banana coil rendered at the measured shape.
+///
+/// A seam, not material: the joint is where this particular delivered build was
+/// cut in two for manufacture. It is real and worth seeing, but its arc-length
+/// position means nothing on a centerline it was never cut for, so it is never
+/// swept into the audited solid — see `step_shape::parting_rings`. Coils on the
+/// parametric outline have no measured joints and draw nothing.
+/// Cached world-space parting-joint outlines, one polyline per joint per coil,
+/// already in render orientation.
+///
+/// Gizmos are immediate-mode, so the seams must be re-emitted every frame — but
+/// *deriving* them must not be. Recomputing `coil_frames` + `parting_rings` per
+/// frame cost 0.67 ms for ten 1024-point coils (4% of a 60 fps budget) to
+/// reproduce geometry that only changes when the coils or params do, and it
+/// scales with however densely the loaded design is sampled.
+#[derive(Resource, Debug, Clone, Default)]
+pub(crate) struct PartingSeams(pub Vec<Vec<Vec3>>);
+
+/// Rebuild [`PartingSeams`] when the coils or the resolved params change.
+fn rebuild_parting_seams(
+    coils: Res<Coils>,
+    params: Res<AppParams>,
+    mut seams: ResMut<PartingSeams>,
+) {
+    seams.0.clear();
+    if params.0.section_shape != SectionShape::MeasuredStep52mm
+        || !MEASURED.parting_line().enabled_by_default
+    {
+        return;
+    }
+    let rot = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    for coil in coils.0.iter().filter(|c| !c.is_umbilic()) {
+        let fr = coil_frames(coil, params.0.winding_r0);
+        for ring in parting_rings(&MEASURED, &coil.points, &fr) {
+            seams
+                .0
+                .push(ring.into_iter().map(|p| rot * point_to_vec3(p)).collect());
+        }
+    }
+}
+
+/// True when the cached seams no longer describe the current coils/params.
+fn parting_seams_dirty(
+    coils: Res<Coils>,
+    params: Res<AppParams>,
+    seams: Option<Res<PartingSeams>>,
+) -> bool {
+    seams.is_none_or(|s| s.is_added()) || coils.is_changed() || params.is_changed()
+}
+
+/// Draw the `half1`/`half2` parting joints as closed section outlines on every
+/// banana coil rendered at the measured shape.
+///
+/// A seam, not material: the joint is where this particular delivered build was
+/// cut in two for manufacture. It is real and worth seeing, but its arc-length
+/// position means nothing on a centerline it was never cut for, so it is never
+/// swept into the audited solid — see `step_shape::parting_rings`. Coils on the
+/// parametric outline have no measured joints and cache nothing.
+fn draw_parting_lines(seams: Res<PartingSeams>, mut gizmos: Gizmos<AidGizmos>) {
+    for ring in &seams.0 {
+        gizmos.linestrip(
+            ring.iter().copied().chain(ring.first().copied()),
+            crate::palette::seam_color(),
+        );
+    }
+}
+
 pub(crate) fn point_to_vec3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
 }

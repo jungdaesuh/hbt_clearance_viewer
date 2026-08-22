@@ -39,6 +39,23 @@ const NEAR_HEX: u32 = 0xE69F00;
 /// Okabe-Ito vermillion — the Hit colour. Packed `0xRRGGBB`.
 const HIT_HEX: u32 = 0xD55E00;
 
+/// Okabe-Ito sky blue — annotation seams (the `half1`/`half2` parting joint).
+///
+/// Deliberately *not* a [`Severity`] variant: a manufacturing seam is not a
+/// clearance verdict, and giving it a rank in that enum would let it be compared
+/// against — or mistaken for — one. It is also chosen well away from the three
+/// severity colours so a seam can never read as a near-miss.
+pub const SEAM_HEX: u32 = 0x56B4E9;
+
+/// [`SEAM_HEX`] as a `bevy::Color`.
+pub const fn seam_color() -> bevy::color::Color {
+    bevy::color::Color::srgb_u8(
+        ((SEAM_HEX >> 16) & 0xff) as u8,
+        ((SEAM_HEX >> 8) & 0xff) as u8,
+        (SEAM_HEX & 0xff) as u8,
+    )
+}
+
 impl Severity {
     /// The severity colour as a packed `0xRRGGBB` sRGB hex (for `coils.rs`, which
     /// threads hex through the HTML-derived recolour path).

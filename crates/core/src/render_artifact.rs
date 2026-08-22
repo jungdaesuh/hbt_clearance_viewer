@@ -8,7 +8,7 @@
 //! metre-frame centerlines, optional display meshes, optional flux-surface
 //! meshes, and source provenance.
 
-use crate::params::{STEP_52MM_DEPTH_MM, STEP_52MM_WIDTH_MM};
+use crate::params::{SectionShape, STEP_52MM_DEPTH_MM, STEP_52MM_WIDTH_MM};
 use crate::{Coil, CoilSet, Frame, Mesh, Params, Point, UmbilicSection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -82,6 +82,7 @@ impl BoozerRenderArtifact {
             params.bracket_w_mm = contract.bracket_width_mm;
             params.bracket_d_mm = contract.bracket_depth_mm;
             params.bracket_d_offset_mm = contract.bracket_depth_offset_mm;
+            params.section_shape = contract.resolved_section_shape();
         }
         params.tf_ka = self.tf_current_ka;
         params
@@ -190,6 +191,50 @@ pub struct RenderHardwareContract {
     pub bracket_depth_offset_mm: f64,
     #[serde(default)]
     pub orientation: Option<String>,
+    /// Which outline to sweep this section at: `"parametric"` (the default, and
+    /// what every artifact written before this field existed meant) or
+    /// `"measured_step_52mm"`. Separate from the width/depth above because size
+    /// and shape are separate claims — see [`crate::params::SectionShape`].
+    #[serde(default)]
+    pub section_shape: Option<String>,
+}
+
+/// How close a contract's dimensions must be to the measured section's own
+/// run-of-path size, in mm, to be recognised as describing that same section.
+///
+/// The measurement is quoted to 0.1 µm and its instrument is calibrated to
+/// ±0.05 mm, so a contract agreeing to 10 µm is restating the same section
+/// rather than describing a different one that happens to be nearby.
+const SECTION_IDENTITY_TOL_MM: f64 = 0.01;
+
+impl RenderHardwareContract {
+    /// The outline this contract asks for.
+    ///
+    /// An explicit `section_shape` always wins. Failing that, a contract whose
+    /// dimensions *are* the measured 52 mm section's is describing that very
+    /// section, so it gets the measured outline — this is what makes a delivered
+    /// viewer JSON render the real shape without needing to be rewritten. Any
+    /// other size falls back to [`SectionShape::Parametric`]: the measured
+    /// fillets and boss belong to one specific piece of hardware, and stretching
+    /// them over a section of a different size would be invention, not
+    /// measurement.
+    ///
+    /// An unrecognised `section_shape` spelling is also parametric rather than a
+    /// guess — silently moving a receipt's clearance numbers is worse than
+    /// ignoring a typo.
+    pub fn resolved_section_shape(&self) -> SectionShape {
+        if let Some(named) = self.section_shape.as_deref() {
+            return SectionShape::parse(named).unwrap_or_default();
+        }
+        let matches_measured = (self.bracket_width_mm - STEP_52MM_WIDTH_MM).abs()
+            <= SECTION_IDENTITY_TOL_MM
+            && (self.bracket_depth_mm - STEP_52MM_DEPTH_MM).abs() <= SECTION_IDENTITY_TOL_MM;
+        if matches_measured {
+            SectionShape::MeasuredStep52mm
+        } else {
+            SectionShape::Parametric
+        }
+    }
 }
 
 /// The measured run-of-path section of the corrected 52 mm customer sweep, as a
@@ -207,6 +252,10 @@ pub fn step_52mm_hardware_contract() -> RenderHardwareContract {
         // centred. The boss is the only asymmetry and it is not modelled here.
         bracket_depth_offset_mm: 0.0,
         orientation: None,
+        // The boss *is* modelled by the measured outline, at the arc-length
+        // fraction it was cut at. This is the whole reason the contract-less
+        // path defaults to the measured shape rather than the rectangle.
+        section_shape: Some(SectionShape::MeasuredStep52mm.as_str().to_string()),
     }
 }
 

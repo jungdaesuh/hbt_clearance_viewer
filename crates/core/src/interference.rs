@@ -56,7 +56,7 @@
 //! it shows up as true surface-overlap regions with honest depths.
 
 use crate::coils::CoilSet;
-use crate::geom::{self, u_channel_from_params_framed};
+use crate::geom::{self, coil_assembly_from_params_framed};
 use crate::hardware_targets::HardwareGroup;
 use crate::params::Params;
 use crate::tri_geom;
@@ -153,7 +153,7 @@ impl PairContact {
     /// [`HardwareTargetContact::depth_is_lower_bound`], which is only a lower bound on
     /// a *non-convex* target, a coil↔coil depth is *unconditionally* a lower bound
     /// when present. Each coil envelope is a closed toroidal sweep
-    /// ([`u_channel_from_params_framed`]) and so is never convex, and
+    /// ([`coil_assembly_from_params_framed`]) and so is never convex, and
     /// [`region_depth_mm`]'s vertex-sampled distance to the nearest surface of a
     /// non-convex target under-states the true intrusion (a concave wall can sit
     /// nearer than the entered face). The regions already carry both sweep
@@ -905,8 +905,8 @@ fn overlap_marker_by_projection(a: &TriMesh, b: &TriMesh) -> Option<Witness> {
         .map(|(_, witness)| witness)
 }
 
-/// Build one as-built U-channel [`TriMesh`] per coil (via
-/// [`u_channel_from_params_framed`]), tagged with the coil id. Shared by
+/// Build one as-built coil-assembly [`TriMesh`] per coil (via
+/// [`coil_assembly_from_params_framed`]), tagged with the coil id. Shared by
 /// [`interference`] and [`hardware_contacts`] so both check the exact same
 /// swept-solid geometry. The framed sweep means a coil that ships its own design
 /// frame (umbilic) is checked against hardware in its true orientation, while a
@@ -921,15 +921,15 @@ fn overlap_marker_by_projection(a: &TriMesh, b: &TriMesh) -> Option<Witness> {
 /// and witness result is identical to a plain build.
 ///
 /// # Panics
-/// If a coil U-channel fails [`TriMesh`] construction. The U-channels come from the
-/// golden-pinned [`u_channel_from_params_framed`], which always emits a closed
-/// manifold, so this only fires on a genuinely degenerate coil.
+/// If a coil assembly fails [`TriMesh`] construction. The swept section comes from
+/// the golden-pinned [`coil_assembly_from_params_framed`], which always emits a
+/// closed manifold, so this only fires on a genuinely degenerate coil.
 fn coil_trimeshes(coils: &CoilSet, params: &Params) -> Vec<(String, TriMesh)> {
     coils
         .iter()
         .map(|c| {
-            let tm = oriented_target_trimesh(&u_channel_from_params_framed(c, params))
-                .unwrap_or_else(|e| panic!("U-channel TriMesh for coil {}: {e:?}", c.id));
+            let tm = oriented_target_trimesh(&coil_assembly_from_params_framed(c, params))
+                .unwrap_or_else(|e| panic!("coil assembly TriMesh for coil {}: {e:?}", c.id));
             (c.id.clone(), tm)
         })
         .collect()

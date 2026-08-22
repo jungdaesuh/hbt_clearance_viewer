@@ -1,5 +1,38 @@
 use serde::Deserialize;
 
+/// Which cross-section shape a banana coil is swept and audited at.
+///
+/// Size and shape are separate decisions. `bracket_w_mm`/`bracket_d_mm` say how
+/// big the section is; this says what it looks like. Keeping them apart is what
+/// lets an artifact declare a section the viewer has never measured (and get an
+/// honest rectangle at that size) without the viewer quietly dressing it in a
+/// shape that belongs to a different piece of hardware.
+/// Deserialized through [`SectionShape::parse`] rather than by deriving
+/// `Deserialize`, so there is exactly one accepted vocabulary. The derive would
+/// have introduced a second: serde renames the measured variant
+/// `measured_step52mm`, while every hand-written path — CSV metadata and
+/// [`crate::render_artifact::RenderHardwareContract::section_shape`], which
+/// [`crate::render_artifact::step_52mm_hardware_contract`] emits — spells it
+/// `measured_step_52mm`. The two spellings were disjoint, so a `Params` JSON
+/// written with the spelling the contract path emits failed to deserialize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SectionShape {
+    /// The parametric outline: a `bracket_w_mm × bracket_d_mm` rectangle, hollowed
+    /// to a U-channel for the clearance envelope. Carries no information beyond
+    /// its two dimensions, and is therefore the honest choice for any section
+    /// whose real outline is unknown.
+    #[default]
+    Parametric,
+    /// The section measured from the corrected 52 mm customer sweep: the stepped
+    /// U-channel outline with its fillets, varying by arc length so the outboard
+    /// boss appears where it was measured. See [`crate::step_shape`].
+    ///
+    /// Meaningful only at the size it was measured at; the shape is not rescaled
+    /// to a different `bracket_w_mm`/`bracket_d_mm`, because a scaled fillet or a
+    /// scaled boss is an invention, not a measurement.
+    MeasuredStep52mm,
+}
+
 /// Physical parameters of the machine and the coil hardware contract.
 ///
 /// Field names mirror the viewer's `PARAMS` keys. Lengths `*_r0` / `*_a` are in
@@ -45,6 +78,14 @@ pub struct Params {
     /// `clearance.rs`.
     #[serde(default)]
     pub bracket_d_offset_mm: f64,
+    /// The outline a banana coil is swept and audited at.
+    ///
+    /// Defaults to [`SectionShape::Parametric`] so every historical `Params`
+    /// (Type KK, and any artifact that states its own bracket size) keeps the
+    /// rectangle it has always had. The contract-less raw-Boozer path opts into
+    /// the measured shape through [`crate::render_artifact::step_52mm_hardware_contract`].
+    #[serde(default)]
+    pub section_shape: SectionShape,
     /// Optional override of the umbilic jacket outer width (tangential), mm.
     /// `None` = the as-built Type KK jacket width (1.086 in / 27.5844 mm). Set
     /// only by what-if audits (e.g. a re-laid slim jacket); the clearance engine
@@ -106,6 +147,7 @@ impl Default for Params {
             bracket_w_mm: 46.1772,
             bracket_d_mm: 16.256,
             bracket_d_offset_mm: 0.0,
+            section_shape: SectionShape::Parametric,
             umb_jacket_w_mm: None,
             umb_jacket_d_mm: None,
             cable_d_mm: 10.0,
@@ -144,10 +186,54 @@ impl Params {
                 "bracket_width_mm" => set_num(&mut self.bracket_w_mm, value),
                 "bracket_depth_mm" => set_num(&mut self.bracket_d_mm, value),
                 "bracket_depth_offset_mm" => set_num(&mut self.bracket_d_offset_mm, value),
+                "section_shape" => {
+                    if let Some(shape) = SectionShape::parse(value) {
+                        self.section_shape = shape;
+                    }
+                }
                 "tf_current_ka" => self.tf_ka = value.trim().parse().ok(),
                 "run_id" => self.run_id = value.trim().to_string(),
                 _ => {}
             }
         }
+    }
+}
+
+impl SectionShape {
+    /// The single accepted vocabulary, case-insensitive. `None` for an
+    /// unrecognised value, which callers treat as "leave unchanged" rather than
+    /// silently falling back to a shape the file did not ask for.
+    ///
+    /// Every path that turns a string into a `SectionShape` goes through here,
+    /// including `Deserialize` — see the note on the enum for why the derive was
+    /// removed.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "parametric" | "rect" | "rectangle" => Some(Self::Parametric),
+            "measured_step_52mm" | "measured_step52mm" | "measured" | "step52mm" => {
+                Some(Self::MeasuredStep52mm)
+            }
+            _ => None,
+        }
+    }
+
+    /// The canonical spelling, and the one written back out by
+    /// [`crate::render_artifact::step_52mm_hardware_contract`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Parametric => "parametric",
+            Self::MeasuredStep52mm => "measured_step_52mm",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SectionShape {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "unknown section shape {raw:?}; expected \"parametric\" or \"measured_step_52mm\""
+            ))
+        })
     }
 }
