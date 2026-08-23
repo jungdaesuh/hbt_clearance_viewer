@@ -597,12 +597,18 @@ struct ReportCtx<'w> {
 struct ReportInputKey(u64);
 
 /// The report pipeline's resolved inputs: the per-coil values the job will consume,
-/// and their [`ReportInputKey`]. Resolved once per decision and then handed to the
-/// job, so the key can never describe inputs other than the ones the job ran on.
+/// the audit cache's retention set, and the [`ReportInputKey`] of the values that
+/// shape the result. Resolved once per decision and then handed to the job, so the
+/// key can never describe inputs other than the ones the job ran on.
 struct ReportInputs {
     /// Each coil swept at ITS OWN design's section (see [`start_report_job`]).
     coil_params: Vec<hbt_clearance_core::Params>,
     audit_keys: Vec<CoilAuditKey>,
+    /// [`coil_audit_cache_key`] for every coil the app has LOADED — hidden designs
+    /// included — which is the audit cache's retention set (see
+    /// [`build_audit_coils`]). Not part of [`Self::key`]: retention decides what a
+    /// later job can reuse, never what this job reports.
+    loaded_cache_keys: HashSet<u64>,
     key: ReportInputKey,
 }
 
@@ -615,6 +621,21 @@ impl ReportInputs {
     ) -> Self {
         let coil_params = loaded_jsons.coil_design_params(coils, params);
         let audit_keys = LoadedJsonDesigns::coil_audit_keys(coils);
+        // `display_coils` is the one enumeration of every loaded coil at the params
+        // it is built and audited at, so the retention set follows the scene rather
+        // than this job's visible subset — and shrinks with it when a design is
+        // dropped or re-parameterised. It materialises those coils (~0.25 MB of
+        // points on a ten-coil 1024-station scene, ~1 MB if those coils carry frames,
+        // which only umbilic ones do) to derive u64 keys it then throws away;
+        // borrowing instead would need a second spelling of "loaded coil at its
+        // params", because `coil_audit_cache_key` hashes the SCENE id and only
+        // `scene_coil` mints one. One definition is worth the clone on a path that
+        // already clones the coil set twice.
+        let loaded_cache_keys = loaded_jsons
+            .display_coils(coils, params)
+            .iter()
+            .map(|display| coil_audit_cache_key(&display.coil, &display.params))
+            .collect();
 
         let mut hasher = DefaultHasher::new();
         coils.len().hash(&mut hasher);
@@ -638,6 +659,7 @@ impl ReportInputs {
         ReportInputs {
             coil_params,
             audit_keys,
+            loaded_cache_keys,
             key: ReportInputKey(hasher.finish()),
         }
     }
@@ -1185,6 +1207,32 @@ fn superseded(live_job_id: &AtomicU64, job_id: u64) -> bool {
 /// audited conductor), so the dominant build never happens twice. The clash warning
 /// here fires once per degraded coil per JOB (the display's fires per rebuild); the
 /// verdict itself also reaches every consumer through `InterferenceReport::degraded`.
+///
+/// `loaded_cache_keys` is the retention set: the audit of a scene keeps every LOADED
+/// coil's entry, not just the visible ones this job walked. A design is audited only
+/// while it is visible but stays loaded while hidden, so pruning to this job's own
+/// coils threw away exactly the entries the next show re-audits — measured at 302 ms
+/// to rebuild a hidden-then-shown 10-coil design against 51 us to reuse it.
+///
+/// The cost of that is real and worth naming: the cache holds an `Arc<TriMesh>` for
+/// every coil of every loaded design, HIDDEN ONES INCLUDED, so it is bounded by the
+/// scene LOADED — strictly more than what is on screen — and not by the session's
+/// length. Measured on a 256-station measured-shape coil: the audited solid is 50,432
+/// vertices / 100,864 triangles, 1.73 MiB of raw vertex and index data before its
+/// QBVH, so a ten-coil design pins ~17 MiB while hidden. Station count varies by
+/// source rather than being one "delivered" number — 128 in `assets/sample_coils.csv`
+/// and in DATABASE `biot_savart_opt.json` (quadpoint spacing 1/127), 256 in the
+/// `o32_*.viewer.json` sidecars and their raw `biot_savart.json` (both 256) —
+/// and the cost scales with it, so halve the figure for a 128-station design. Nothing
+/// caps how many designs may be loaded at once; ten 256-station ones is ~170 MiB.
+///
+/// What releases it is the next COMPLETED LIVE job's prune, which is less often than
+/// it sounds: closing a HIDDEN design leaves `Coils` and `AppParams` byte-identical,
+/// so [`ReportInputs::resolve`] returns the same [`ReportInputKey`] and
+/// `recompute_reports` early-returns without scheduling anything — those entries stay
+/// pinned until some other input changes. Superseded jobs and memo restores skip the
+/// prune too, and the display-side inserter [`cached_clash_verdict`] never prunes at
+/// all. So the bound holds as of the last completed live job, not continuously.
 fn build_audit_coils(
     cache: &Mutex<HashMap<u64, CachedAudit>>,
     live_job_id: &AtomicU64,
@@ -1192,15 +1240,14 @@ fn build_audit_coils(
     coils: &CoilSet,
     coil_params: &[hbt_clearance_core::Params],
     keys: Vec<CoilAuditKey>,
+    loaded_cache_keys: &HashSet<u64>,
 ) -> Option<Vec<AuditCoil>> {
-    let mut used: HashSet<u64> = HashSet::with_capacity(keys.len());
     let mut audit_coils: Vec<AuditCoil> = Vec::with_capacity(keys.len());
     for ((coil, params), key) in coils.iter().zip(coil_params).zip(keys) {
         if superseded(live_job_id, job_id) {
             return None;
         }
         let cache_key = coil_audit_cache_key(coil, params);
-        used.insert(cache_key);
         let cached = cache.lock().unwrap().get(&cache_key).cloned();
         let mut entry = cached.unwrap_or_else(|| {
             let entry = build_cached_audit(coil, params);
@@ -1242,14 +1289,20 @@ fn build_audit_coils(
     }
     // Prune only if no newer job has started: a superseded job's body can
     // still be running here (its future has no await points to cancel at), and
-    // its `used` set must not evict the newer job's freshly built entries. The
+    // its retention set must not evict the newer job's freshly built entries. The
     // live job id is read under the cache lock, so any newer job's inserts
     // (which happen only after it published its own id) cannot interleave with
     // a stale prune.
+    //
+    // `used` needs no union: this job's coils are a subset of the loaded ones by
+    // construction — both sides descend from the same `coils` and `coil_design_params`
+    // in one `ReportInputs::resolve`, and `display_coils`'s shown branch IS that pair.
+    // `a_jobs_audit_set_is_a_subset_of_the_retention_set` pins it, so a future
+    // divergence fails there instead of being absorbed here.
     {
         let mut guard = cache.lock().unwrap();
         if !superseded(live_job_id, job_id) {
-            guard.retain(|key, _| used.contains(key));
+            guard.retain(|key, _| loaded_cache_keys.contains(key));
         }
     }
     Some(audit_coils)
@@ -1317,6 +1370,7 @@ fn start_report_job(
     let ReportInputs {
         coil_params,
         audit_keys,
+        loaded_cache_keys,
         key: _,
     } = inputs;
     let trimesh_cache = report_worker.trimesh_cache.clone();
@@ -1336,6 +1390,7 @@ fn start_report_job(
             &coils,
             &coil_params,
             audit_keys,
+            &loaded_cache_keys,
         )?;
         // The two dominant stages are the per-coil audit builds above and the
         // swept report below; a job superseded between them is producing a
@@ -1964,6 +2019,20 @@ mod tests {
         }
     }
 
+    /// The retention set `build_audit_coils` prunes to: the audit cache keys of
+    /// every coil the scene has LOADED. `ReportInputs::resolve` derives the real
+    /// one from `LoadedJsonDesigns::display_coils`; here the caller names the
+    /// loaded coils directly, so a test can say "loaded but not visible".
+    fn loaded_keys(
+        coils: &[&hbt_clearance_core::Coil],
+        params: &hbt_clearance_core::Params,
+    ) -> std::collections::HashSet<u64> {
+        coils
+            .iter()
+            .map(|coil| coil_audit_cache_key(coil, params))
+            .collect()
+    }
+
     /// The cache key is the INPUT content — coil geometry and envelope params —
     /// so identical inputs collide (the cache hit) and any change to either
     /// side separates. Keying on inputs is what lets a hit skip the assembly
@@ -1999,20 +2068,20 @@ mod tests {
     }
 
     /// An unchanged coil's audit is reused across jobs (same trimesh Arc), and
-    /// entries the latest job no longer uses are pruned.
+    /// entries no longer LOADED anywhere are pruned.
     #[test]
     fn audit_coil_cache_reuses_and_prunes() {
         let cache = Arc::new(Mutex::new(HashMap::new()));
         let live_job_id = AtomicU64::new(1);
-        let params = vec![
-            hbt_clearance_core::Params::default(),
-            hbt_clearance_core::Params::default(),
-        ];
+        let one = hbt_clearance_core::Params::default();
+        let params = vec![one.clone(), one.clone()];
 
-        let first_set = hbt_clearance_core::CoilSet::from_coils(vec![
+        let (a, b, c) = (
             square_coil("a", 0.0),
             square_coil("b", 5.0),
-        ]);
+            square_coil("c", 9.0),
+        );
+        let first_set = hbt_clearance_core::CoilSet::from_coils(vec![a.clone(), b.clone()]);
         let first = build_audit_coils(
             &cache,
             &live_job_id,
@@ -2020,16 +2089,14 @@ mod tests {
             &first_set,
             &params,
             vec![banana_key(); 2],
+            &loaded_keys(&[&a, &b], &one),
         )
         .expect("the live job builds its coils");
         assert_eq!(cache.lock().unwrap().len(), 2);
 
-        // Second job: coil `a` unchanged, coil `b` replaced by `c` elsewhere.
+        // Second job: coil `a` unchanged, coil `b` UNLOADED and replaced by `c`.
         live_job_id.store(2, super::Ordering::Release);
-        let second_set = hbt_clearance_core::CoilSet::from_coils(vec![
-            square_coil("a", 0.0),
-            square_coil("c", 9.0),
-        ]);
+        let second_set = hbt_clearance_core::CoilSet::from_coils(vec![a.clone(), c.clone()]);
         let second = build_audit_coils(
             &cache,
             &live_job_id,
@@ -2037,6 +2104,7 @@ mod tests {
             &second_set,
             &params,
             vec![banana_key(); 2],
+            &loaded_keys(&[&a, &c], &one),
         )
         .expect("the live job builds its coils");
         assert!(
@@ -2046,11 +2114,131 @@ mod tests {
         assert_eq!(
             cache.lock().unwrap().len(),
             2,
-            "the dropped coil's entry is pruned; the cache tracks the latest job"
+            "the unloaded coil's entry is pruned; the cache tracks the loaded scene"
         );
         assert!(
             !Arc::ptr_eq(&first[1].trimesh, &second[1].trimesh),
             "a different coil is a different audit"
+        );
+    }
+
+    /// Hiding a design takes its coils out of the audited (visible) set but leaves
+    /// them LOADED: the display still holds their entities and the next show
+    /// re-audits them. Pruning to the audited coils threw those entries away, so a
+    /// hide→show round trip that missed the report memo re-ran the whole clash
+    /// check — measured at 302 ms for a 10-coil, 256-station design against 51 us
+    /// to reuse it.
+    #[test]
+    fn a_hidden_designs_audit_survives_a_job_that_walks_only_the_visible_coils() {
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let live_job_id = AtomicU64::new(1);
+        let one = hbt_clearance_core::Params::default();
+        let params = vec![one.clone(), one.clone()];
+
+        let (shown, hidden) = (square_coil("json1:a", 0.0), square_coil("json2:b", 5.0));
+        let hidden_key = coil_audit_cache_key(&hidden, &one);
+
+        // Both designs visible: both audited, both cached.
+        let both = hbt_clearance_core::CoilSet::from_coils(vec![shown.clone(), hidden.clone()]);
+        let audited = build_audit_coils(
+            &cache,
+            &live_job_id,
+            1,
+            &both,
+            &params,
+            vec![banana_key(); 2],
+            &loaded_keys(&[&shown, &hidden], &one),
+        )
+        .expect("the live job builds its coils");
+        let hidden_trimesh = Arc::clone(&audited[1].trimesh);
+
+        // Design 2 hidden: the audit walks one coil, but both stay loaded.
+        live_job_id.store(2, super::Ordering::Release);
+        let visible = hbt_clearance_core::CoilSet::from_coils(vec![shown.clone()]);
+        build_audit_coils(
+            &cache,
+            &live_job_id,
+            2,
+            &visible,
+            &params[..1],
+            vec![banana_key()],
+            &loaded_keys(&[&shown, &hidden], &one),
+        )
+        .expect("the live job builds its coils");
+        assert!(
+            cache.lock().unwrap().contains_key(&hidden_key),
+            "auditing the visible subset must not evict a still-loaded design's audit"
+        );
+
+        // Design 2 shown again: its audit is reused, not rebuilt.
+        live_job_id.store(3, super::Ordering::Release);
+        let reshown = build_audit_coils(
+            &cache,
+            &live_job_id,
+            3,
+            &both,
+            &params,
+            vec![banana_key(); 2],
+            &loaded_keys(&[&shown, &hidden], &one),
+        )
+        .expect("the live job builds its coils");
+        assert!(
+            Arc::ptr_eq(&hidden_trimesh, &reshown[1].trimesh),
+            "showing a design again must reuse its cached audit, not pay the clash check twice"
+        );
+    }
+
+    /// The retention set follows the scene, so the cache cannot outgrow it: closing
+    /// a design drops its coils from `loaded_cache_keys` and the next completed job
+    /// evicts them, even though that job never walked them either.
+    ///
+    /// Kept as a named scenario, not as independent coverage: it is the closing half
+    /// of the hide/close pair, and it is mutation-equivalent to
+    /// [`audit_coil_cache_reuses_and_prunes`] — no mutant of the prune separates them.
+    /// What it earns its place with is the narrative, spelling out closing next to
+    /// [`a_hidden_designs_audit_survives_a_job_that_walks_only_the_visible_coils`]'s
+    /// hiding, which is the distinction the retention set exists to draw.
+    #[test]
+    fn closing_a_design_evicts_its_audit_on_the_next_job() {
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let live_job_id = AtomicU64::new(1);
+        let one = hbt_clearance_core::Params::default();
+        let params = vec![one.clone(), one.clone()];
+
+        let (kept, closed) = (square_coil("json1:a", 0.0), square_coil("json2:b", 5.0));
+        let both = hbt_clearance_core::CoilSet::from_coils(vec![kept.clone(), closed.clone()]);
+        build_audit_coils(
+            &cache,
+            &live_job_id,
+            1,
+            &both,
+            &params,
+            vec![banana_key(); 2],
+            &loaded_keys(&[&kept, &closed], &one),
+        )
+        .expect("the live job builds its coils");
+        assert_eq!(cache.lock().unwrap().len(), 2);
+
+        // Design 2 has left the loaded set. Job 1 above DID audit it; what this
+        // models is a design that was audited and then closed, which is the visible
+        // case — closing a HIDDEN design leaves the report key unchanged, so no
+        // second job runs at all and its entries linger (see `build_audit_coils`).
+        live_job_id.store(2, super::Ordering::Release);
+        let visible = hbt_clearance_core::CoilSet::from_coils(vec![kept.clone()]);
+        build_audit_coils(
+            &cache,
+            &live_job_id,
+            2,
+            &visible,
+            &params[..1],
+            vec![banana_key()],
+            &loaded_keys(&[&kept], &one),
+        )
+        .expect("the live job builds its coils");
+        assert_eq!(
+            cache.lock().unwrap().len(),
+            1,
+            "a coil no design still holds must not be retained forever"
         );
     }
 
@@ -2059,14 +2247,19 @@ mod tests {
     /// build nothing (the work is wasted — nobody will read its result) and it
     /// must not prune, which would evict the entries the newer job just built and
     /// silently defeat the cache on exactly the rapid-edit sequences it exists for.
+    /// The stale job's retention set is stale too — it names the scene as it stood
+    /// when that job was scheduled — so the `live_job_id` guard, not the retention
+    /// set, is what has to spare the newer entries.
     #[test]
     fn a_superseded_job_builds_nothing_and_spares_the_newer_cache() {
         let cache = Arc::new(Mutex::new(HashMap::new()));
         let live_job_id = AtomicU64::new(2);
-        let params = vec![hbt_clearance_core::Params::default()];
+        let one = hbt_clearance_core::Params::default();
+        let params = vec![one.clone()];
 
         // Newer job (id 2) populates the cache.
-        let newer_set = hbt_clearance_core::CoilSet::from_coils(vec![square_coil("n", 3.0)]);
+        let newer_coil = square_coil("n", 3.0);
+        let newer_set = hbt_clearance_core::CoilSet::from_coils(vec![newer_coil.clone()]);
         let newer = build_audit_coils(
             &cache,
             &live_job_id,
@@ -2074,12 +2267,15 @@ mod tests {
             &newer_set,
             &params,
             vec![banana_key()],
+            &loaded_keys(&[&newer_coil], &one),
         );
         assert!(newer.is_some(), "the live job builds its coils");
         assert_eq!(cache.lock().unwrap().len(), 1);
 
-        // Stale job (id 1) runs afterwards with a disjoint coil set.
-        let stale_set = hbt_clearance_core::CoilSet::from_coils(vec![square_coil("s", 7.0)]);
+        // Stale job (id 1) runs afterwards with a disjoint coil set and a
+        // retention set that does not name the newer job's coil either.
+        let stale_coil = square_coil("s", 7.0);
+        let stale_set = hbt_clearance_core::CoilSet::from_coils(vec![stale_coil.clone()]);
         let stale = build_audit_coils(
             &cache,
             &live_job_id,
@@ -2087,6 +2283,7 @@ mod tests {
             &stale_set,
             &params,
             vec![banana_key()],
+            &loaded_keys(&[&stale_coil], &one),
         );
         assert!(
             stale.is_none(),
@@ -2096,6 +2293,87 @@ mod tests {
             cache.lock().unwrap().len(),
             1,
             "the superseded job neither cached its own coil nor evicted the live job's"
+        );
+    }
+
+    /// The per-coil supersession check sits ABOVE each coil's build, so a job that
+    /// is superseded while building its last coil still reaches the prune — the
+    /// window the `live_job_id` guard there exists for, and the one the early
+    /// return above never covers. Driven with coil-less jobs because that is the
+    /// only way one thread can reach the prune without racing the atomic; the
+    /// guard it hits is the same one the real window hits.
+    ///
+    /// Both directions, and they have to be read together. The stale half alone only
+    /// observes "the prune did not run", which any always-false guard satisfies — a
+    /// `!used.is_empty()` guard (make the prune conditional on this job having built
+    /// something, which in production means it ALWAYS runs, stale jobs included) passes
+    /// it. The live half is what separates them: with the same empty retention set and
+    /// the same coil-less job, the live job MUST empty the cache.
+    #[test]
+    fn only_a_live_job_prunes_the_cache_to_its_retention_set() {
+        let one = hbt_clearance_core::Params::default();
+        let newer_coil = square_coil("n", 3.0);
+        let newer_set = hbt_clearance_core::CoilSet::from_coils(vec![newer_coil.clone()]);
+        // A cache holding one entry, built by job 2 while job 2 is live.
+        let populated = || {
+            let cache = Arc::new(Mutex::new(HashMap::new()));
+            let live_job_id = AtomicU64::new(2);
+            build_audit_coils(
+                &cache,
+                &live_job_id,
+                2,
+                &newer_set,
+                std::slice::from_ref(&one),
+                vec![banana_key()],
+                &loaded_keys(&[&newer_coil], &one),
+            )
+            .expect("the live job builds its coils");
+            assert_eq!(cache.lock().unwrap().len(), 1);
+            (cache, live_job_id)
+        };
+
+        // Stale job (id 1) with nothing left to build: it walks straight to the
+        // prune, carrying the retention set of the scene it was scheduled for.
+        let (cache, live_job_id) = populated();
+        let stale = build_audit_coils(
+            &cache,
+            &live_job_id,
+            1,
+            &hbt_clearance_core::CoilSet::default(),
+            &[],
+            Vec::new(),
+            &std::collections::HashSet::new(),
+        );
+        assert!(
+            stale.is_some(),
+            "a job with no coils left to build has nothing to abandon"
+        );
+        assert_eq!(
+            cache.lock().unwrap().len(),
+            1,
+            "a superseded job must not prune: its retention set names the OLD scene, \
+             and applying it would evict the live job's freshly built entries"
+        );
+
+        // The same coil-less job, the same empty retention set, but LIVE: now the
+        // retention set is the current scene's, and an entry outside it is stale.
+        let (cache, live_job_id) = populated();
+        live_job_id.store(3, super::Ordering::Release);
+        build_audit_coils(
+            &cache,
+            &live_job_id,
+            3,
+            &hbt_clearance_core::CoilSet::default(),
+            &[],
+            Vec::new(),
+            &std::collections::HashSet::new(),
+        )
+        .expect("a live job with no coils still completes");
+        assert!(
+            cache.lock().unwrap().is_empty(),
+            "the live job's retention set names nothing, so nothing may be retained — a \
+             prune that skips a job because it built no coils never runs here, and would \
+             run for the stale job above"
         );
     }
 
@@ -2888,6 +3166,155 @@ mod tests {
             key(&coils, &params, &no_cad),
             "the CAD overlay surfaces are an input"
         );
+    }
+
+    /// Two designs, the second hidden, with the scene coil set the app would hold
+    /// while that is true (only the visible design's coils).
+    fn one_visible_one_hidden_design() -> (LoadedJsonDesigns, CoilSet, Params) {
+        let params = Params::default();
+        let mut designs = LoadedJsonDesigns::default();
+        designs.add(
+            LoadedDesignInfo::none(),
+            params.clone(),
+            CoilSet::from_coils(vec![square_coil("a", 0.0)]),
+            None,
+        );
+        // The hidden design gets a DISTINGUISHABLE bracket width on purpose: it is a
+        // hashed input of `coil_audit_cache_key`, so a retention set built at the
+        // fallback params instead of the design's own would produce a different key
+        // here and the assertions below would catch it. With every design sharing one
+        // `Params` the params half of the key is constant and cannot separate anything.
+        let mut hidden_params = params.clone();
+        hidden_params.bracket_w_mm += 1.0;
+        let hidden_id = designs.add(
+            LoadedDesignInfo::none(),
+            hidden_params,
+            CoilSet::from_coils(vec![square_coil("b", 5.0)]),
+            None,
+        );
+        assert!(designs.set_visible(hidden_id, false));
+        let visible = designs.visible_coils();
+        assert_eq!(visible.len(), 1, "only the shown design contributes coils");
+        (designs, visible, params)
+    }
+
+    /// The half of the retention fix that is the fix: `ReportInputs::resolve` derives
+    /// `loaded_cache_keys` from `display_coils` — every LOADED coil — and not from the
+    /// visible `coils` the job is about to walk. Deriving it from the visible set
+    /// leaves the prune correct on its own terms and still evicts every hidden
+    /// design's audit, which is the 302 ms hide→show rebuild the whole change exists
+    /// to remove; `build_audit_coils`'s own tests are all driven with a retention set
+    /// the test built, so none of them can see it.
+    ///
+    /// Also pins the identity the retention depends on — the id half here, the params
+    /// half jointly with the fixture's distinguishable `bracket_w_mm` (see
+    /// `one_visible_one_hidden_design`); `display_coils_covers_hidden_designs_at_their_own_params`
+    /// states the same property from the `state` side:
+    /// the key `display_coils` produces for a coil while its design is HIDDEN must be
+    /// the very key `build_audit_coils` computes for it once the design is shown
+    /// again. If the two spellings of "that design's coil at that design's params"
+    /// ever diverged, retention would be keeping an entry the re-show could never hit,
+    /// and the cache would grow while still paying the rebuild.
+    #[test]
+    fn resolve_retains_the_audits_of_designs_that_are_loaded_but_hidden() {
+        let (mut designs, visible, params) = one_visible_one_hidden_design();
+        let machine = report_pipeline_machine();
+
+        let hidden = &designs.designs[1];
+        let hidden_key = coil_audit_cache_key(
+            &Coil {
+                id: crate::state::scene_coil_id(hidden.id, "b"),
+                ..hidden
+                    .coils
+                    .iter()
+                    .next()
+                    .expect("the design has a coil")
+                    .clone()
+            },
+            &hidden.params,
+        );
+
+        let inputs = ReportInputs::resolve(&designs, &visible, &params, &machine);
+        assert!(
+            inputs.loaded_cache_keys.contains(&hidden_key),
+            "the hidden design's coil is loaded, so its audit must be retained. Either \
+             the retention set is being derived from the visible coils instead of \
+             `display_coils`, or its hidden branch spells the key differently from the \
+             one `build_audit_coils` computes on re-show (wrong coil id, or the fallback \
+             params instead of the design's own)"
+        );
+        assert_eq!(
+            inputs.loaded_cache_keys.len(),
+            2,
+            "one visible coil plus one hidden coil is the whole loaded scene"
+        );
+
+        // Show the hidden design: the key the job now audits under is the same one
+        // retention was holding, so the entry it kept is the entry the job hits.
+        assert!(designs.set_visible(1, true));
+        let shown = designs.visible_coils();
+        let shown_inputs = ReportInputs::resolve(&designs, &shown, &params, &machine);
+        let audited: HashSet<u64> = shown
+            .iter()
+            .zip(&shown_inputs.coil_params)
+            .map(|(coil, coil_params)| coil_audit_cache_key(coil, coil_params))
+            .collect();
+        assert!(
+            audited.contains(&hidden_key),
+            "re-showing the design must audit it under the key it was retained by, or \
+             retention keeps an entry that can never be hit"
+        );
+    }
+
+    /// `build_audit_coils` prunes to `loaded_cache_keys` alone, which is only safe
+    /// because a job's own audit set is a subset of it. Both descend from the same
+    /// `coils` and `coil_design_params` inside one `ReportInputs::resolve` — the shown
+    /// branch of `display_coils` IS that pair — so the subset relation is structural
+    /// rather than defended against at the prune. Pinned here, over the scene that
+    /// mixes all three coil sources, so a future divergence fails loudly instead of
+    /// being silently absorbed by a `|| used.contains(key)` disjunct at the prune.
+    #[test]
+    fn a_jobs_audit_set_is_a_subset_of_the_retention_set() {
+        let (mut designs, _, params) = one_visible_one_hidden_design();
+        // Plus a CSV coil, which belongs to no design and is swept at the scene params.
+        let mut visible = designs.visible_coils().iter().cloned().collect::<Vec<_>>();
+        visible.push(square_coil("csv_only", 9.0));
+        let visible = CoilSet::from_coils(visible);
+        let machine = report_pipeline_machine();
+
+        let subset_holds = |designs: &LoadedJsonDesigns, coils: &CoilSet| {
+            let inputs = ReportInputs::resolve(designs, coils, &params, &machine);
+            let used: HashSet<u64> = coils
+                .iter()
+                .zip(&inputs.coil_params)
+                .map(|(coil, coil_params)| coil_audit_cache_key(coil, coil_params))
+                .collect();
+            let escaped: Vec<u64> = used
+                .difference(&inputs.loaded_cache_keys)
+                .copied()
+                .collect();
+            assert!(
+                escaped.is_empty(),
+                "{} of this job's {} audited coils are outside the retention set {:?} — the \
+                 prune would evict entries the job just built",
+                escaped.len(),
+                used.len(),
+                escaped
+            );
+        };
+
+        subset_holds(&designs, &visible);
+        // And with everything shown, so the CSV coil is not the only unowned member.
+        assert!(designs.set_visible(1, true));
+        let all_shown = CoilSet::from_coils(
+            designs
+                .visible_coils()
+                .iter()
+                .cloned()
+                .chain([square_coil("csv_only", 9.0)])
+                .collect(),
+        );
+        subset_holds(&designs, &all_shown);
     }
 
     /// A `CoilsChanged` that rebuilds byte-identical coils — the per-design

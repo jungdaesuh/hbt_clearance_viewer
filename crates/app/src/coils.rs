@@ -1253,6 +1253,7 @@ fn point_to_vec3_f32(p: [f32; 3]) -> Vec3 {
 mod tests {
     use super::*;
     use crate::state::Group;
+    use bevy::math::DVec3;
     use hbt_clearance_core::{Contact, Frame, PairContact, Witness};
 
     const SAMPLE_CSV: &str = include_str!("../../../assets/sample_coils.csv");
@@ -2613,5 +2614,490 @@ mod tests {
             .and_then(|values| values.as_float3())
             .expect("normals were computed")
             .to_vec()
+    }
+    // --- what the drawn pack owes the rest of the app ---------------------------
+    //
+    // The pack the app SPAWNS and the solid the audit MEASURES
+    // (`scene::build_cached_audit`) are two consumers of one sweep. These tests pin
+    // the three things the display owes — hard corners, a pickable triangle list,
+    // and parting seams that sit on the surface it draws — and the one thing the
+    // audit owes, its full station fidelity.
+
+    /// A circular coil of `n` stations at the radius the MEASURED table was
+    /// measured at, so the sweep exercises the real stepped outline. A circle has
+    /// constant centerline curvature, which is deliberate: it isolates the
+    /// outline-interpolation error (the term that carries the steps) from the
+    /// centerline chord error.
+    fn measured_ring(id: &str, n: usize) -> Coil {
+        let r0 = MEASURED.frame_winding_r0_m();
+        let points = (0..n)
+            .map(|i| {
+                let t = std::f64::consts::TAU * i as f64 / n as f64;
+                [r0 * t.cos(), r0 * t.sin(), 0.1]
+            })
+            .collect();
+        Coil::new(id.to_string(), points)
+    }
+
+    fn measured_ring_params() -> Params {
+        Params {
+            bracket_w_mm: hbt_clearance_core::STEP_52MM_WIDTH_MM,
+            bracket_d_mm: hbt_clearance_core::STEP_52MM_DEPTH_MM,
+            section_shape: SectionShape::MeasuredStep52mm,
+            winding_r0: MEASURED.frame_winding_r0_m(),
+            ..Params::default()
+        }
+    }
+
+    /// One visible design holding one coil, plus the scene coil set it produces —
+    /// [`two_designs`] for the two-design case.
+    fn one_design(coil: Coil, params: Params) -> (LoadedJsonDesigns, Coils) {
+        let mut designs = LoadedJsonDesigns::default();
+        designs.add(
+            crate::state::LoadedDesignInfo::none(),
+            params,
+            CoilSet::from_coils(vec![coil]),
+            None,
+        );
+        let coils = Coils(designs.visible_coils());
+        (designs, coils)
+    }
+
+    fn positions_of(mesh: &Mesh) -> Vec<[f32; 3]> {
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|values| values.as_float3())
+            .expect("display meshes carry float3 positions")
+            .to_vec()
+    }
+
+    fn indices_of(mesh: &Mesh) -> Vec<u32> {
+        let Some(Indices::U32(indices)) = mesh.indices() else {
+            panic!("display meshes keep a u32 index buffer");
+        };
+        indices.clone()
+    }
+
+    /// The one spawned as-built pack mesh of a single-design app, as an asset.
+    fn spawned_pack(app: &mut App) -> Mesh {
+        let mut query = app.world_mut().query::<(&CoilTag, &Mesh3d)>();
+        let world = app.world();
+        let meshes = world.resource::<Assets<Mesh>>();
+        let mut packs: Vec<Mesh> = query
+            .iter(world)
+            .filter(|(tag, _)| tag.kind == CoilKind::Frame)
+            .map(|(_, mesh)| meshes.get(&mesh.0).expect("pack mesh inserted").clone())
+            .collect();
+        assert_eq!(packs.len(), 1, "the single-design app spawns one pack");
+        packs.remove(0)
+    }
+
+    /// How many positions in `mesh` carry more than one distinct normal — the
+    /// signature of edge-splitting, which is the only thing that puts two vertices
+    /// with different normals at one point in space.
+    fn creased_position_count(mesh: &Mesh) -> usize {
+        let normals = normals_of(mesh);
+        let mut by_position: HashMap<[u32; 3], HashSet<[u32; 3]>> = HashMap::new();
+        for (position, normal) in positions_of(mesh).iter().zip(&normals) {
+            by_position
+                .entry([
+                    position[0].to_bits(),
+                    position[1].to_bits(),
+                    position[2].to_bits(),
+                ])
+                .or_default()
+                .insert([
+                    normal[0].to_bits(),
+                    normal[1].to_bits(),
+                    normal[2].to_bits(),
+                ]);
+        }
+        by_position
+            .values()
+            .filter(|normals| normals.len() > 1)
+            .count()
+    }
+
+    /// The as-built pack the app SPAWNS must still go through
+    /// [`to_bevy_mesh_edge_split`], so the section's corners render hard instead of
+    /// being averaged into the grey specular banding the split builder exists to
+    /// remove. Nothing else asserts which builder the spawn path picks: a refactor
+    /// could route the pack through the smooth [`to_bevy_mesh`] and leave every
+    /// other test in this module green.
+    ///
+    /// Anchored on the two things only the split can produce — a vertex count ABOVE
+    /// the source sweep's, and positions carrying more than one normal — rather than
+    /// on a per-crease rule: [`split_sharp_edges`] assigns smoothing groups greedily
+    /// against each group's first face, so a fan of faces around one vertex can share
+    /// a group even where two of its members turn more than [`SHARP_EDGE_DEG`] apart.
+    /// Both assertions fail if the display is ever routed through the smooth
+    /// [`to_bevy_mesh`], which leaves the vertex set exactly as the sweep emitted it.
+    /// The threshold's own semantics are pinned separately, on synthetic folds, by
+    /// [`edge_split_brackets_the_sharp_edge_threshold`].
+    #[test]
+    fn the_spawned_as_built_pack_still_renders_its_corners_hard() {
+        let coil = measured_ring("banana_001", 64);
+        let params = measured_ring_params();
+        let (designs, coils) = one_design(coil.clone(), params.clone());
+        let mut app = coil_display_app(designs, coils);
+        let pack = spawned_pack(&mut app);
+
+        // The same sweep the spawn path builds from, through the OTHER builder. The
+        // clash verdict is resolved the way `rebuild_coils` resolves it, so both
+        // meshes carry the same accessories and the vertex counts compare like for
+        // like — on this ring the verdict is non-empty, and a reference built at an
+        // assumed-empty one would be a different solid.
+        let verdict = crate::scene::cached_clash_verdict(
+            &crate::scene::CoilAuditCache::default(),
+            &coil,
+            &params,
+        );
+        let smooth = to_bevy_mesh(geom::coil_assembly_mesh_with_verdict(
+            &coil, &params, &verdict,
+        ));
+        assert!(
+            positions_of(&pack).len() > positions_of(&smooth).len(),
+            "the spawned pack has {} vertices against the sweep's own {} — the split added \
+             none, so the display is being smooth-shaded rather than edge-split",
+            positions_of(&pack).len(),
+            positions_of(&smooth).len()
+        );
+        assert!(
+            creased_position_count(&pack) > 0,
+            "no position in the spawned pack carries two normals; its corners are averaged, \
+             not creased"
+        );
+        assert_eq!(
+            creased_position_count(&smooth),
+            0,
+            "the smooth builder must be the contrast here — if it also creases, this test \
+             proves nothing about which builder the display uses"
+        );
+    }
+
+    /// The picker raycasts the drawn mesh, so the display pack must stay a
+    /// positions + `u32` indices triangle list that `ray_mesh_intersection` can hit,
+    /// and it must be the AS-BUILT SOLID it claims to be.
+    ///
+    /// Anchored on the distance to a reference sweep of the same coil rather than on
+    /// a range: "somewhere between the ray origin and the coil" is satisfied by any
+    /// geometry at all in that 5 m, and the plain centerline [`geom::tube`] passes it
+    /// (measured 4.894 against the pack's 4.8934603 — a 5.4e-4 m separation, so the
+    /// 1e-4 tolerance has ~5x margin, not the 100x a looser reading would suggest).
+    /// Equality with the reference is what
+    /// makes the assertion about the pack. It deliberately does NOT separate the
+    /// smooth from the edge-split builder — both carry the same positions, and picking
+    /// reads no normals, so both measure 4.8934603; which builder the display uses is
+    /// [`the_spawned_as_built_pack_still_renders_its_corners_hard`]'s subject.
+    ///
+    /// Not covered: `RenderAssetUsages`. Both builders ask for `default()` (RENDER +
+    /// MAIN world), and narrowing either to `RENDER_WORLD` would drop the positions
+    /// the picker reads on a real frame while leaving this test green — the asset it
+    /// pulls out of `Assets<Mesh>` is the pre-upload copy either way.
+    #[test]
+    fn the_spawned_as_built_pack_is_still_ray_pickable() {
+        use bevy::picking::mesh_picking::ray_cast::{ray_mesh_intersection, Backfaces};
+
+        let coil = measured_ring("banana_001", 64);
+        let params = measured_ring_params();
+        let (designs, coils) = one_design(coil.clone(), params.clone());
+        let mut app = coil_display_app(designs, coils);
+        let pack = spawned_pack(&mut app);
+
+        assert_eq!(
+            pack.primitive_topology(),
+            PrimitiveTopology::TriangleList,
+            "the picker walks index triples as triangles; any other topology silently \
+             misreads the buffer"
+        );
+
+        let r0 = MEASURED.frame_winding_r0_m() as f32;
+        // Straight down the -Z axis at the ring's crown, which sits at z = 0.1.
+        let ray = Ray3d::new(Vec3::new(r0, 0.0, 5.0), Dir3::NEG_Z);
+        let cast = |mesh: &Mesh| {
+            ray_mesh_intersection(
+                ray,
+                &bevy::math::Affine3A::IDENTITY,
+                &positions_of(mesh),
+                None,
+                Some(&indices_of(mesh)),
+                None,
+                Backfaces::Include,
+            )
+        };
+
+        // The same solid `rebuild_coils` sweeps, at the verdict it resolves.
+        let verdict = crate::scene::cached_clash_verdict(
+            &crate::scene::CoilAuditCache::default(),
+            &coil,
+            &params,
+        );
+        let reference = to_bevy_mesh_edge_split(geom::coil_assembly_mesh_with_verdict(
+            &coil, &params, &verdict,
+        ));
+        let expected = cast(&reference)
+            .expect("the reference sweep is hit by the same ray")
+            .distance;
+        let hit = cast(&pack).expect("a ray through the coil must hit the drawn pack");
+        assert!(
+            (hit.distance - expected).abs() <= 1e-4,
+            "the ray reaches the drawn pack at {} m but the as-built sweep's own surface at \
+             {expected} m — the display is spawning some other solid (the bare centerline tube \
+             measures 4.894 here, 5.4e-4 m away)",
+            hit.distance
+        );
+    }
+
+    /// Squared distance from `p` to the triangle `abc` (Ericson, *Real-Time Collision
+    /// Detection*, §5.1.5): the Voronoi-region walk, so a point off a vertex or an
+    /// edge is measured against that feature rather than the face plane.
+    fn point_triangle_dist2(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> f64 {
+        let (ab, ac, ap) = (b - a, c - a, p - a);
+        let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+        if d1 <= 0.0 && d2 <= 0.0 {
+            return (p - a).length_squared();
+        }
+        let bp = p - b;
+        let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+        if d3 >= 0.0 && d4 <= d3 {
+            return (p - b).length_squared();
+        }
+        let vc = d1 * d4 - d3 * d2;
+        if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+            let v = d1 / (d1 - d3);
+            return (p - (a + ab * v)).length_squared();
+        }
+        let cp = p - c;
+        let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+        if d6 >= 0.0 && d5 <= d6 {
+            return (p - c).length_squared();
+        }
+        let vb = d5 * d2 - d1 * d6;
+        if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+            let w = d2 / (d2 - d6);
+            return (p - (a + ac * w)).length_squared();
+        }
+        let va = d3 * d6 - d5 * d4;
+        if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+            let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            return (p - (b + (c - b) * w)).length_squared();
+        }
+        let denom = 1.0 / (va + vb + vc);
+        let v = vb * denom;
+        let w = vc * denom;
+        (p - (a + ab * v + ac * w)).length_squared()
+    }
+
+    /// Largest distance, in mm, from any parting-seam ring vertex to the SURFACE of
+    /// `pack` — how far the drawn seams float off the drawn solid.
+    ///
+    /// Measured against the triangles, not the vertices: a nearest-vertex metric
+    /// would grow with the station pitch for reasons that have nothing to do with
+    /// the seam leaving the surface. Only candidate triangles near each ring are
+    /// tested (the mesh is a tube; a ring's neighbourhood is a short band of it),
+    /// which is what keeps this affordable on a 1024-station coil.
+    fn seam_float_mm(coil: &Coil, params: &Params, pack: &geom::Mesh) -> f64 {
+        const BAND_M: f64 = 0.06;
+        let frames = coil_frames(coil, params.winding_r0);
+        let vertices: Vec<DVec3> = pack
+            .positions
+            .iter()
+            .map(|p| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64))
+            .collect();
+
+        let mut worst: f64 = 0.0;
+        for ring in parting_rings(&MEASURED, &coil.points, &frames) {
+            let ring: Vec<DVec3> = ring.iter().map(|p| DVec3::from(*p)).collect();
+            let centroid = ring.iter().fold(DVec3::ZERO, |acc, p| acc + *p) / ring.len() as f64;
+            // The band of the tube around this joint, as triangle indices.
+            let near: Vec<[u32; 3]> = pack
+                .indices
+                .chunks_exact(3)
+                .filter(|t| {
+                    t.iter()
+                        .any(|&v| (vertices[v as usize] - centroid).length() < BAND_M)
+                })
+                .map(|t| [t[0], t[1], t[2]])
+                .collect();
+            assert!(
+                !near.is_empty(),
+                "no pack triangles within {BAND_M} m of a seam ring — the band filter is wrong, \
+                 not the geometry"
+            );
+            for point in &ring {
+                let nearest = near
+                    .iter()
+                    .map(|t| {
+                        point_triangle_dist2(
+                            *point,
+                            vertices[t[0] as usize],
+                            vertices[t[1] as usize],
+                            vertices[t[2] as usize],
+                        )
+                    })
+                    .fold(f64::INFINITY, f64::min)
+                    .sqrt();
+                worst = worst.max(nearest);
+            }
+        }
+        worst * 1000.0
+    }
+
+    /// The largest distance, in mm, that the joint-to-station snap can put between a
+    /// seam ring and the sweep's own ring at that station — the whole of what the
+    /// float is made of, re-derived here from the section table alone.
+    ///
+    /// `parting_rings` snaps each joint's `s` to the nearest centerline station `i`
+    /// and draws `section_at(s_joint)` at that station's origin and frame; the sweep
+    /// plants its ring at the SAME origin and frame but at `section_at(fractions[i])`.
+    /// The two outlines are the same table read `|s_joint - fractions[i]|` apart, so
+    /// vertex `k` of the seam sits exactly that far from vertex `k` of a ring the
+    /// surface passes through — and no farther from the surface than that.
+    fn seam_snap_residue_mm(coil: &Coil) -> f64 {
+        let fractions = hbt_clearance_core::step_shape::arc_fractions(&coil.points);
+        MEASURED
+            .parting_line()
+            .s
+            .iter()
+            .flat_map(|&s| {
+                let target = s.rem_euclid(1.0);
+                let station = (0..fractions.len())
+                    .min_by(|&a, &b| {
+                        let gap = |i: usize| {
+                            let raw = (fractions[i] - target).abs();
+                            raw.min(1.0 - raw)
+                        };
+                        gap(a).total_cmp(&gap(b))
+                    })
+                    .expect("a coil with points has stations");
+                let drawn = MEASURED.section_at(s);
+                let swept = MEASURED.section_at(fractions[station]);
+                drawn
+                    .into_iter()
+                    .zip(swept)
+                    .map(|(a, b)| ((a.0 - b.0).hypot(a.1 - b.1)) * 1000.0)
+                    .collect::<Vec<f64>>()
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// The parting seams are drawn as an overlay on the pack surface, so they have to
+    /// stay registered with the solid underneath them.
+    ///
+    /// They do NOT sit exactly on it, and that is not a bug — it is entirely the
+    /// joint-to-station snap residue [`seam_snap_residue_mm`] derives. The float is
+    /// therefore a property of how far each joint's `s` happens to land from a
+    /// station's arc fraction, NOT of mesh resolution, and it is not monotone in
+    /// station count. Measured on [`measured_ring`], in mm:
+    ///
+    /// | stations | 256  | 512  | 1000 | 1023 | 1024 | 1025 | 1100 | 1200 | 2048 | 4096 |
+    /// | float    | 1.12 | 0.17 | 0.09 | 0.13 | 0.17 | 0.21 | 0.26 | 0.15 | 0.17 | 0.01 |
+    ///
+    /// 1000 stations floats less than 1024, so this does not shrink with density. The
+    /// equal readings at 512/1024/2048 are a dyadic coincidence rather than a plateau:
+    /// each of those counts has a station at the same dyadic fraction 0.943359375
+    /// (483/512, 966/1024, 1932/2048), so `nearest_fraction` snaps the dominant
+    /// s = 0.943133 joint to the identical place and holds its gap at 2.26375e-4 in all
+    /// three. Pinned at **256 stations, the density of the `o32_*.viewer.json` sidecars**,
+    /// where the seams float ~1.12 mm — 6.8x what a 1024-station coil would suggest.
+    /// There is no single delivered density to pin to: `assets/sample_coils.csv` and
+    /// DATABASE `biot_savart_opt.json` carry 128 stations, the sidecars 256. 128 floats
+    /// MORE, not less (its snap gap is 2.18e-3 against 256's 1.73e-3), so this fixture
+    /// is the milder of the two real cases, not a worst case.
+    ///
+    /// Asserted as a BOUND against the mechanism rather than as a constant: unifying
+    /// the two `section_at` evaluations would drive the float toward 0, which is the
+    /// seams getting BETTER, and an equality pin would have failed on it just as loudly
+    /// as on a regression.
+    ///
+    /// What that bound does and does not separate, measured by mutating
+    /// [`hbt_clearance_core::step_shape::parting_rings`] at 256 stations against a
+    /// 1.4884 mm residue. Caught: anything that takes the seam OFF the tube — swapping
+    /// the frame's tangential and radial axes puts it 25.8442 mm out. Not caught, and
+    /// deliberately so: anything that slides it ALONG the tube, because the seam is
+    /// then still registered with the solid, which is all this claims. Snapping the
+    /// joint to the next station over, reading the table 0.02 in `s` away, and lifting
+    /// the ring 1 mm along the tangent all stay under the residue. Sweep coarsening is
+    /// in that second group too — a circle decimates onto the same circle, so drawing
+    /// 256-station seams over a 64-station pack measures 1.0861 mm, BELOW the
+    /// full-density reading.
+    #[test]
+    fn parting_seams_stay_registered_with_the_drawn_pack() {
+        let coil = measured_ring("banana_001", 256);
+        let params = measured_ring_params();
+
+        // The verdict `rebuild_coils` resolves, not an assumed-empty one: an empty
+        // verdict makes the builder append the accessory solids, which is a different
+        // solid from the conductor-only pack the app draws for this ring (nine of its
+        // accessories clash). It happens not to move this number — the nearest
+        // accessory sits 0.104 m of arc from the nearest joint, well outside
+        // `seam_float_mm`'s 0.06 m band, and both readings are 1.122773 mm — but the
+        // reference has to be the solid under the seams regardless.
+        let verdict = crate::scene::cached_clash_verdict(
+            &crate::scene::CoilAuditCache::default(),
+            &coil,
+            &params,
+        );
+        let pack = geom::coil_assembly_mesh_with_verdict(&coil, &params, &verdict);
+        let float = seam_float_mm(&coil, &params, &pack);
+        let residue = seam_snap_residue_mm(&coil);
+
+        assert!(
+            float <= residue + F32_POSITION_SLACK_MM,
+            "parting seams float {float:.4} mm off the swept pack, past the {residue:.4} mm the \
+             joint-to-station snap can account for: the seams and the surface are no longer \
+             built from the same stations, origins, frames and section table. (A float BELOW \
+             the residue is fine — 0 would mean the two `section_at` evaluations had been \
+             unified, and the seams now sit exactly on the solid.)"
+        );
+    }
+
+    /// Slack for comparing a distance derived from the pack's f32 render positions
+    /// against an f64 bound derived from the section table. Each f32 coordinate at the
+    /// ~0.9 m radius these coils live at carries up to ~1.1e-4 mm of representation
+    /// error, and the point-triangle walk combines a handful of them; 0.005 mm is ~45x
+    /// that, and two orders below the ~1.1 mm the residue itself is at shipping
+    /// density, so it cannot mask a real divergence. The margin it guards is not tight
+    /// in practice — the measured float is ~75% of the residue — so this only has to
+    /// keep f32 noise from turning an exact tie into a failure.
+    const F32_POSITION_SLACK_MM: f64 = 0.005;
+
+    /// The audit must not have moved. The audited trimesh reaches
+    /// [`geom::coil_assembly_mesh_with_verdict`] by one of two routes, and this pins
+    /// the sweep both of them open on:
+    ///
+    /// - DEGRADED coils (a non-empty clash verdict — which is every measured-shape
+    ///   banana coil measured so far, this ring included at nine clashing accessories):
+    ///   `scene::build_cached_audit` takes `coil_assembly_from_params_framed`'s
+    ///   `oriented`, the conductor trimesh the clash check already built.
+    /// - Every other coil — parametric, umbilic, or measured-shape with accessories
+    ///   that seat clear: that constructor returns `oriented: None`, so
+    ///   `scene::build_audit_coils` backfills the trimesh itself from
+    ///   `coil_assembly_mesh_with_verdict(coil, params, &entry.clashing)`.
+    ///
+    /// The station-count guarantee holds either way, because both constructors open on
+    /// the same [`geom::u_channel_from_params_framed`] call and neither thins it: the
+    /// verdict decides only whether the accessory solids are appended.
+    ///
+    /// What this pins is that SHARED sweep. A display-only level of detail applied at
+    /// a display call site — decimating the mesh `rebuild_coils` spawns, say — would
+    /// not trip it; the guard is against thinning the sweep both consumers read, which
+    /// is the version of that change that would silently move a clearance number.
+    #[test]
+    fn the_audited_solid_still_sweeps_every_station() {
+        let stations = 1024;
+        let coil = measured_ring("banana_001", stations);
+        let params = measured_ring_params();
+
+        // Conductor only (a non-empty verdict), so the count is the sweep's alone and
+        // the appended accessory solids cannot mask a thinned sweep.
+        let degraded = [("inlet".to_string(), 1usize)];
+        let audited = geom::coil_assembly_mesh_with_verdict(&coil, &params, &degraded);
+
+        assert_eq!(
+            audited.positions.len(),
+            stations * MEASURED.vertex_count(),
+            "the audited sweep must still carry one full {}-vertex ring per station",
+            MEASURED.vertex_count()
+        );
     }
 }
