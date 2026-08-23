@@ -18,7 +18,7 @@ use bevy::prelude::*;
 use hbt_clearance_core::{HardwareSeverity, HardwareViolation};
 
 use crate::camera::CameraCommand;
-use crate::coil_pairs::{FocusedCoilPair, HoveredCoilPair, SelectedCoils};
+use crate::coil_pairs::{clear_if_set, FocusedCoilPair, HoveredCoilPair, SelectedCoils};
 use crate::scene::{static_target_key, ViolationMarker};
 use crate::state::{CoilTag, FluxSurfaceTag, GroupTag, HardwareContacts, LoadedDesignId};
 use crate::ui::PointerOverUi;
@@ -305,8 +305,8 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
         *writes.selected = Selected::Coil(marker.coil.clone());
         writes.selected_coils.set_single(marker.coil.clone());
         writes.focused.0 = Some((marker.coil.clone(), marker.target_key, marker.region));
-        writes.focused_pair.clear();
-        writes.hovered_pair.clear();
+        clear_if_set(&mut writes.focused_pair);
+        clear_if_set(&mut writes.hovered_pair);
         writes
             .camera_cmd
             .write(CameraCommand::Focus(transform.translation()));
@@ -316,8 +316,8 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
     // A coil mesh selects that coil; a double-click dollies onto the clicked point.
     if let Ok(coil) = targets.coils.get(entity) {
         click.propagate(false);
-        writes.focused_pair.clear();
-        writes.hovered_pair.clear();
+        clear_if_set(&mut writes.focused_pair);
+        clear_if_set(&mut writes.hovered_pair);
         let multi = multi_select_modifier(writes.keys.as_ref());
         apply_coil_click_selection(
             &coil.id,
@@ -333,9 +333,9 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
 
     if let Ok(surface) = targets.surfaces.get(entity) {
         click.propagate(false);
-        writes.selected_coils.clear();
-        writes.focused_pair.clear();
-        writes.hovered_pair.clear();
+        clear_if_set(&mut writes.selected_coils);
+        clear_if_set(&mut writes.focused_pair);
+        clear_if_set(&mut writes.hovered_pair);
         *writes.selected = Selected::Surface {
             design_id: surface.design_id,
             surface_index: surface.surface_index,
@@ -352,9 +352,9 @@ fn on_click(mut click: On<Pointer<Click>>, targets: ClickTargets, mut writes: Cl
     if let Ok(group) = targets.groups.get(entity) {
         if group.0.is_static_hardware() {
             click.propagate(false);
-            writes.selected_coils.clear();
-            writes.focused_pair.clear();
-            writes.hovered_pair.clear();
+            clear_if_set(&mut writes.selected_coils);
+            clear_if_set(&mut writes.focused_pair);
+            clear_if_set(&mut writes.hovered_pair);
             *writes.selected = Selected::Hardware(group.0.target_key());
             if double {
                 focus_hit_point(&click, &mut writes.camera_cmd);
@@ -414,9 +414,9 @@ fn clear_selection_on_empty_click(
         && *selected != Selected::None
     {
         *selected = Selected::None;
-        selected_coils.clear();
-        focused_pair.clear();
-        hovered_pair.clear();
+        clear_if_set(&mut selected_coils);
+        clear_if_set(&mut focused_pair);
+        clear_if_set(&mut hovered_pair);
     }
 }
 
@@ -522,9 +522,9 @@ fn selection_key_input(
     if keys.just_pressed(KeyCode::Escape) {
         *writes.selected = Selected::None;
         writes.focused.0 = None;
-        writes.selected_coils.clear();
-        writes.focused_pair.clear();
-        writes.hovered_pair.clear();
+        clear_if_set(&mut writes.selected_coils);
+        clear_if_set(&mut writes.focused_pair);
+        clear_if_set(&mut writes.hovered_pair);
         return;
     }
 
@@ -541,7 +541,7 @@ fn selection_key_input(
             *writes.selected = Selected::Coil(coil.clone());
             writes.focused.0 = Some((coil.clone(), target_key, region));
             writes.selected_coils.set_single(coil.clone());
-            writes.focused_pair.clear();
+            clear_if_set(&mut writes.focused_pair);
             if let Some(point) = marker_point(&targets, &coil, target_key, region) {
                 writes.camera_cmd.write(CameraCommand::Focus(point));
             }

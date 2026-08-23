@@ -1202,25 +1202,63 @@ fn clear_generated_meshes(commands: &mut Commands, generated: &mut DynamicGenera
 
 /// Rebuild the active dataset (`AppParams` + `Coils`) from the currently visible
 /// loaded designs and signal the change. The single source of truth for "the visible
-/// design set changed" — every lifecycle action that adds, removes, or hides a design
-/// (load, [`apply_remove_requests`], [`restore_session`], and the visibility toggle in
-/// `ui`) routes through it, so the recompute + [`CoilsChanged`] notification can never
-/// drift between call sites.
+/// design set changed" — every lifecycle action that adds or hides a design routes
+/// through it. Emits no `CoilsChanged` when the recomputed visible set is identical,
+/// so re-applying it never forces a spurious re-audit. (Callers pass `ResMut` derefs,
+/// which mark `AppParams`/`Coils` changed either way; the audit is message-gated, so
+/// it does not re-run.) A change the visible set alone cannot show — a design leaving
+/// the list — needs [`apply_dataset_after_design_removal`] instead.
 pub(crate) fn apply_visible_dataset(
     loaded_jsons: &LoadedJsonDesigns,
     app_params: &mut AppParams,
     coils: &mut Coils,
     coils_changed: &mut MessageWriter<CoilsChanged>,
 ) {
-    app_params.0 = loaded_jsons.active_params();
-    coils.0 = loaded_jsons.visible_coils();
+    if recompute_visible_dataset(loaded_jsons, app_params, coils) {
+        coils_changed.write(CoilsChanged);
+    }
+}
+
+/// [`apply_visible_dataset`] for a design that has just left [`LoadedJsonDesigns`]:
+/// recompute the same way, but always signal. A removal is observable to the display
+/// even when the visible coil set is byte-identical, because `display_coils` meshes
+/// HIDDEN designs too and `coils::rebuild_coils` — the only thing that despawns a
+/// coil entity — runs solely on `CoilsChanged`. Without the signal, removing a hidden
+/// design leaves its coils in the scene with no list row left to control them.
+fn apply_dataset_after_design_removal(
+    loaded_jsons: &LoadedJsonDesigns,
+    app_params: &mut AppParams,
+    coils: &mut Coils,
+    coils_changed: &mut MessageWriter<CoilsChanged>,
+) {
+    recompute_visible_dataset(loaded_jsons, app_params, coils);
     coils_changed.write(CoilsChanged);
+}
+
+/// Recompute `AppParams` + `Coils` from the visible designs, reporting whether the
+/// visible dataset actually moved. The shared half of the two apply paths, which
+/// differ only in when they announce the change.
+fn recompute_visible_dataset(
+    loaded_jsons: &LoadedJsonDesigns,
+    app_params: &mut AppParams,
+    coils: &mut Coils,
+) -> bool {
+    let params = loaded_jsons.active_params();
+    let visible_coils = loaded_jsons.visible_coils();
+    if params == app_params.0 && visible_coils == coils.0 {
+        return false;
+    }
+    app_params.0 = params;
+    coils.0 = visible_coils;
+    true
 }
 
 /// Apply per-record "Remove" requests: drop each design from [`LoadedJsonDesigns`],
 /// despawn its generated-solid overlays, and rebuild the visible dataset. A design's
 /// centerline tubes/frames are owned by the coils plugin and rebuild from the
-/// recomputed coil set, so they need no explicit despawn here. When the last design is
+/// recomputed coil set, so they need no explicit despawn here — which holds only
+/// because the rebuild is announced on every real removal, hidden designs included
+/// (see [`apply_dataset_after_design_removal`]). When the last design is
 /// removed the HUD returns to the bundled boot state so the analysis pipeline stops
 /// and the honest empty state shows; otherwise it tracks the most recently loaded
 /// design that still exists.
@@ -1264,7 +1302,7 @@ fn apply_remove_requests(
         if let Some(last) = load.loaded_jsons.designs.last() {
             *load.loaded_design = last.info.clone();
         }
-        apply_visible_dataset(
+        apply_dataset_after_design_removal(
             &load.loaded_jsons,
             &mut load.app_params,
             &mut load.coils,
@@ -1425,8 +1463,10 @@ fn restore_session(mut session: ResMut<SessionState>, mut load: DesignLoadParams
         );
     }
 
-    // Prune dead/rejected entries by rewriting from what actually loaded.
-    crate::session::write_manifest(
+    // Prune dead/rejected entries by rewriting from what actually loaded. A failed
+    // prune (already logged) is harmless: the stale entries are skipped again on the
+    // next launch, and `persist_session` rewrites the file on the next real change.
+    let _ = crate::session::write_manifest(
         &path,
         &crate::session::SessionManifest::from_designs(&load.loaded_jsons.designs),
     );
@@ -1437,23 +1477,35 @@ fn restore_session(mut session: ResMut<SessionState>, mut load: DesignLoadParams
     );
 }
 
-/// Save the loaded-design set whenever it changes, after [`restore_session`] has run
-/// (the guard prevents the empty boot state from clobbering the saved manifest before
-/// the replay). The manifest records each design's source path + visibility; designs
-/// without source paths (none on native) are omitted by
-/// [`crate::session::SessionManifest`].
+/// Save the loaded-design set after [`restore_session`] has run, writing only when
+/// the recomputed manifest differs from the last one actually written. Waiting on
+/// `session.restored` keeps the empty boot state from clobbering the saved manifest
+/// before the replay has put those designs back. `is_changed()` on
+/// [`LoadedJsonDesigns`] fires on any `DerefMut` touch — including ones from a caller
+/// that mutates unrelated state every frame (e.g. a UI slider) — so gating on it alone
+/// rewrote the unchanged file every such frame; the baseline seeds from disk, and only
+/// a write that actually landed advances it, so a failed write is retried next frame
+/// instead of being remembered as done.
 #[cfg(not(target_arch = "wasm32"))]
-fn persist_session(session: Res<SessionState>, loaded_jsons: Res<LoadedJsonDesigns>) {
+fn persist_session(
+    session: Res<SessionState>,
+    loaded_jsons: Res<LoadedJsonDesigns>,
+    mut last_written: Local<Option<crate::session::SessionManifest>>,
+) {
     if !session.restored || !loaded_jsons.is_changed() {
         return;
     }
     let Some(path) = crate::session::session_file_path() else {
         return;
     };
-    crate::session::write_manifest(
-        &path,
-        &crate::session::SessionManifest::from_designs(&loaded_jsons.designs),
-    );
+    let manifest = crate::session::SessionManifest::from_designs(&loaded_jsons.designs);
+    let baseline = last_written.get_or_insert_with(|| crate::session::read_manifest(&path));
+    if *baseline == manifest {
+        return;
+    }
+    if crate::session::write_manifest(&path, &manifest) {
+        *last_written = Some(manifest);
+    }
 }
 
 fn loaded_info_from_artifact(
@@ -1620,7 +1672,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use hbt_clearance_core::{CoilSet, Params};
+    use hbt_clearance_core::{Coil, CoilSet, Params};
 
     const BOOZER_ARTIFACT: &str =
         include_str!("../../core/tests/fixtures/boozer_render_artifact.json");
@@ -2780,9 +2832,12 @@ mod tests {
             source_path: Some(artifact.clone()),
             source_paths: vec![artifact.clone()],
         };
-        crate::session::write_manifest(
-            &manifest_path,
-            &crate::session::SessionManifest::from_designs(&[saved]),
+        assert!(
+            crate::session::write_manifest(
+                &manifest_path,
+                &crate::session::SessionManifest::from_designs(&[saved]),
+            ),
+            "test fixture manifest must be writable"
         );
         std::env::set_var(crate::session::SESSION_PATH_ENV, &manifest_path);
 
@@ -2826,9 +2881,12 @@ mod tests {
             source_path: Some(inner.clone()),
             source_paths: vec![inner.clone(), outer.clone()],
         };
-        crate::session::write_manifest(
-            &manifest_path,
-            &crate::session::SessionManifest::from_designs(&[saved]),
+        assert!(
+            crate::session::write_manifest(
+                &manifest_path,
+                &crate::session::SessionManifest::from_designs(&[saved]),
+            ),
+            "test fixture manifest must be writable"
         );
         std::env::set_var(crate::session::SESSION_PATH_ENV, &manifest_path);
 
@@ -2861,6 +2919,444 @@ mod tests {
         std::fs::remove_file(inner).ok();
         std::fs::remove_file(outer).ok();
         std::fs::remove_file(manifest_path).ok();
+    }
+
+    /// Counts `CoilsChanged` messages so a test can assert the null-edit guard in
+    /// [`apply_visible_dataset`] actually suppresses the write, not merely that some
+    /// write happened.
+    #[derive(Resource, Default)]
+    struct CoilsChangedCount(usize);
+
+    fn count_coils_changed(
+        mut reader: MessageReader<CoilsChanged>,
+        mut count: ResMut<CoilsChangedCount>,
+    ) {
+        count.0 += reader.read().count();
+    }
+
+    /// System wrapper: `apply_visible_dataset` is a plain function (every lifecycle
+    /// caller already holds its own `MessageWriter`), so a test drives it through a
+    /// one-line system rather than duplicating its call sites.
+    fn apply_visible_dataset_system(
+        loaded_jsons: Res<LoadedJsonDesigns>,
+        mut app_params: ResMut<AppParams>,
+        mut coils: ResMut<Coils>,
+        mut coils_changed: MessageWriter<CoilsChanged>,
+    ) {
+        apply_visible_dataset(
+            &loaded_jsons,
+            &mut app_params,
+            &mut coils,
+            &mut coils_changed,
+        );
+    }
+
+    /// A bare App seeded with `loaded_jsons`, `AppParams`/`Coils` at their defaults
+    /// (so the first apply is a genuine change), and a `CoilsChanged` counter fed by
+    /// `apply_visible_dataset_system` every frame.
+    fn apply_visible_dataset_test_app(loaded_jsons: LoadedJsonDesigns) -> App {
+        let mut app = App::new();
+        app.add_message::<CoilsChanged>()
+            .init_resource::<CoilsChangedCount>()
+            .insert_resource(loaded_jsons)
+            .insert_resource(AppParams(Params::default()))
+            .insert_resource(Coils(CoilSet::default()))
+            .add_systems(
+                Update,
+                (apply_visible_dataset_system, count_coils_changed).chain(),
+            );
+        app
+    }
+
+    #[test]
+    fn apply_visible_dataset_is_a_noop_when_nothing_observable_changed() {
+        // Old behaviour (`app_params.0 = ...; coils.0 = ...; coils_changed.write(...)`
+        // unconditionally) fired `CoilsChanged` on every call regardless of whether the
+        // recomputed set actually differed, so two calls against the same unchanged
+        // visible set would count 2 here. The guard added to `apply_visible_dataset`
+        // must stop the count at 1.
+        let mut loaded_jsons = LoadedJsonDesigns::default();
+        let params = Params {
+            bracket_w_mm: 12.5,
+            ..Params::default()
+        };
+        loaded_jsons.add(
+            LoadedDesignInfo::none(),
+            params,
+            CoilSet::from_coils(vec![Coil::new(
+                "banana_1".to_string(),
+                vec![[1.0, 0.0, 0.0]],
+            )]),
+            None,
+        );
+        let mut app = apply_visible_dataset_test_app(loaded_jsons);
+
+        app.update(); // first call: default AppParams/Coils differ from the design -> real change
+        assert_eq!(
+            app.world().resource::<CoilsChangedCount>().0,
+            1,
+            "the first apply against a non-default dataset must still fire once"
+        );
+
+        app.update(); // second call: identical visible set -> must not fire again
+        assert_eq!(
+            app.world().resource::<CoilsChangedCount>().0,
+            1,
+            "re-applying an unchanged visible set must not emit a second CoilsChanged"
+        );
+    }
+
+    #[test]
+    fn toggling_a_design_visibility_emits_coils_changed_exactly_once() {
+        // Reproduces the real caller pattern (ui.rs's `Action::ToggleLoadedDesign`):
+        // flip one design's `visible` flag, then reapply. Under the old unconditional
+        // write this and the follow-up steady-state apply would each count, so the
+        // regression this guards against is a toggle silently costing more than one
+        // re-mesh + re-audit.
+        let mut loaded_jsons = LoadedJsonDesigns::default();
+        let hidden_id = loaded_jsons.add(
+            LoadedDesignInfo::none(),
+            Params::default(),
+            CoilSet::from_coils(vec![Coil::new(
+                "banana_a".to_string(),
+                vec![[1.0, 0.0, 0.0]],
+            )]),
+            None,
+        );
+        loaded_jsons.add(
+            LoadedDesignInfo::none(),
+            Params::default(),
+            CoilSet::from_coils(vec![Coil::new(
+                "banana_b".to_string(),
+                vec![[2.0, 0.0, 0.0]],
+            )]),
+            None,
+        );
+        let mut app = apply_visible_dataset_test_app(loaded_jsons);
+
+        app.update(); // sync to the two-design baseline: a genuine change
+        assert_eq!(app.world().resource::<CoilsChangedCount>().0, 1);
+        assert_eq!(app.world().resource::<Coils>().0.len(), 2);
+
+        app.world_mut()
+            .resource_mut::<LoadedJsonDesigns>()
+            .set_visible(hidden_id, false);
+        app.update(); // the toggle: exactly one design leaves the visible set
+
+        assert_eq!(
+            app.world().resource::<CoilsChangedCount>().0,
+            2,
+            "hiding a design changes the visible coil set and must emit exactly once"
+        );
+        assert_eq!(app.world().resource::<Coils>().0.len(), 1);
+
+        app.update(); // nothing further toggled -> must not double-fire
+        assert_eq!(
+            app.world().resource::<CoilsChangedCount>().0,
+            2,
+            "an unchanged visible set after the toggle must not emit again"
+        );
+    }
+
+    #[test]
+    fn persist_session_skips_rewrite_when_the_manifest_is_unchanged() {
+        // Old behaviour gated only on `loaded_jsons.is_changed()`, which fires on any
+        // `DerefMut` touch -- e.g. the flux-surface opacity slider `DerefMut`s
+        // `LoadedJsonDesigns` on every drag frame with no content change -- so the
+        // manifest was rewritten to disk every such frame. A no-op rewrite of
+        // identical content produces byte-identical output, so a content comparison
+        // alone cannot tell a skipped write from a redundant one; the file's mtime
+        // (which only advances on an actual `std::fs::write`) can, so this asserts on
+        // that instead. A real change (the visibility toggle) must still land.
+        let env_lock = ENV_LOCK.lock().unwrap();
+        let source = write_temp_design(BOOZER_ARTIFACT);
+        let manifest_path = std::env::temp_dir().join(format!(
+            "hbt_viewer_session_persist_noop_{}_{}.json",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::env::set_var(crate::session::SESSION_PATH_ENV, &manifest_path);
+
+        let mut loaded_jsons = LoadedJsonDesigns::default();
+        let id = loaded_jsons.add(
+            LoadedDesignInfo::none(),
+            Params::default(),
+            CoilSet::default(),
+            Some(source.clone()),
+        );
+
+        let mut app = App::new();
+        app.insert_resource(SessionState { restored: true })
+            .insert_resource(loaded_jsons)
+            .add_systems(Update, persist_session);
+
+        app.update(); // first tick with a real, path-carrying design -> creates the file
+        let mtime_after_create = manifest_mtime(&manifest_path);
+
+        // A `DerefMut` touch with no actual content change (the slider-drag bug):
+        // must not perform another write, so the mtime must not advance. The sleep
+        // gives the filesystem clock room to register a write if one wrongly happens.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            let mut designs = app.world_mut().resource_mut::<LoadedJsonDesigns>();
+            let _ = &mut *designs; // marks is_changed() true without altering content
+        }
+        app.update();
+        assert_eq!(
+            manifest_mtime(&manifest_path),
+            mtime_after_create,
+            "an is_changed() tick with unchanged manifest content must not rewrite the file"
+        );
+
+        // A real change (hiding the design) must still be written.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        app.world_mut()
+            .resource_mut::<LoadedJsonDesigns>()
+            .set_visible(id, false);
+        app.update();
+        assert!(
+            manifest_mtime(&manifest_path) > mtime_after_create,
+            "a genuine manifest change must still be written to disk"
+        );
+
+        std::env::remove_var(crate::session::SESSION_PATH_ENV);
+        drop(env_lock);
+        std::fs::remove_file(&source).ok();
+        std::fs::remove_file(&manifest_path).ok();
+    }
+
+    /// The design-lifecycle path wired to the REAL coil display: drop-loading plus
+    /// `apply_remove_requests`, plus the whole [`crate::coils::CoilsPlugin`]. The
+    /// removal tests assert on the coil entities a user would see, not on the
+    /// `CoilsChanged` that is merely supposed to produce them — the bug they guard was
+    /// exactly a missing message between the two. The `init_resource` list is what
+    /// `CoilsPlugin`'s systems read; the real build gets them from its other plugins.
+    fn removal_display_app() -> App {
+        let mut app = drop_test_app();
+        app.add_plugins((
+            bevy::asset::AssetPlugin::default(),
+            bevy::gizmos::GizmoPlugin,
+            crate::coils::CoilsPlugin,
+        ))
+        .add_message::<RemoveDesignRequest>()
+        .init_resource::<crate::scene::CoilAuditCache>()
+        .init_resource::<crate::state::ViewMode>()
+        .init_resource::<crate::state::ViolationFilter>()
+        .init_resource::<crate::state::HardwareContacts>()
+        .init_resource::<crate::state::ColorMode>()
+        .init_resource::<crate::state::DimNonOverlapping>()
+        .init_resource::<crate::state::Clearance>()
+        .init_resource::<crate::coil_pairs::CoilPairView>()
+        .init_resource::<crate::coil_pairs::FocusedCoilPair>()
+        .init_resource::<crate::coil_pairs::HoveredCoilPair>()
+        .init_gizmo_group::<crate::orient::AidGizmos>()
+        .add_systems(Update, apply_remove_requests);
+        app
+    }
+
+    /// Load `path` through the drop path and settle: a spawn only reaches the view
+    /// pass through the next frame's `Added<CoilTag>`.
+    fn drop_and_settle(app: &mut App, window: Entity, path: &std::path::Path) {
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: path.to_path_buf(),
+        });
+        app.update();
+        app.update();
+    }
+
+    /// Hide a design exactly the way `ui.rs`'s per-record toggle does: flip the flag,
+    /// then reapply the visible dataset.
+    fn hide_design_and_settle(app: &mut App, id: LoadedDesignId) {
+        app.world_mut()
+            .resource_mut::<LoadedJsonDesigns>()
+            .set_visible(id, false);
+        app.world_mut()
+            .run_system_cached(apply_visible_dataset_system)
+            .expect("apply_visible_dataset_system runs");
+        app.update();
+        app.update();
+    }
+
+    fn remove_design_and_settle(app: &mut App, id: LoadedDesignId) {
+        app.world_mut().write_message(RemoveDesignRequest(id));
+        app.update();
+        app.update();
+    }
+
+    /// Every spawned coil mesh as `(scene coil id, visibility)`, sorted.
+    fn coil_mesh_rows(app: &mut App) -> Vec<(String, Visibility)> {
+        let mut query = app
+            .world_mut()
+            .query::<(&crate::state::CoilTag, &Visibility)>();
+        let mut rows: Vec<(String, Visibility)> = query
+            .iter(app.world())
+            .map(|(tag, visibility)| (tag.id.clone(), *visibility))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    #[test]
+    fn removing_a_hidden_design_despawns_its_coils() {
+        // The leak: `apply_visible_dataset`'s null-edit guard compares the visible
+        // params + visible coil set, and removing a HIDDEN design moves neither, so no
+        // `CoilsChanged` was written -- and `rebuild_coils`, the only despawner of a
+        // coil entity, never ran. The design's coils stayed in the scene, and because
+        // `coil_source_shown` answered "shown" for an id whose design is no longer
+        // loaded, the very next `apply_view` turned those orphans VISIBLE, with no list
+        // row left anywhere to hide or remove them.
+        let first = write_temp_design(BOOZER_ARTIFACT);
+        let second = write_temp_design(BOOZER_ARTIFACT);
+        let mut app = removal_display_app();
+        let window = app.world_mut().spawn_empty().id();
+        drop_and_settle(&mut app, window, &first);
+        drop_and_settle(&mut app, window, &second);
+
+        let doomed_id = app.world().resource::<LoadedJsonDesigns>().designs[1].id;
+        let doomed_prefix = format!("{}:", crate::state::scene_design_prefix(doomed_id));
+        hide_design_and_settle(&mut app, doomed_id);
+        assert!(
+            coil_mesh_rows(&mut app)
+                .iter()
+                .any(|(id, _)| id.starts_with(&doomed_prefix)),
+            "a hidden design keeps its meshes (that is what makes re-showing it cheap), \
+             so the removal below has something to despawn"
+        );
+
+        remove_design_and_settle(&mut app, doomed_id);
+
+        let leaked: Vec<(String, Visibility)> = coil_mesh_rows(&mut app)
+            .into_iter()
+            .filter(|(id, _)| id.starts_with(&doomed_prefix))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "removing a hidden design must despawn its coil meshes; these survived: {leaked:?}"
+        );
+        assert!(
+            !coil_mesh_rows(&mut app).is_empty(),
+            "sanity: the surviving design's coils are still drawn"
+        );
+
+        std::fs::remove_file(first).ok();
+        std::fs::remove_file(second).ok();
+    }
+
+    /// Regression guard on the case that already worked: when the removed design was
+    /// the visible one, the visible coil set really does change, so the null-edit guard
+    /// lets the refresh through. The always-signal removal path must not regress it.
+    #[test]
+    fn removing_the_last_visible_design_despawns_its_coils_and_keeps_the_hidden_one() {
+        let first = write_temp_design(BOOZER_ARTIFACT);
+        let second = write_temp_design(BOOZER_ARTIFACT);
+        let mut app = removal_display_app();
+        let window = app.world_mut().spawn_empty().id();
+        drop_and_settle(&mut app, window, &first);
+        drop_and_settle(&mut app, window, &second);
+
+        let visible_id = app.world().resource::<LoadedJsonDesigns>().designs[0].id;
+        let hidden_id = app.world().resource::<LoadedJsonDesigns>().designs[1].id;
+        let visible_prefix = format!("{}:", crate::state::scene_design_prefix(visible_id));
+        let hidden_prefix = format!("{}:", crate::state::scene_design_prefix(hidden_id));
+        hide_design_and_settle(&mut app, hidden_id);
+
+        remove_design_and_settle(&mut app, visible_id);
+
+        let rows = coil_mesh_rows(&mut app);
+        assert!(
+            !rows.iter().any(|(id, _)| id.starts_with(&visible_prefix)),
+            "the removed design's coil meshes must be gone: {rows:?}"
+        );
+        let survivors: Vec<&(String, Visibility)> = rows
+            .iter()
+            .filter(|(id, _)| id.starts_with(&hidden_prefix))
+            .collect();
+        assert!(
+            !survivors.is_empty(),
+            "the design that merely stayed hidden keeps its meshes: {rows:?}"
+        );
+        assert!(
+            survivors
+                .iter()
+                .all(|(_, visibility)| *visibility == Visibility::Hidden),
+            "and stays hidden: {survivors:?}"
+        );
+
+        std::fs::remove_file(first).ok();
+        std::fs::remove_file(second).ok();
+    }
+
+    #[test]
+    fn persist_session_retries_after_a_failed_write() {
+        // `write_manifest` used to return `()`, swallowing create_dir/serialize/write
+        // failures behind a warn!, so `persist_session` latched its "last written"
+        // baseline to content that never reached the disk. One ENOSPC (or an unwritable
+        // state directory) and the session stopped being saved until the manifest
+        // content changed again -- i.e. silently, for the rest of the run.
+        let env_lock = ENV_LOCK.lock().unwrap();
+        let source = write_temp_design(BOOZER_ARTIFACT);
+        // A regular file standing where the manifest's parent directory must be, so the
+        // first write cannot even create its directory. Deleting it later clears the
+        // obstruction without changing the manifest's content by one byte.
+        let blocker = std::env::temp_dir().join(format!(
+            "hbt_viewer_session_retry_{}_{}",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&blocker, "not a directory").expect("blocker file writable");
+        let manifest_path = blocker.join("session.json");
+        std::env::set_var(crate::session::SESSION_PATH_ENV, &manifest_path);
+
+        let mut loaded_jsons = LoadedJsonDesigns::default();
+        loaded_jsons.add(
+            LoadedDesignInfo::none(),
+            Params::default(),
+            CoilSet::default(),
+            Some(source.clone()),
+        );
+        let mut app = App::new();
+        app.insert_resource(SessionState { restored: true })
+            .insert_resource(loaded_jsons)
+            .add_systems(Update, persist_session);
+
+        app.update(); // the write fails: nothing on disk, nothing to latch
+        assert!(
+            !manifest_path.exists(),
+            "sanity: the blocked write really did not produce a manifest"
+        );
+
+        std::fs::remove_file(&blocker).expect("blocker file removable");
+        // The same content again, on the next `is_changed()` tick -- a bare `DerefMut`
+        // touch, exactly what a parked slider drag produces. A latched baseline would
+        // compare equal here and skip the write forever.
+        {
+            let mut designs = app.world_mut().resource_mut::<LoadedJsonDesigns>();
+            let _ = &mut *designs;
+        }
+        app.update();
+        assert!(
+            manifest_path.exists(),
+            "a write that failed must not be remembered as done: the next tick must retry"
+        );
+        assert_eq!(
+            crate::session::read_manifest(&manifest_path).designs.len(),
+            1,
+            "and the retry must write the real manifest"
+        );
+
+        std::env::remove_var(crate::session::SESSION_PATH_ENV);
+        drop(env_lock);
+        std::fs::remove_file(&source).ok();
+        std::fs::remove_file(&manifest_path).ok();
+        std::fs::remove_dir(&blocker).ok();
+    }
+
+    fn manifest_mtime(path: &std::path::Path) -> std::time::SystemTime {
+        std::fs::metadata(path)
+            .expect("manifest file should exist")
+            .modified()
+            .expect("mtime should be available on this platform")
     }
 
     fn drop_test_app() -> App {

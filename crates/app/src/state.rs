@@ -92,6 +92,22 @@ pub struct CoilTag {
     pub kind: CoilKind,
 }
 
+/// Everything one coil's display meshes are built from: the coil exactly as it is
+/// swept (scene id, centerline, supplied frames, umbilic section) and the `Params`
+/// its source declares. Carried on the spawned tube and pack so `coils::rebuild_coils`
+/// can tell, without re-sweeping anything, whether an existing mesh still describes
+/// the coil — equality here IS the reuse test. Deliberately the whole input rather
+/// than a digest of the fields believed to matter: a display that grows a dependence
+/// on another `Params` field cannot then quietly keep a stale mesh.
+///
+/// Which coils are *drawn* is a separate question ([`LoadedJsonDesigns::coil_source_shown`]),
+/// so hiding a design is a `Visibility` flip and never a re-mesh.
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct CoilDisplayInputs {
+    pub coil: Coil,
+    pub params: Params,
+}
+
 /// Human-readable label for hover tooltips (the HTML `NICE` map, or a title-case
 /// fallback).
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
@@ -118,6 +134,12 @@ pub struct MachineRoot;
 pub struct AppParams(pub Params);
 
 /// The currently loaded coil set, in first-seen order.
+///
+/// Writer's obligation: a coil whose id carries a `jsonN:` prefix must name a design
+/// that is actually in [`LoadedJsonDesigns`], or it will be built and never drawn —
+/// [`LoadedJsonDesigns::coil_source_shown`] fails closed on an id whose design is
+/// missing, because the only way that happens today is a removal whose entities the
+/// rebuild has not despawned yet. Coils outside the scheme (CSV, bundled) are exempt.
 #[derive(Resource, Debug, Clone)]
 pub struct Coils(pub CoilSet);
 
@@ -538,7 +560,7 @@ impl LoadedJsonDesigns {
         else {
             return false;
         };
-        control.opacity = opacity.clamp(0.02, 0.95);
+        control.opacity = clamped_flux_opacity(f64::from(opacity)) as f32;
         true
     }
 
@@ -551,21 +573,68 @@ impl LoadedJsonDesigns {
             .unwrap_or_default()
     }
 
-    pub fn visible_coils(&self) -> CoilSet {
-        let coils = self
-            .designs
+    /// Every loaded design's coils paired with the design that owns them, in
+    /// design-then-coil order — hidden designs included. Both the visible set and
+    /// the display source are views over this, so there is one traversal order and
+    /// one place a design's local coil becomes a scene coil.
+    fn design_coils(&self) -> impl Iterator<Item = (&LoadedJsonDesign, &Coil)> + '_ {
+        self.designs
             .iter()
-            .filter(|design| design.visible)
-            .flat_map(|design| {
-                design.coils.iter().map(|coil| Coil {
-                    id: scene_coil_id(design.id, &coil.id),
-                    points: coil.points.clone(),
-                    frames: coil.frames.clone(),
-                    section: coil.section,
-                })
-            })
-            .collect();
-        CoilSet::from_coils(coils)
+            .flat_map(|design| design.coils.iter().map(move |coil| (design, coil)))
+    }
+
+    pub fn visible_coils(&self) -> CoilSet {
+        CoilSet::from_coils(
+            self.design_coils()
+                .filter(|(design, _)| design.visible)
+                .map(|(design, coil)| scene_coil(design, coil))
+                .collect(),
+        )
+    }
+
+    /// Every coil the display builds meshes for, each with the `Params` it is swept
+    /// at. Shown coils come from `scene_coils` — the live [`Coils`] set, which is the
+    /// only carrier of a coil-drag perturbation — at the params
+    /// [`Self::coil_design_params`] resolves for them; a hidden design contributes
+    /// nothing there, so its own (unperturbed) coils are appended at its own params.
+    /// Coils of hidden designs are built too, and merely not drawn, so showing a
+    /// design again costs a `Visibility` flip instead of a ~400k-triangle re-mesh.
+    pub fn display_coils(
+        &self,
+        scene_coils: &CoilSet,
+        fallback: &Params,
+    ) -> Vec<CoilDisplayInputs> {
+        let shown = scene_coils
+            .iter()
+            .cloned()
+            .zip(self.coil_design_params(scene_coils, fallback))
+            .map(|(coil, params)| CoilDisplayInputs { coil, params });
+        let hidden = self
+            .design_coils()
+            .filter(|(design, _)| !design.visible)
+            .map(|(design, coil)| CoilDisplayInputs {
+                coil: scene_coil(design, coil),
+                params: design.params.clone(),
+            });
+        shown.chain(hidden).collect()
+    }
+
+    /// Whether the source that owns `coil_id` is currently shown. An id in the
+    /// [`scene_coil_id`] scheme is the owning design's to answer for: shown while that
+    /// design is visible, NOT shown once the design is gone — a removed design's coil
+    /// entities outlive the removal until the rebuild despawns them, and showing one
+    /// would put geometry on screen with no list row left to control it. An id outside
+    /// the scheme (raw CSV coils, the bundled scene) belongs to no design and is always
+    /// shown. Same rule, same reason, as `csv_load::sync_design_entity_visibility`
+    /// applies to a design's overlay entities.
+    pub fn coil_source_shown(&self, coil_id: &str) -> bool {
+        let Some(design_id) = design_id_of_scene_coil(coil_id) else {
+            return true;
+        };
+        self.designs
+            .iter()
+            .find(|design| design.id == design_id)
+            .is_some_and(|design| design.visible)
     }
 
     /// Each coil's own design `Params`, in iteration order — the cheap half of
@@ -625,12 +694,39 @@ impl LoadedJsonDesigns {
     }
 }
 
+/// A flux surface's alpha clamped to the range the viewer will actually store:
+/// never fully transparent (an invisible surface with a live row is a lost control),
+/// never fully opaque (it would hide the coils it exists to be seen against). The one
+/// owner of those bounds — [`LoadedJsonDesigns::set_flux_surface_opacity`] applies it,
+/// and the slider compares against it rather than restating the numbers.
+pub(crate) fn clamped_flux_opacity(value: f64) -> f64 {
+    value.clamp(0.02, 0.95)
+}
+
+/// One design coil in scene form: the same geometry under the scene-unique id
+/// [`scene_coil_id`] defines.
+fn scene_coil(design: &LoadedJsonDesign, coil: &Coil) -> Coil {
+    Coil {
+        id: scene_coil_id(design.id, &coil.id),
+        points: coil.points.clone(),
+        frames: coil.frames.clone(),
+        section: coil.section,
+    }
+}
+
 /// Scene-unique coil id for a loaded design's coil: `json{design_id + 1}:{coil_id}`.
 /// The `+1` keeps designs human-1-indexed in the visible id. SSOT for the id scheme
 /// that `visible_coils` emits and [`design_id_of_scene_coil`] parses back, so the
 /// hardware-contact rollup and the coil-coloring pass agree on the format.
 pub fn scene_coil_id(design_id: LoadedDesignId, coil_id: &str) -> String {
-    format!("json{}:{}", design_id + 1, coil_id)
+    format!("{}:{}", scene_design_prefix(design_id), coil_id)
+}
+
+/// The scene-id prefix marking one loaded design's coils, e.g. `json1`. The one
+/// owner of the `jsonN` naming that [`scene_coil_id`] embeds and UI text uses when
+/// a design's display name alone cannot identify it (two designs may share one).
+pub fn scene_design_prefix(design_id: LoadedDesignId) -> String {
+    format!("json{}", design_id + 1)
 }
 
 /// Split a scene-unique coil id into its loaded-design id and exact local coil id.
@@ -1835,6 +1931,131 @@ mod coil_envelope_tests {
     fn disagreeing_sections_are_detected() {
         let (designs, _) = designs_with_two_sections();
         assert!(designs.visible_sections_disagree());
+    }
+
+    /// The display source must cover coils the visible set has dropped, so a hidden
+    /// design's meshes can be kept and merely hidden. `visible_coils` deliberately
+    /// omits them, which is why the display asks a different question.
+    #[test]
+    fn display_coils_covers_hidden_designs_at_their_own_params() {
+        let (mut designs, _) = designs_with_two_sections();
+        let hidden_id = designs.designs[1].id;
+        designs.set_visible(hidden_id, false);
+        let visible = designs.visible_coils();
+        assert_eq!(visible.len(), 1, "the visible set drops the hidden design");
+
+        let display = designs.display_coils(&visible, &Params::default());
+
+        let ids: Vec<String> = display.iter().map(|d| d.coil.id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                scene_coil_id(designs.designs[0].id, "banana_001"),
+                scene_coil_id(hidden_id, "banana_001"),
+            ],
+            "both designs' coils are built; only the shown one is in the visible set"
+        );
+        assert!(
+            (display[1].params.bracket_d_mm - 13.0821).abs() < 1e-9,
+            "the hidden design's coil keeps its own section, not the fallback"
+        );
+    }
+
+    /// A dragged coil lives only in `Coils` — `LoadedJsonDesigns` still holds the
+    /// pristine centerline. The display must sweep what is actually in the scene, so
+    /// the shown half of the display source comes from `Coils`, not from the designs.
+    #[test]
+    fn display_coils_take_shown_geometry_from_the_live_coil_set() {
+        let (designs, _) = designs_with_two_sections();
+        let mut live: Vec<Coil> = designs.visible_coils().iter().cloned().collect();
+        live[0].points[0][2] += 0.05;
+        let live = CoilSet::from_coils(live);
+
+        let display = designs.display_coils(&live, &Params::default());
+
+        assert_eq!(display.len(), 2, "both designs are visible here");
+        assert!(
+            (display[0].coil.points[0][2] - 0.05).abs() < 1e-12,
+            "the perturbed centerline must reach the display, not the design's pristine copy"
+        );
+    }
+
+    #[test]
+    fn coil_source_shown_follows_the_owning_designs_flag() {
+        let (mut designs, _) = designs_with_two_sections();
+        let hidden_id = designs.designs[1].id;
+        let hidden_coil = scene_coil_id(hidden_id, "banana_001");
+        let shown_coil = scene_coil_id(designs.designs[0].id, "banana_001");
+
+        assert!(designs.coil_source_shown(&hidden_coil));
+        designs.set_visible(hidden_id, false);
+        assert!(!designs.coil_source_shown(&hidden_coil));
+        assert!(designs.coil_source_shown(&shown_coil));
+        // A CSV coil carries no design prefix, so no design list has a say over it.
+        assert!(designs.coil_source_shown("banana_001"));
+    }
+
+    /// A scene coil left over from a design that is no longer loaded must not be
+    /// shown. `apply_remove_requests` drops the design a frame (or more) before the
+    /// coils plugin despawns its entities, and the old `is_none_or` reading answered
+    /// "shown" for that window — so a design removed while hidden came BACK on screen
+    /// as an orphan with no list row left to hide it again.
+    #[test]
+    fn a_coil_of_a_design_that_is_no_longer_loaded_is_not_shown() {
+        let (mut designs, _) = designs_with_two_sections();
+        let removed_id = designs.designs[1].id;
+        let orphan = scene_coil_id(removed_id, "banana_001");
+        assert!(designs.coil_source_shown(&orphan));
+
+        assert!(designs.remove(removed_id).is_some());
+
+        assert!(
+            !designs.coil_source_shown(&orphan),
+            "a coil whose design was removed must not be drawn"
+        );
+        assert!(
+            !designs.coil_source_shown("json99:banana_001"),
+            "an id naming a design that was never loaded is equally nobody's to show"
+        );
+    }
+
+    #[test]
+    fn flux_opacity_is_clamped_away_from_invisible_and_opaque() {
+        assert!((clamped_flux_opacity(0.0) - 0.02).abs() < 1e-12);
+        assert!((clamped_flux_opacity(1.0) - 0.95).abs() < 1e-12);
+        assert!((clamped_flux_opacity(0.4) - 0.4).abs() < 1e-12);
+    }
+
+    /// The setter must not restate the bounds: it stores exactly what
+    /// [`clamped_flux_opacity`] yields, so the slider can compare against that
+    /// function instead of re-deriving them.
+    #[test]
+    fn set_flux_surface_opacity_stores_the_clamped_value() {
+        let mut designs = LoadedJsonDesigns::default();
+        let id = designs.add(
+            LoadedDesignInfo::none(),
+            Params::default(),
+            CoilSet::default(),
+            None,
+        );
+        designs.designs[0].flux_surfaces = vec![FluxSurfaceDisplay {
+            id: "surface_0".to_string(),
+            volume_label: None,
+            visible: true,
+            opacity: 0.34,
+        }];
+
+        for requested in [0.0f32, 1.0, 0.4] {
+            assert!(designs.set_flux_surface_opacity(id, 0, requested));
+            let stored = designs
+                .flux_surface_control(id, 0)
+                .expect("surface control");
+            assert_eq!(
+                stored.opacity,
+                clamped_flux_opacity(f64::from(requested)) as f32,
+                "stored opacity for {requested} must be exactly what clamped_flux_opacity yields"
+            );
+        }
     }
 
     /// A coil whose id carries no design prefix (bundled boot scene, CSV loads)

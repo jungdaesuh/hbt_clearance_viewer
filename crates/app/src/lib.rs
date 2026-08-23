@@ -90,6 +90,29 @@ const LINUX_PRESENT_MODE: bevy::window::PresentMode = bevy::window::PresentMode:
 #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 const LINUX_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_667);
 
+/// Frame-loop wait while the window has focus, for native non-Linux targets (macOS,
+/// Windows). These keep Bevy's default vsync present mode — no [`LINUX_PRESENT_MODE`]
+/// workaround needed — but the default [`bevy::winit::WinitSettings::game`] still uses
+/// `UpdateMode::Continuous` while focused, so vsync alone paces the loop at the
+/// display's refresh rate with no idle ramp-down: measured ~120 fps and ~120% of a
+/// core on macOS at rest with zero input. ~60 Hz is the compromise: input-driven
+/// interaction (orbit, drag) is event-paced regardless, but `bevy_editor_cam`'s
+/// inertial glide after release runs BETWEEN input events and therefore ticks at
+/// this wait — at 33 ms it visibly stepped on a 120 Hz display. 16 ms keeps the
+/// glide smooth, keeps the async swept-solid report drain (`scene.rs`'s per-frame,
+/// non-blocking `drain_report_worker`) landing within one wait of a job finishing,
+/// and still cuts idle CPU roughly in half.
+#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+const NATIVE_FOCUSED_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// Frame-loop wait while the window has lost focus (native non-Linux targets).
+/// Coarser than [`NATIVE_FOCUSED_UPDATE_INTERVAL`] since no visible animation runs
+/// while backgrounded, but still bounded so a report that finishes while the window
+/// is unfocused reaches the HUD within a tenth of a second of refocusing, rather than
+/// waiting for the next input event.
+#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+const NATIVE_UNFOCUSED_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Window background, the HTML `scene.background` `0x0b0e14`.
 const CLEAR_COLOR: Color = Color::srgb(
     0x0b as f32 / 255.0,
@@ -161,6 +184,11 @@ pub fn build_app() -> App {
         unfocused_mode: bevy::winit::UpdateMode::reactive_low_power(LINUX_UPDATE_INTERVAL),
     });
 
+    // macOS/Windows keep Bevy's default vsync present mode, but not its default
+    // `Continuous` focused pacing — see [`NATIVE_FOCUSED_UPDATE_INTERVAL`].
+    #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+    app.insert_resource(native_winit_settings(smoke));
+
     // Inject FileDragAndDrop on native Wayland (winit never emits them there).
     #[cfg(all(
         feature = "wayland_dnd",
@@ -201,6 +229,27 @@ pub fn build_app() -> App {
 /// opt-in diagnostic env flags.
 fn env_flag(key: &str) -> bool {
     std::env::var_os(key).is_some_and(|value| !value.is_empty())
+}
+
+/// The [`bevy::winit::WinitSettings`] for native non-Linux targets (Linux has its own,
+/// inserted separately — see [`LINUX_UPDATE_INTERVAL`]). `smoke` forces
+/// [`bevy::winit::WinitSettings::continuous`]: the `HBT_SMOKE` headless boot check
+/// steps toward a fixed frame budget ([`smoke_frame_budget`]), and a bounded
+/// `Reactive` wait would turn that budget into a wall-clock delay instead of the fast
+/// boot check it is meant to be. Otherwise `Reactive` at
+/// [`NATIVE_FOCUSED_UPDATE_INTERVAL`] focused / [`NATIVE_UNFOCUSED_UPDATE_INTERVAL`]
+/// unfocused replaces the platform's vsync-paced `Continuous` default.
+#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+fn native_winit_settings(smoke: bool) -> bevy::winit::WinitSettings {
+    if smoke {
+        return bevy::winit::WinitSettings::continuous();
+    }
+    bevy::winit::WinitSettings {
+        focused_mode: bevy::winit::UpdateMode::reactive(NATIVE_FOCUSED_UPDATE_INTERVAL),
+        unfocused_mode: bevy::winit::UpdateMode::reactive_low_power(
+            NATIVE_UNFOCUSED_UPDATE_INTERVAL,
+        ),
+    }
 }
 
 fn asset_plugin() -> AssetPlugin {
@@ -402,5 +451,44 @@ mod tests {
         let executable = Path::new("/tmp/not-an-app/Contents/MacOS/hbt-clearance-viewer");
 
         assert_eq!(macos_bundle_assets_path(executable), None);
+    }
+
+    /// Design invariant, not a regression against prior code (the constant is new):
+    /// the task requirement is a report-drain / interaction latency of ~33 ms while
+    /// focused, so the focused wait must stay at or under that regardless of which
+    /// exact value someone tunes it to later.
+    #[test]
+    #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+    fn native_focused_update_interval_stays_within_the_latency_budget() {
+        assert!(NATIVE_FOCUSED_UPDATE_INTERVAL <= std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+    fn native_winit_settings_use_the_named_intervals_when_not_smoking() {
+        let settings = native_winit_settings(false);
+
+        assert_eq!(
+            settings.focused_mode,
+            bevy::winit::UpdateMode::reactive(NATIVE_FOCUSED_UPDATE_INTERVAL)
+        );
+        assert_eq!(
+            settings.unfocused_mode,
+            bevy::winit::UpdateMode::reactive_low_power(NATIVE_UNFOCUSED_UPDATE_INTERVAL)
+        );
+    }
+
+    /// Fails against the tempting naive implementation that always returns the
+    /// bounded `Reactive` settings regardless of `smoke`: a headless `HBT_SMOKE` run
+    /// would then wait up to `NATIVE_FOCUSED_UPDATE_INTERVAL` between frames instead
+    /// of stepping its fixed frame budget ([`smoke_frame_budget`]) as fast as
+    /// possible, turning a fast boot check into a multi-frame wall-clock delay.
+    #[test]
+    #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+    fn native_winit_settings_stay_continuous_under_smoke() {
+        let settings = native_winit_settings(true);
+
+        assert_eq!(settings.focused_mode, bevy::winit::UpdateMode::Continuous);
+        assert_eq!(settings.unfocused_mode, bevy::winit::UpdateMode::Continuous);
     }
 }

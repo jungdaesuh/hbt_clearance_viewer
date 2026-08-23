@@ -13,6 +13,25 @@ use std::collections::{HashMap, HashSet};
 
 use crate::state::{AppParams, Coils, Interference};
 
+/// Resets a change-tracked handle (`ResMut<T>`, or a `Mut<T>` from `World::resource_mut`
+/// in a test) to its `T::default()`, marking it changed only when it was not already
+/// at that default. `ResMut<T>`/`Mut<T>` mark their resource changed the instant any
+/// `&mut T` method runs on it — via `DerefMut` — regardless of whether that method's
+/// body actually mutates anything, so a plain `resource.clear()` call dirties the
+/// resource even when it was already empty/`None`. `set_if_neq` (Bevy's own
+/// change-detection-aware setter, called on the handle itself rather than through the
+/// auto-deref to `T`) sidesteps that: it reads the current value without marking
+/// changed, and only writes + marks changed on an actual difference. Every "clear on
+/// click/escape/deselect" site in [`crate::selection`] and this module goes through
+/// this instead of `T`'s own `clear()` inherent method.
+pub fn clear_if_set<R>(resource: &mut R)
+where
+    R: DetectChangesMut,
+    R::Inner: Default + PartialEq,
+{
+    resource.set_if_neq(R::Inner::default());
+}
+
 pub struct CoilPairsPlugin;
 
 impl Plugin for CoilPairsPlugin {
@@ -57,10 +76,7 @@ impl SelectedCoils {
     }
 
     pub fn set_many(&mut self, ids: impl IntoIterator<Item = String>) {
-        self.ids.clear();
-        for id in ids {
-            self.push_unique(id);
-        }
+        self.ids = Self::deduped(ids);
     }
 
     pub fn toggle(&mut self, id: String) {
@@ -71,17 +87,42 @@ impl SelectedCoils {
         }
     }
 
-    fn push_unique(&mut self, id: String) {
-        if !self.contains(&id) {
-            self.ids.push(id);
+    /// First-occurrence-order deduplication: the one place that knows how a raw id
+    /// list becomes a [`SelectedCoils`]'s canonical `ids`, shared by [`Self::set_many`]
+    /// and [`set_many_if_changed`] so the two can never normalize differently.
+    fn deduped(ids: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut deduped = Vec::new();
+        for id in ids {
+            if !deduped.contains(&id) {
+                deduped.push(id);
+            }
         }
+        deduped
     }
+}
+
+/// Rewrites `selected`'s ids to `ids` (deduplicated, first-occurrence order — the same
+/// normalization [`SelectedCoils::set_many`] applies), marking the resource changed
+/// only when the resulting set actually differs from what it already held. A bare
+/// `ResMut<SelectedCoils>::set_many(ids)` call cannot do this itself: reaching the
+/// method body at all already marks the resource changed (see [`clear_if_set`]'s
+/// doc), so the dedup-and-compare would run too late to matter for change detection.
+pub fn set_many_if_changed<R>(selected: &mut R, ids: impl IntoIterator<Item = String>)
+where
+    R: DetectChangesMut<Inner = SelectedCoils>,
+{
+    selected.set_if_neq(SelectedCoils {
+        ids: SelectedCoils::deduped(ids),
+    });
 }
 
 #[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
 pub struct FocusedCoilPair(pub Option<CoilPairKey>);
 
 impl FocusedCoilPair {
+    /// Test/setup form. A system holding a `ResMut<FocusedCoilPair>` wants
+    /// [`set_pair_if_changed`] instead — calling this through the handle marks the
+    /// resource changed even when it already held this exact pair.
     pub fn set(&mut self, a: impl Into<String>, b: impl Into<String>) {
         self.0 = Some(CoilPairKey::new(a, b));
     }
@@ -89,6 +130,24 @@ impl FocusedCoilPair {
     pub fn clear(&mut self) {
         self.0 = None;
     }
+}
+
+/// Focuses the pair `{a, b}` — order-normalized by [`CoilPairKey::new`], so `(a, b)`
+/// and `(b, a)` are the same focus — marking `focused` changed only when a different
+/// pair (or none) was focused before. A bare `ResMut<FocusedCoilPair>::set(a, b)`
+/// cannot: reaching the method body already marks the resource changed (see
+/// [`clear_if_set`]'s doc), and every `Changed<FocusedCoilPair>` reader then re-runs —
+/// `coils.rs`'s two recolour passes repaint EVERY coil material, and the pair matrix,
+/// HUD rows and inspector rebuild — for a click that focused what was already focused.
+///
+/// Its sibling write at those call sites, `SelectedCoils`, needs no such guard beyond
+/// [`set_many_if_changed`]: the same click also writes `Selected`, which dirties the
+/// selection-driven panels regardless.
+pub fn set_pair_if_changed<R>(focused: &mut R, a: impl Into<String>, b: impl Into<String>)
+where
+    R: DetectChangesMut<Inner = FocusedCoilPair>,
+{
+    focused.set_if_neq(FocusedCoilPair(Some(CoilPairKey::new(a, b))));
 }
 
 #[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
@@ -126,7 +185,7 @@ impl CoilPairKey {
     }
 }
 
-#[derive(Resource, Debug, Clone, Default)]
+#[derive(Resource, Debug, Clone, Default, PartialEq)]
 pub struct CoilPairView {
     rows: Vec<CoilPairRow>,
     family_counts: FamilyCounts,
@@ -207,7 +266,7 @@ pub struct FamilyCounts {
     pub umbilic: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CoilPairRow {
     pub a: String,
     pub b: String,
@@ -282,14 +341,23 @@ fn rebuild_coil_pair_view(
     }
 
     let contacts = current_pair_contacts(&coils, &params, &interference);
-    *view = build_coil_pair_view(&coils.0, contacts);
+    // `set_if_neq` (not a bare `*view = ...`) so a rebuild triggered by `params` or
+    // `interference` alone — the coil set and its contacts unchanged — does not also
+    // mark `CoilPairView` changed, which would otherwise re-run every `Changed<
+    // CoilPairView>` reader (the HUD panel, the pair matrix, `coils.rs`'s recolor)
+    // for no observable difference.
+    view.set_if_neq(build_coil_pair_view(&coils.0, contacts));
+
     let retained_selection: Vec<_> = selected
         .ids()
         .iter()
         .filter(|id| coils.0.get(id).is_some())
         .cloned()
         .collect();
-    selected.set_many(retained_selection);
+    // `set_many_if_changed`, not `selected.set_many(..)`: same reasoning as `view`
+    // above — a rebuild with nothing actually filtered out of the selection must not
+    // mark `SelectedCoils` changed either.
+    set_many_if_changed(&mut selected, retained_selection);
     retain_existing_pair(&view, &mut focused);
     retain_existing_hover(&view, &mut hovered);
 }
@@ -315,23 +383,30 @@ fn current_pair_contacts(
     )
 }
 
-fn retain_existing_pair(view: &CoilPairView, focused: &mut FocusedCoilPair) {
+/// Clears `focused` when it names a pair the rebuilt `view` no longer reports (a coil
+/// was removed, or the audit dropped that combination). Takes `&mut ResMut<..>` —
+/// not the plain `&mut FocusedCoilPair` a caller might reach for — because coercing
+/// down to the inner type at the call site (`&mut *focused`) would `DerefMut` and
+/// mark the resource changed unconditionally, before this function ever runs; see
+/// [`clear_if_set`].
+fn retain_existing_pair(view: &CoilPairView, focused: &mut ResMut<FocusedCoilPair>) {
     if focused
         .0
         .as_ref()
         .is_some_and(|key| view.pair_between(&key.a, &key.b).is_none())
     {
-        focused.clear();
+        clear_if_set(focused);
     }
 }
 
-fn retain_existing_hover(view: &CoilPairView, hovered: &mut HoveredCoilPair) {
+/// [`retain_existing_pair`]'s counterpart for the hovered pair.
+fn retain_existing_hover(view: &CoilPairView, hovered: &mut ResMut<HoveredCoilPair>) {
     if hovered
         .0
         .as_ref()
         .is_some_and(|key| view.pair_between(&key.a, &key.b).is_none())
     {
-        hovered.clear();
+        clear_if_set(hovered);
     }
 }
 
@@ -744,5 +819,205 @@ mod tests {
         assert_eq!(summary.closest.a, "banana_b");
         assert_eq!(summary.closest.b, "umbilic_a");
         assert_eq!(summary.closest.depth_mm, Some(8.0));
+    }
+
+    /// Clicking empty space with nothing focused must not repaint every coil material
+    /// — `coils.rs`'s solid-color pass reacts to `Changed<FocusedCoilPair>`. Fails
+    /// against the old bare `.clear()` call every `on_click` / `Escape` / deselect
+    /// site in `selection.rs` used to make: a `ResMut`'s `DerefMut` marks the resource
+    /// changed the instant `.clear()` runs, whether or not the field it sets was
+    /// already `None`, so `SawChange` would read `true` on every frame instead of
+    /// settling to `false`. Re-clicking an already-focused pair is the same defect on
+    /// the write path; [`set_pair_if_changed`] owns it and
+    /// [`refocusing_the_same_pair_leaves_it_unchanged`] pins it.
+    #[test]
+    fn clear_if_set_leaves_an_already_cleared_pair_unchanged() {
+        #[derive(Resource, Default)]
+        struct SawChange(bool);
+
+        fn clear_focused(mut focused: ResMut<FocusedCoilPair>) {
+            clear_if_set(&mut focused);
+        }
+
+        fn watch_focused(focused: Res<FocusedCoilPair>, mut seen: ResMut<SawChange>) {
+            seen.0 = focused.is_changed();
+        }
+
+        let mut app = App::new();
+        app.init_resource::<FocusedCoilPair>()
+            .init_resource::<SawChange>()
+            .add_systems(PreUpdate, clear_focused)
+            .add_systems(Update, watch_focused);
+
+        // Two updates settle the resource's initial "just added" changed tick before
+        // the steady-state assertion means anything (same shape as scene.rs's
+        // `steady_state_recompute_does_not_mark_reports_changed`).
+        app.update();
+        app.update();
+
+        assert!(
+            !app.world().resource::<SawChange>().0,
+            "clear_if_set on an already-None FocusedCoilPair must not mark it changed"
+        );
+    }
+
+    /// Re-clicking the already-focused matrix cell or inspector row must not mark
+    /// `FocusedCoilPair` changed — and clicking a *different* pair still must — while
+    /// the order the click names the two coils in stays irrelevant ([`CoilPairKey`]
+    /// normalizes it). Fails against the bare `ctx.focused_pair.set(a, b)` both
+    /// `ui.rs` sites used to call: reaching the method body already dirties the
+    /// resource, so `coils.rs`'s `apply_color` / `apply_solid_color` repainted every
+    /// coil material on a click that changed nothing.
+    #[test]
+    fn set_pair_if_changed_marks_changed_only_for_a_different_pair() {
+        /// The pair the simulated click names, so the focus write can be re-aimed
+        /// between frames without re-running the change-detection settle.
+        #[derive(Resource)]
+        struct ClickedPair(&'static str, &'static str);
+
+        #[derive(Resource, Default)]
+        struct SawChange(bool);
+
+        fn focus_clicked_pair(clicked: Res<ClickedPair>, mut focused: ResMut<FocusedCoilPair>) {
+            set_pair_if_changed(&mut focused, clicked.0, clicked.1);
+        }
+
+        fn watch_focused(focused: Res<FocusedCoilPair>, mut seen: ResMut<SawChange>) {
+            seen.0 = focused.is_changed();
+        }
+
+        let mut focused = FocusedCoilPair::default();
+        focused.set("banana_a", "umbilic_a");
+        let mut app = App::new();
+        // Reversed order on purpose: the same focus, spelled the other way round.
+        app.insert_resource(ClickedPair("umbilic_a", "banana_a"))
+            .insert_resource(focused)
+            .init_resource::<SawChange>()
+            .add_systems(PreUpdate, focus_clicked_pair)
+            .add_systems(Update, watch_focused);
+
+        // Two updates settle the inserted resource's "just added" changed tick before
+        // the steady-state assertion means anything.
+        app.update();
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<FocusedCoilPair>().0,
+            Some(CoilPairKey::new("banana_a", "umbilic_a")),
+            "re-focusing must leave the focused pair itself where it was"
+        );
+        assert!(
+            !app.world().resource::<SawChange>().0,
+            "re-focusing the already-focused pair must not mark FocusedCoilPair changed"
+        );
+
+        *app.world_mut().resource_mut::<ClickedPair>() = ClickedPair("banana_b", "umbilic_a");
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<FocusedCoilPair>().0,
+            Some(CoilPairKey::new("banana_b", "umbilic_a"))
+        );
+        assert!(
+            app.world().resource::<SawChange>().0,
+            "focusing a pair that was not focused must mark FocusedCoilPair changed"
+        );
+    }
+
+    /// [`clear_if_set`]'s counterpart for [`set_many_if_changed`]: re-asserting the
+    /// same selection must not mark `SelectedCoils` changed. Fails against a bare
+    /// `selected.set_many(ids)` call for the same reason `.clear()` fails above —
+    /// reaching the method body at all already dirties the resource.
+    #[test]
+    fn set_many_if_changed_leaves_an_identical_selection_unchanged() {
+        #[derive(Resource, Default)]
+        struct SawChange(bool);
+
+        fn reassert_selection(mut selected: ResMut<SelectedCoils>) {
+            set_many_if_changed(&mut selected, ["a".to_string(), "b".to_string()]);
+        }
+
+        fn watch_selected(selected: Res<SelectedCoils>, mut seen: ResMut<SawChange>) {
+            seen.0 = selected.is_changed();
+        }
+
+        let mut selected = SelectedCoils::default();
+        selected.set_many(["a".to_string(), "b".to_string()]);
+        let mut app = App::new();
+        app.insert_resource(selected)
+            .init_resource::<SawChange>()
+            .add_systems(PreUpdate, reassert_selection)
+            .add_systems(Update, watch_selected);
+
+        app.update();
+        app.update();
+
+        assert!(
+            !app.world().resource::<SawChange>().0,
+            "set_many_if_changed with the same ids must not mark SelectedCoils changed"
+        );
+    }
+
+    /// The production bug this module's `set_if_neq` / `set_many_if_changed` calls
+    /// fix: a `rebuild_coil_pair_view` pass triggered by an `AppParams` touch that
+    /// leaves its *value* unchanged (the slider-drag-back-to-the-same-value case, or
+    /// any other system that `DerefMut`s `AppParams` without editing it) recomputes
+    /// the identical view and retained selection — and must not mark `CoilPairView`
+    /// or `SelectedCoils` changed on that recompute. Fails against the old
+    /// `*view = build_coil_pair_view(..)` / `selected.set_many(..)` calls: both always
+    /// assign once the top-level `is_changed()` gate opens, so every `Changed<
+    /// CoilPairView>` / `Changed<SelectedCoils>` reader (the HUD panel, the pair
+    /// matrix, `coils.rs`'s recolor pass) re-ran on every such frame.
+    #[test]
+    fn steady_state_rebuild_does_not_mark_view_or_selection_changed() {
+        #[derive(Resource, Default)]
+        struct SawChange {
+            view: bool,
+            selected: bool,
+        }
+
+        fn watch(
+            view: Res<CoilPairView>,
+            selected: Res<SelectedCoils>,
+            mut seen: ResMut<SawChange>,
+        ) {
+            seen.view = view.is_changed();
+            seen.selected = selected.is_changed();
+        }
+
+        let coils = CoilSet::from_coils(vec![
+            coil("banana_a", CoilFamily::Banana),
+            coil("umbilic_a", CoilFamily::Umbilic),
+        ]);
+        let mut selected = SelectedCoils::default();
+        selected.set_many(["banana_a".to_string()]);
+        let mut app = App::new();
+        app.insert_resource(Coils(coils))
+            .insert_resource(AppParams(Params::default()))
+            .insert_resource(Interference(None))
+            .insert_resource(CoilPairView::default())
+            .insert_resource(selected)
+            .insert_resource(FocusedCoilPair::default())
+            .insert_resource(HoveredCoilPair::default())
+            .init_resource::<SawChange>()
+            .add_systems(Update, (rebuild_coil_pair_view, watch).chain());
+
+        app.update(); // first pass: everything freshly inserted -> a real rebuild.
+
+        // A `DerefMut` touch on `AppParams` with an identical value: re-opens
+        // `rebuild_coil_pair_view`'s early-return gate, but the recomputed contacts
+        // (same coils, same param values) produce a byte-identical view/selection.
+        *app.world_mut().resource_mut::<AppParams>() = AppParams(Params::default());
+        app.update();
+
+        let seen = app.world().resource::<SawChange>();
+        assert!(
+            !seen.view,
+            "a same-value AppParams touch must not mark CoilPairView changed"
+        );
+        assert!(
+            !seen.selected,
+            "a same-value AppParams touch must not mark SelectedCoils changed"
+        );
     }
 }

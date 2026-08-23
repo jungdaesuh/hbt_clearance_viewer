@@ -9,6 +9,13 @@
 //! pair callout is drawn each frame from a focused pair, the closest failing
 //! banana↔umbilic pair, or the clearance report's `cc_loc`.
 //!
+//! Meshes are built for every LOADED coil, not just the shown ones, and
+//! [`rebuild_coils`] keeps the ones whose inputs have not moved: showing or hiding a
+//! design is a `Visibility` flip in [`apply_view`], never a re-mesh. What is *drawn*
+//! is therefore the intersection of three independent rules — the owning design is
+//! shown, the geometry kind is active in the current view, and hit-isolation (if
+//! engaged) admits the coil — all resolved in one place by [`coil_visible`].
+//!
 //! Lengths are in metres (the core/geom contract). Colours are sRGB hex, matching
 //! the HTML palette byte-for-byte.
 
@@ -19,8 +26,8 @@ use bevy::prelude::*;
 
 use hbt_clearance_core::geom;
 use hbt_clearance_core::{
-    coil_frames, parting_rings, Coil, CoilFamily, CoilPairSeverity, CoilSet, SectionShape, Status,
-    MEASURED,
+    coil_frames, parting_rings, Coil, CoilFamily, CoilPairSeverity, CoilSet, Params, SectionShape,
+    Status, MEASURED,
 };
 
 use crate::coil_pairs::{CoilPairKey, CoilPairRow, CoilPairView, FocusedCoilPair, HoveredCoilPair};
@@ -29,10 +36,13 @@ use crate::orient::AidGizmos;
 use crate::palette::Severity;
 use crate::scene::gap_ramp_color;
 use crate::state::{
-    coil_id_for_solid, hit_coil_ids, AppParams, Clearance, CoilKind, CoilSolidTag, CoilTag, Coils,
-    CoilsChanged, ColorMode, DimNonOverlapping, HardwareContacts, MachineRoot, ViewMode,
-    ViolationFilter,
+    coil_id_for_solid, hit_coil_ids, AppParams, Clearance, CoilDisplayInputs, CoilKind,
+    CoilSolidTag, CoilTag, Coils, CoilsChanged, ColorMode, DimNonOverlapping, HardwareContacts,
+    LoadedJsonDesigns, MachineRoot, ViewMode, ViolationFilter,
 };
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 /// Spawns the coil tubes + frames under `MachineRoot`, keeps their visibility and
 /// colour in sync with `ViewMode`/`ColorMode`, and draws the active pair callout.
@@ -112,16 +122,21 @@ fn needs_rebuild(coils: Res<Coils>, mut changed: MessageReader<CoilsChanged>) ->
     coils.is_added() || changed.read().count() > 0
 }
 
-/// `apply_view` runs when the view mode changes, freshly rebuilt coils appear, or
-/// hit-isolation could change which coils are shown (the isolate toggle flips or a
-/// new contact report lands).
+/// `apply_view` runs when the view mode changes, a design is shown/hidden/removed,
+/// freshly rebuilt coils appear, or hit-isolation could change which coils are shown
+/// (the isolate toggle flips or a new contact report lands).
 fn view_dirty(
     mode: Res<ViewMode>,
     filter: Res<ViolationFilter>,
     hardware: Res<HardwareContacts>,
+    designs: Res<LoadedJsonDesigns>,
     fresh: Query<(), Added<CoilTag>>,
 ) -> bool {
-    mode.is_changed() || filter.is_changed() || hardware.is_changed() || !fresh.is_empty()
+    mode.is_changed()
+        || filter.is_changed()
+        || hardware.is_changed()
+        || designs.is_changed()
+        || !fresh.is_empty()
 }
 
 /// `apply_color` runs when any colour-policy input changes
@@ -141,6 +156,10 @@ fn solid_color_dirty(inputs: CoilPaintInputs, fresh: Query<(), Added<CoilSolidTa
 /// Build a renderable Bevy mesh from a core `geom::Mesh`: a triangle list with
 /// the f32 positions, a `u32` index buffer, and computed smooth normals. Mirrors
 /// the GLB-mesh contract `scene` consumes (same topology + attribute set).
+///
+/// Smooth shading is right for a surface that really is curved everywhere — the
+/// round conductor tube, a flux surface, a shell segment. A sweep with real edges
+/// takes [`to_bevy_mesh_edge_split`] instead.
 pub(crate) fn to_bevy_mesh(src: geom::Mesh) -> Mesh {
     Mesh::new(
         PrimitiveTopology::TriangleList,
@@ -151,31 +170,160 @@ pub(crate) fn to_bevy_mesh(src: geom::Mesh) -> Mesh {
     .with_computed_normals()
 }
 
+/// [`to_bevy_mesh`] for a sweep whose profile has corners (the as-built pack /
+/// U-channel and its clamps): the same triangles, but a shared vertex is split
+/// wherever the faces meeting there turn by more than [`SHARP_EDGE_DEG`], so each
+/// side of a corner carries its own normal. Curved runs — along the sweep, around
+/// the section's fillets — keep their shared vertices and stay smooth.
+///
+/// `geom::sweep_closed_profile` shares each profile vertex between the two faces
+/// that meet at a corner, so smooth normals average a 90° edge into a gradient and
+/// the 9000-lux key light rakes it as grey specular bands along the sweep.
+/// Render-only: the clearance audit reads core trimeshes
+/// (`scene::build_cached_audit`), never these.
+pub(crate) fn to_bevy_mesh_edge_split(src: geom::Mesh) -> Mesh {
+    let (positions, normals, indices) = split_sharp_edges(&src.positions, &src.indices);
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_indices(Indices::U32(indices))
+}
+
+/// How far two faces sharing a vertex may turn before the vertex is split and the
+/// edge between them renders hard.
+///
+/// Along the sweep the choice is easy: a 1024-station coil turns ~0.4° per ring, so
+/// that direction never splits at any plausible threshold. Around the section it is
+/// a judgement call — the measured outline is curvature-adaptively decimated (mean
+/// segment ~0.79 mm, median chord ~0.62 mm; the pitch is not uniform), and its turn
+/// per segment is a continuum from 0° up to ~90° with no gap
+/// between "fillet" and "corner" to drop a threshold into (measured over the shipped
+/// profile: of the ~32% of outline corners that turn measurably at all, about a fifth
+/// pass 40°). 40° reads the channel's stepped corners as hard — they turn 70-90° at
+/// the end stations and ~55° at mid-span, where the scan rounds them most — while
+/// leaving the rounded runs shared and smooth. The cost stays bounded: the shipped
+/// assembly sweep goes from 26.7k shared vertices to 33.0k (1.23×), against the ~6×
+/// de-indexing every triangle would cost.
+///
+/// An internally-owned rendering decision, not a knob.
+const SHARP_EDGE_DEG: f32 = 40.0;
+
+/// Duplicate every vertex whose incident faces fall into more than one smoothing
+/// group — faces within [`SHARP_EDGE_DEG`] of each other — and give each copy the
+/// area-weighted mean normal of its own group. (Bevy's own smooth path,
+/// `with_computed_normals`, weights by corner angle instead, so shared runs shade
+/// fractionally differently from the un-split builder; the intended visible change
+/// is the corners.) Returns `(positions, normals, indices)`; `indices` is the input stream re-pointed at the split vertices, so
+/// the triangle set is unchanged and only the normals (and vertex count) move.
+///
+/// Splitting only at real corners is what keeps this affordable: de-indexing every
+/// triangle instead would cost six vertices per shared one (~29 MB of buffer per
+/// measured 1024-station coil, against ~10 MB today), and would facet the smooth
+/// sweep direction as well.
+fn split_sharp_edges(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
+    let cos_limit = SHARP_EDGE_DEG.to_radians().cos();
+    // One output vertex per (input vertex, smoothing group). A vertex's groups form
+    // an intrusive chain — `first_group[v]` into `next_group` — so grouping costs no
+    // per-vertex allocation; chains are 1-3 long on a swept solid.
+    let mut first_group = vec![u32::MAX; positions.len()];
+    let mut next_group: Vec<u32> = Vec::new();
+    let mut group_dir: Vec<Vec3> = Vec::new();
+    let mut out_positions: Vec<[f32; 3]> = Vec::with_capacity(positions.len());
+    let mut normal_sum: Vec<Vec3> = Vec::with_capacity(positions.len());
+    let mut out_indices: Vec<u32> = Vec::with_capacity(indices.len());
+
+    for triangle in indices.chunks_exact(3) {
+        let corner = |k: usize| Vec3::from_array(positions[triangle[k] as usize]);
+        // Length 2·area, so the mean below weights each face by how much surface it
+        // contributes; a degenerate face has no direction and joins any group.
+        let weighted = (corner(1) - corner(0)).cross(corner(2) - corner(0));
+        let direction = weighted.try_normalize();
+        for &vertex in triangle {
+            let vertex = vertex as usize;
+            let mut group = first_group[vertex];
+            while group != u32::MAX {
+                let smooth = direction
+                    .is_none_or(|direction| group_dir[group as usize].dot(direction) >= cos_limit);
+                if smooth {
+                    break;
+                }
+                group = next_group[group as usize];
+            }
+            if group == u32::MAX {
+                group = out_positions.len() as u32;
+                out_positions.push(positions[vertex]);
+                normal_sum.push(Vec3::ZERO);
+                group_dir.push(direction.unwrap_or(Vec3::Z));
+                next_group.push(first_group[vertex]);
+                first_group[vertex] = group;
+            }
+            normal_sum[group as usize] += weighted;
+            out_indices.push(group);
+        }
+    }
+
+    let normals = normal_sum
+        .into_iter()
+        .map(|sum| sum.try_normalize().unwrap_or(Vec3::Z).to_array())
+        .collect();
+    (out_positions, normals, out_indices)
+}
+
 // --- rebuild ---------------------------------------------------------------
 
-/// Despawn the existing coil entities and respawn a tube + frame per coil under
-/// `MachineRoot`, each with its own `ClipMaterial` handle. The fresh entities are
-/// picked up by the `Added<CoilTag>` run conditions next frame, which drives the
-/// view + colour passes.
+/// Bring the spawned coil meshes in line with the loaded coils: despawn the ones no
+/// coil asks for any more, sweep the ones that are new or whose inputs moved, and
+/// leave every other coil's tube + pack exactly as they are — same entities, same
+/// mesh handles, same materials. Reuse is decided by comparing the whole
+/// [`CoilDisplayInputs`] the meshes were built from against the one
+/// [`LoadedJsonDesigns::display_coils`] now asks for, so a change that reaches the
+/// swept geometry always rebuilds and nothing else does. Showing or hiding a design
+/// moves no inputs, so it does no mesh work at all.
+///
+/// The display source is every loaded coil, hidden designs included; a hidden coil
+/// spawns already `Hidden` so it never flashes for the frame before [`apply_view`]
+/// takes ownership of its visibility. Each coil is swept — and its clash verdict
+/// resolved — at ITS OWN design's `Params` (the resolution `scene::start_report_job`
+/// audits under; path-less CSV coils fall back to `AppParams`), so a multi-design
+/// scene draws each design at the section it declares and the display's verdict
+/// probes share the audit's cache keys. Freshly spawned entities are picked up by the
+/// `Added<CoilTag>` run conditions next frame, which drives the view + colour passes.
 #[allow(clippy::too_many_arguments)] // Bevy system: each param is an ECS binding
 fn rebuild_coils(
     mut commands: Commands,
     coils: Res<Coils>,
     params: Res<AppParams>,
+    designs: Res<LoadedJsonDesigns>,
     audit_cache: Res<crate::scene::CoilAuditCache>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ClipMaterial>>,
-    existing: Query<Entity, With<CoilTag>>,
+    existing: Query<(Entity, &CoilTag, &CoilDisplayInputs)>,
     root: Query<Entity, With<MachineRoot>>,
 ) {
     let Ok(root) = root.single() else {
         return;
     };
-    for entity in &existing {
-        commands.entity(entity).despawn();
+
+    let wanted = designs.display_coils(&coils.0, &params.0);
+    let reusable = reusable_coil_ids(&existing, &wanted);
+    for (entity, tag, _) in &existing {
+        if !reusable.contains(tag.id.as_str()) {
+            commands.entity(entity).despawn();
+        }
     }
 
-    for coil in coils.0.iter() {
+    for display in &wanted {
+        if reusable.contains(display.coil.id.as_str()) {
+            continue;
+        }
+        let coil = &display.coil;
+        let coil_params = &display.params;
         let tube = meshes.add(to_bevy_mesh(geom::tube(
             &coil.points,
             TUBE_RADIUS_M,
@@ -184,11 +332,10 @@ fn rebuild_coils(
         // The clash verdict comes from the shared audit cache: unchanged coils
         // skip the check's dominant trimesh build entirely (a rebuild used to
         // pay ~24 ms per 128-pt coil for a verdict it only logged), and a miss
-        // here seeds the cache the report job then hits. NOTE the display
-        // sweeps at the single active `AppParams`; in a multi-design scene the
-        // audit-side verdicts (logged by `scene::build_audit_coils` under each
-        // coil's own design params) are the authoritative ones.
-        let clashing = crate::scene::cached_clash_verdict(&audit_cache, coil, &params.0);
+        // here seeds the cache the report job then hits — which only works
+        // because the params probed here are the same per-coil params
+        // `scene::start_report_job` resolves, so the two sides share cache keys.
+        let clashing = crate::scene::cached_clash_verdict(&audit_cache, coil, coil_params);
         if !clashing.is_empty() {
             warn!(
                 "display {}: accessories replayed into the conductor {:?} (name, penetrating \
@@ -196,32 +343,74 @@ fn rebuild_coils(
                 coil.id, clashing
             );
         }
-        let pack = meshes.add(to_bevy_mesh(geom::coil_assembly_mesh_with_verdict(
-            coil, &params.0, &clashing,
-        )));
+        let pack = meshes.add(to_bevy_mesh_edge_split(
+            geom::coil_assembly_mesh_with_verdict(coil, coil_params, &clashing),
+        ));
 
+        // A coil whose design is hidden is spawned hidden, so it never flashes for
+        // the frame between this spawn and the `apply_view` that then owns it.
+        let visibility = if designs.coil_source_shown(&coil.id) {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
         // Each coil owns its tube + pack material so per-coil colour is mutable;
         // base colour is set by the first `apply_color` pass (post-rebuild).
-        commands.spawn((
-            Mesh3d(tube),
-            MeshMaterial3d(materials.add(clip_material(coil_base_material()))),
-            CoilTag {
-                id: coil.id.clone(),
-                kind: CoilKind::Tube,
-            },
-            Visibility::default(),
-            ChildOf(root),
-        ));
-        commands.spawn((
-            Mesh3d(pack),
-            MeshMaterial3d(materials.add(clip_material(coil_base_material()))),
-            CoilTag {
-                id: coil.id.clone(),
-                kind: CoilKind::Frame,
-            },
-            Visibility::default(),
-            ChildOf(root),
-        ));
+        for (mesh, kind) in [(tube, CoilKind::Tube), (pack, CoilKind::Frame)] {
+            commands.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(materials.add(clip_material(coil_base_material()))),
+                CoilTag {
+                    id: coil.id.clone(),
+                    kind,
+                },
+                display.clone(),
+                visibility,
+                ChildOf(root),
+            ));
+        }
+    }
+}
+
+/// The coil ids whose spawned meshes can be left untouched: both of the coil's
+/// meshes exist and were built from exactly the inputs `wanted` now asks for.
+/// Everything else is rebuilt — a coil that is new, one whose geometry or section
+/// params moved, and (defensively) one that has somehow lost a mesh — and any coil
+/// id absent from `wanted` is reused by nobody and so gets despawned.
+///
+/// Ids borrow from `wanted`, not from the entities, so the result outlives the
+/// query borrow the caller despawns through.
+fn reusable_coil_ids<'a>(
+    existing: &Query<(Entity, &CoilTag, &CoilDisplayInputs)>,
+    wanted: &'a [CoilDisplayInputs],
+) -> HashSet<&'a str> {
+    let by_id: HashMap<&'a str, &'a CoilDisplayInputs> = wanted
+        .iter()
+        .map(|display| (display.coil.id.as_str(), display))
+        .collect();
+    let mut current: HashMap<&'a str, [bool; 2]> = HashMap::new();
+    for (_, tag, inputs) in existing {
+        let Some((&id, want)) = by_id.get_key_value(tag.id.as_str()) else {
+            continue;
+        };
+        if *want != inputs {
+            continue;
+        }
+        current.entry(id).or_default()[kind_slot(tag.kind)] = true;
+    }
+    current
+        .into_iter()
+        .filter(|(_, kinds)| kinds.iter().all(|present| *present))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Position of a coil's mesh kind in the per-coil "both meshes present" record
+/// [`reusable_coil_ids`] keeps. Exhaustive, so a third kind cannot silently alias.
+fn kind_slot(kind: CoilKind) -> usize {
+    match kind {
+        CoilKind::Tube => 0,
+        CoilKind::Frame => 1,
     }
 }
 
@@ -239,13 +428,17 @@ fn coil_base_material() -> StandardMaterial {
 // --- view -------------------------------------------------------------------
 
 /// Tubes are always visible; packs only in `ViewMode::AsBuilt` (HTML `applyView`).
-/// Under `ViolationFilter::isolate_hits` only the coils that overlap hardware stay
-/// visible, so this system stays the single owner of coil visibility (no second
-/// writer can fight it). Isolation engages only once a contact report exists.
+/// Coils of a hidden design stay hidden throughout — their meshes are built and kept,
+/// so this is the only thing a design toggle costs. Under
+/// `ViolationFilter::isolate_hits` only the coils that overlap hardware stay visible.
+/// This system is the single owner of coil visibility (no second writer can fight it);
+/// `rebuild_coils` only sets the initial value a coil spawns with. Isolation engages
+/// only once a contact report exists.
 fn apply_view(
     mode: Res<ViewMode>,
     filter: Res<ViolationFilter>,
     hardware: Res<HardwareContacts>,
+    designs: Res<LoadedJsonDesigns>,
     mut coils: Query<(&CoilTag, &mut Visibility)>,
 ) {
     let show_frames = matches!(*mode, ViewMode::AsBuilt);
@@ -256,41 +449,70 @@ fn apply_view(
     };
     let isolate = filter.isolate_hits && !hits.is_empty();
     for (tag, mut visibility) in &mut coils {
-        let visible = coil_visible(tag.kind, show_frames, isolate, hits.contains(&tag.id));
-        *visibility = if visible {
+        let visible = coil_visible(
+            tag.kind,
+            show_frames,
+            isolate,
+            hits.contains(&tag.id),
+            designs.coil_source_shown(&tag.id),
+        );
+        let want = if visible {
             Visibility::Visible
         } else {
             Visibility::Hidden
         };
+        if *visibility != want {
+            *visibility = want;
+        }
     }
 }
 
-/// A coil mesh is shown when its geometry kind is active in the current view (tubes
-/// always, packs only As-built) and, under active hit-isolation, only if it is one
-/// of the coils that overlaps hardware. A clear report has no active isolation, so
-/// ordinary visibility rules continue to apply.
-fn coil_visible(kind: CoilKind, show_frames: bool, isolate: bool, is_hit: bool) -> bool {
+/// A coil mesh is shown when the design that owns it is shown, its geometry kind is
+/// active in the current view (tubes always, packs only As-built) and, under active
+/// hit-isolation, only if it is one of the coils that overlaps hardware. The three
+/// rules are independent and all must pass: a hidden design's pack stays hidden
+/// through a Filament↔As-built switch, exactly as its tube does. A clear report has
+/// no active isolation, so ordinary visibility rules continue to apply.
+fn coil_visible(
+    kind: CoilKind,
+    show_frames: bool,
+    isolate: bool,
+    is_hit: bool,
+    source_shown: bool,
+) -> bool {
     let kind_visible = match kind {
         CoilKind::Tube => true,
         CoilKind::Frame => show_frames,
     };
-    kind_visible && (!isolate || is_hit)
+    source_shown && kind_visible && (!isolate || is_hit)
 }
 
 // --- colour -----------------------------------------------------------------
 
-/// Recolour every coil's tube + frame material in place. `Pair` colours the whole
-/// coil by ±pair group; `Clearance` colours the whole coil by red/amber/green
+/// Recolour every VISIBLE coil's tube + frame material in place. `Pair` colours the
+/// whole coil by ±pair group; `Clearance` colours the whole coil by red/amber/green
 /// status. Hardware hit/near overlays are drawn separately as local gizmo
 /// segments, so the candidate coil keeps its normal pair/clearance colour.
+///
+/// Coils of a hidden design keep the material they were last painted with: the
+/// palette is grouped over the visible set only, so a hidden coil is not in it, and
+/// painting it would assign it the absent-id fallback ([`pair_color`]'s first entry)
+/// — which it would then wear for one frame when shown again. Skipping does NOT keep
+/// the rest of the scene's colours stable: [`pair_palette`] hands out slots
+/// positionally over whatever set it is given, so hiding a design can re-slot the
+/// coils that remain visible.
 fn apply_color(
     inputs: CoilPaintInputs,
     mut materials: ResMut<Assets<ClipMaterial>>,
     tags: Query<(&CoilTag, &MeshMaterial3d<ClipMaterial>)>,
 ) {
     let colors = CoilColorLookup::new(*inputs.mode, &inputs.coils.0, &inputs.clearance);
+    let painted: HashSet<&str> = inputs.coils.0.iter().map(|coil| coil.id.as_str()).collect();
 
     for (tag, handle) in &tags {
+        if !painted.contains(tag.id.as_str()) {
+            continue;
+        }
         let Some(material) = materials.get_mut(&handle.0) else {
             continue;
         };
@@ -306,6 +528,8 @@ fn apply_color(
     }
 }
 
+/// Recolour every coil solid overlay in place, at the translucency its group was
+/// spawned with ([`solid_base_alpha`]).
 fn apply_solid_color(
     inputs: CoilPaintInputs,
     mut materials: ResMut<Assets<ClipMaterial>>,
@@ -317,7 +541,7 @@ fn apply_solid_color(
         let Some(material) = materials.get_mut(&handle.0) else {
             continue;
         };
-        let alpha = material.base.base_color.alpha();
+        let alpha = solid_base_alpha(solid);
         let (color, emissive) = if let Some(coil_id) = coil_id_for_solid(&inputs.coils.0, solid) {
             coil_pair_material(
                 &inputs.pair_view,
@@ -335,6 +559,18 @@ fn apply_solid_color(
         };
         paint_material(material, color, emissive);
     }
+}
+
+/// A coil solid's intended base translucency: its group material's alpha, the one
+/// place that value is authored (`Group::material`, which both spawn sites —
+/// `scene::spawn_gltf_nodes` and `csv_load::spawn_generated_meshes` — build the
+/// solid's material from).
+///
+/// Deliberately NOT the material's live alpha: a de-emphasised solid is painted at
+/// 0.18, so re-reading the material ratchets that dim in permanently — a CAD coil
+/// that dimmed once never came back to its 0.72.
+fn solid_base_alpha(solid: &CoilSolidTag) -> f32 {
+    solid.fallback_group.material().base_color.alpha()
 }
 
 /// Shared colour-policy inputs for filament coils and CAD/generated coil solids.
@@ -877,20 +1113,46 @@ fn draw_family_glyph_cap(
 pub(crate) struct PartingSeams(pub Vec<Vec<Vec3>>);
 
 /// Rebuild [`PartingSeams`] when the coils or the resolved params change.
+///
+/// The measured joints belong to the design that declares the measured section, so
+/// the shape gate is per coil, at that coil's own `Params` (same resolution as
+/// [`rebuild_coils`]) — under one scene-wide `Params` a second, parametric design
+/// inherited the first one's seam rings.
+///
+/// [`parting_seams_dirty`] is deliberately over-eager (it opens on any
+/// `LoadedJsonDesigns` touch, which the flux-opacity slider makes on every held frame
+/// of a drag), so the two gates below turn the over-eager ticks back into no-ops:
+/// [`parting_seam_key`] says nothing a joint depends on moved, and
+/// [`scene_declares_measured_section`] says no coil can resolve to the measured shape.
 fn rebuild_parting_seams(
     coils: Res<Coils>,
     params: Res<AppParams>,
+    designs: Res<LoadedJsonDesigns>,
     mut seams: ResMut<PartingSeams>,
+    mut cached_key: Local<Option<u64>>,
 ) {
+    // `Coils` carries the centerlines the rings are swept from, so a touch of it is
+    // authoritative on its own — the key below leaves the coordinates out on purpose.
+    let key = parting_seam_key(&coils.0, &params.0, &designs);
+    if !coils.is_changed() && *cached_key == Some(key) {
+        return;
+    }
+    *cached_key = Some(key);
+
     seams.0.clear();
-    if params.0.section_shape != SectionShape::MeasuredStep52mm
-        || !MEASURED.parting_line().enabled_by_default
-    {
+    if !MEASURED.parting_line().enabled_by_default {
+        return;
+    }
+    if !scene_declares_measured_section(&params.0, &designs) {
         return;
     }
     let rot = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-    for coil in coils.0.iter().filter(|c| !c.is_umbilic()) {
-        let fr = coil_frames(coil, params.0.winding_r0);
+    let per_coil_params = designs.coil_design_params(&coils.0, &params.0);
+    for (coil, coil_params) in coils.0.iter().zip(&per_coil_params) {
+        if coil.is_umbilic() || coil_params.section_shape != SectionShape::MeasuredStep52mm {
+            continue;
+        }
+        let fr = coil_frames(coil, coil_params.winding_r0);
         for ring in parting_rings(&MEASURED, &coil.points, &fr) {
             seams
                 .0
@@ -899,13 +1161,65 @@ fn rebuild_parting_seams(
     }
 }
 
-/// True when the cached seams no longer describe the current coils/params.
+/// True when the cached seams *may* no longer describe the current coils/params —
+/// including the per-design params the rebuild resolves, which move without
+/// `AppParams` moving (a design toggled visible, a design's contract replaced).
+///
+/// Only a necessary condition, not a sufficient one: `LoadedJsonDesigns` also carries
+/// state no joint depends on, so [`rebuild_parting_seams`] re-checks the actual inputs
+/// through [`parting_seam_key`] before doing any work.
 fn parting_seams_dirty(
     coils: Res<Coils>,
     params: Res<AppParams>,
+    designs: Res<LoadedJsonDesigns>,
     seams: Option<Res<PartingSeams>>,
 ) -> bool {
-    seams.is_none_or(|s| s.is_added()) || coils.is_changed() || params.is_changed()
+    seams.is_none_or(|s| s.is_added())
+        || coils.is_changed()
+        || params.is_changed()
+        || designs.is_changed()
+}
+
+/// Everything [`rebuild_parting_seams`] resolves that can move while `Coils` does not:
+/// which design owns each scene coil (carried by the coil ids), and the section shape
+/// and winding radius of every loaded design and of the path-less fallback. Nothing
+/// else a design holds reaches a parting joint — a flux surface's opacity above all,
+/// which the opacity slider rewrites on every held frame of a drag.
+///
+/// The coil centerlines are deliberately absent: hashing ~10k coordinates per frame
+/// would cost what the cache exists to save, and a moved centerline always arrives
+/// with `Coils` marked changed, which the caller treats as authoritative on its own.
+fn parting_seam_key(coils: &CoilSet, fallback: &Params, designs: &LoadedJsonDesigns) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    coils.len().hash(&mut hasher);
+    for coil in coils.iter() {
+        coil.id.hash(&mut hasher);
+    }
+    hash_seam_params(&mut hasher, fallback);
+    for design in &designs.designs {
+        design.id.hash(&mut hasher);
+        hash_seam_params(&mut hasher, &design.params);
+    }
+    hasher.finish()
+}
+
+/// The two things [`rebuild_parting_seams`] reads out of a resolved `Params`: whether
+/// it selects the measured section, and the winding radius the frames are built at.
+fn hash_seam_params(hasher: &mut DefaultHasher, params: &Params) {
+    (params.section_shape == SectionShape::MeasuredStep52mm).hash(hasher);
+    params.winding_r0.to_bits().hash(hasher);
+}
+
+/// Whether any scene coil could resolve to the measured section — the fallback params
+/// declare it, or some loaded design does. Conservative (it never says no where a
+/// per-coil resolution would say yes) and O(designs) with no `Params` clones, so the
+/// per-coil pass, which clones one `Params` per coil, can be skipped outright.
+fn scene_declares_measured_section(fallback: &Params, designs: &LoadedJsonDesigns) -> bool {
+    fallback.section_shape == SectionShape::MeasuredStep52mm
+        || designs
+            .designs
+            .iter()
+            .any(|design| design.params.section_shape == SectionShape::MeasuredStep52mm)
 }
 
 /// Draw the `half1`/`half2` parting joints as closed section outlines on every
@@ -946,20 +1260,47 @@ mod tests {
     #[test]
     fn coil_visible_obeys_view_kind_then_hit_isolation() {
         // Not isolating: tubes always show, frames only As-built — `is_hit` ignored.
-        assert!(coil_visible(CoilKind::Tube, false, false, false));
-        assert!(coil_visible(CoilKind::Tube, false, false, true));
-        assert!(!coil_visible(CoilKind::Frame, false, false, true));
-        assert!(coil_visible(CoilKind::Frame, true, false, false));
+        assert!(coil_visible(CoilKind::Tube, false, false, false, true));
+        assert!(coil_visible(CoilKind::Tube, false, false, true, true));
+        assert!(!coil_visible(CoilKind::Frame, false, false, true, true));
+        assert!(coil_visible(CoilKind::Frame, true, false, false, true));
 
         // Isolating: only hitting coils survive, still subject to the kind rule.
-        assert!(coil_visible(CoilKind::Tube, false, true, true));
-        assert!(!coil_visible(CoilKind::Tube, false, true, false));
-        assert!(coil_visible(CoilKind::Frame, true, true, true));
-        assert!(!coil_visible(CoilKind::Frame, true, true, false));
+        assert!(coil_visible(CoilKind::Tube, false, true, true, true));
+        assert!(!coil_visible(CoilKind::Tube, false, true, false, true));
+        assert!(coil_visible(CoilKind::Frame, true, true, true, true));
+        assert!(!coil_visible(CoilKind::Frame, true, true, false, true));
         // A hitting coil's frame still stays hidden in Filament view.
-        assert!(!coil_visible(CoilKind::Frame, false, true, true));
+        assert!(!coil_visible(CoilKind::Frame, false, true, true, true));
     }
 
+    #[test]
+    fn a_hidden_designs_coils_stay_hidden_whatever_the_view_says() {
+        // Every combination that would otherwise show the mesh — As-built pack, plain
+        // tube, an isolated hitting coil — still yields hidden once the owning design
+        // is off, so a design toggle can never be undone by a view-mode switch.
+        for (kind, show_frames, isolate, is_hit) in [
+            (CoilKind::Tube, false, false, false),
+            (CoilKind::Frame, true, false, false),
+            (CoilKind::Tube, false, true, true),
+            (CoilKind::Frame, true, true, true),
+        ] {
+            assert!(
+                coil_visible(kind, show_frames, isolate, is_hit, true),
+                "{kind:?} should be visible while its design is shown"
+            );
+            assert!(
+                !coil_visible(kind, show_frames, isolate, is_hit, false),
+                "{kind:?} must stay hidden while its design is hidden"
+            );
+        }
+    }
+
+    /// Hit-isolation must not blank the coils it is isolating TO. The coil id here is
+    /// deliberately prefix-less: this test's subject is isolation, not design
+    /// ownership, and a `jsonN:` id would additionally have to name a design in
+    /// [`LoadedJsonDesigns`] — [`LoadedJsonDesigns::coil_source_shown`] hides a scene
+    /// id whose design is not loaded. Keep it prefix-less, or seed the design too.
     #[test]
     fn apply_view_does_not_blank_clear_coils_while_isolating() {
         let mut app = App::new();
@@ -970,16 +1311,17 @@ mod tests {
             })
             .insert_resource(HardwareContacts(Some(vec![
                 hbt_clearance_core::HardwareViolation {
-                    coil: "json1:banana_001".to_string(),
+                    coil: "banana_001".to_string(),
                     targets: Vec::new(),
                 },
             ])))
+            .init_resource::<LoadedJsonDesigns>()
             .add_systems(Update, apply_view);
         let tube = app
             .world_mut()
             .spawn((
                 CoilTag {
-                    id: "json1:banana_001".to_string(),
+                    id: "banana_001".to_string(),
                     kind: CoilKind::Tube,
                 },
                 Visibility::Hidden,
@@ -989,7 +1331,7 @@ mod tests {
             .world_mut()
             .spawn((
                 CoilTag {
-                    id: "json1:banana_001".to_string(),
+                    id: "banana_001".to_string(),
                     kind: CoilKind::Frame,
                 },
                 Visibility::Visible,
@@ -1472,5 +1814,804 @@ mod tests {
     fn srgb_hex_unpacks_channels() {
         assert_eq!(srgb_hex(0xff5a5a), Color::srgb_u8(0xff, 0x5a, 0x5a));
         assert_eq!(srgb_hex(0x9aa6b6), Color::srgb_u8(0x9a, 0xa6, 0xb6));
+    }
+
+    // --- per-coil display params ---------------------------------------------
+
+    /// Four points at one cylindrical radius, so every swept vertex sits within
+    /// half a section of r = 0.9 and the mesh's radial span IS the section depth.
+    /// The same coil the `state` envelope tests sweep.
+    fn square_coil(id: &str) -> Coil {
+        Coil::new(
+            id.to_string(),
+            vec![
+                [0.9, 0.0, 0.0],
+                [0.0, 0.9, 0.0],
+                [-0.9, 0.0, 0.0],
+                [0.0, -0.9, 0.0],
+            ],
+        )
+    }
+
+    /// Two visible designs, each holding one identically-shaped coil, differing
+    /// only in the `Params` they declare, plus the scene coil set they produce.
+    /// The coils come from `visible_coils` so their ids carry the real design
+    /// prefixes the per-coil params resolution keys off.
+    fn two_designs(
+        first: hbt_clearance_core::Params,
+        second: hbt_clearance_core::Params,
+    ) -> (LoadedJsonDesigns, Coils) {
+        let mut designs = LoadedJsonDesigns::default();
+        for params in [first, second] {
+            designs.add(
+                crate::state::LoadedDesignInfo::none(),
+                params,
+                CoilSet::from_coils(vec![square_coil("banana_001")]),
+                None,
+            );
+        }
+        let coils = Coils(designs.visible_coils());
+        (designs, coils)
+    }
+
+    /// Max minus min cylindrical radius over a display mesh's vertices — the swept
+    /// section's radial depth for a coil whose points all sit at one radius.
+    fn radial_span_m(mesh: &Mesh) -> f64 {
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|values| values.as_float3())
+            .expect("display meshes carry float3 positions");
+        let radii = positions
+            .iter()
+            .map(|p| (p[0] as f64).hypot(p[1] as f64))
+            .collect::<Vec<_>>();
+        let lo = radii.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = radii.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        hi - lo
+    }
+
+    /// Two designs declaring different section depths must each be DRAWN at their
+    /// own. Before this the display swept every coil at `AppParams` — the last
+    /// visible design's — so design 1's coil was rendered wearing design 2's metal
+    /// (and probed the audit cache under the wrong key, so the ~160 ms/coil clash
+    /// check re-ran on the main thread every rebuild). Old behaviour fails the
+    /// first assertion: both spans came out 13.0821 mm.
+    #[test]
+    fn rebuild_coils_sweeps_each_coil_at_its_own_design_section() {
+        let (designs, coils) = two_designs(
+            hbt_clearance_core::Params {
+                bracket_d_mm: 16.256,
+                ..Default::default()
+            },
+            hbt_clearance_core::Params {
+                bracket_d_mm: 13.0821,
+                ..Default::default()
+            },
+        );
+        let ids: Vec<String> = coils.0.iter().map(|coil| coil.id.clone()).collect();
+
+        let mut app = App::new();
+        app.insert_resource(coils)
+            .insert_resource(AppParams(hbt_clearance_core::Params::default()))
+            .insert_resource(designs)
+            .insert_resource(crate::scene::CoilAuditCache::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<ClipMaterial>::default())
+            .add_systems(Update, rebuild_coils);
+        app.world_mut().spawn(MachineRoot);
+
+        app.update();
+
+        let packs: Vec<(String, f64)> = {
+            let mut query = app.world_mut().query::<(&CoilTag, &Mesh3d)>();
+            let world = app.world();
+            let meshes = world.resource::<Assets<Mesh>>();
+            query
+                .iter(world)
+                .filter(|(tag, _)| tag.kind == CoilKind::Frame)
+                .map(|(tag, mesh)| {
+                    let mesh = meshes.get(&mesh.0).expect("pack mesh was inserted");
+                    (tag.id.clone(), radial_span_m(mesh))
+                })
+                .collect()
+        };
+        let span_of = |id: &str| {
+            packs
+                .iter()
+                .find(|(coil_id, _)| coil_id == id)
+                .map(|(_, span)| *span)
+                .unwrap_or_else(|| panic!("no as-built pack spawned for coil {id}"))
+        };
+
+        let first = span_of(&ids[0]);
+        let second = span_of(&ids[1]);
+        assert!(
+            (first - 0.016256).abs() < 1e-6,
+            "design 1's coil must be drawn at its own 16.256 mm depth, got {first:.6} m"
+        );
+        assert!(
+            (second - 0.0130821).abs() < 1e-6,
+            "design 2's coil must be drawn at its own 13.0821 mm depth, got {second:.6} m"
+        );
+    }
+
+    // --- incremental rebuild ---------------------------------------------------
+
+    /// The two scene coil ids [`two_designs`] produces, in load order.
+    const FIRST_COIL: &str = "json1:banana_001";
+    const SECOND_COIL: &str = "json2:banana_001";
+
+    /// One spawned coil mesh as a test observes it: which coil and geometry it is,
+    /// the entity carrying it, the mesh asset it draws, and whether it is drawn.
+    #[derive(Debug, Clone, PartialEq)]
+    struct CoilMeshRow {
+        id: String,
+        kind: CoilKind,
+        entity: Entity,
+        mesh: bevy::asset::AssetId<Mesh>,
+        visibility: Visibility,
+    }
+
+    /// The coil display wired the way the app wires it: `Coils` is the visible set,
+    /// `AppParams` the path-less fallback, and the rebuild + view passes are both
+    /// installed, unordered, exactly as [`CoilsPlugin`] adds them. Two `app.update()`
+    /// calls settle a change, because a rebuild's spawns only reach `apply_view`
+    /// through the next frame's `Added<CoilTag>`.
+    fn coil_display_app(designs: LoadedJsonDesigns, coils: Coils) -> App {
+        let mut app = App::new();
+        app.insert_resource(coils)
+            .insert_resource(AppParams(hbt_clearance_core::Params::default()))
+            .insert_resource(designs)
+            .insert_resource(crate::scene::CoilAuditCache::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<ClipMaterial>::default())
+            .add_message::<CoilsChanged>()
+            .init_resource::<ViewMode>()
+            .init_resource::<ViolationFilter>()
+            .init_resource::<HardwareContacts>()
+            .add_systems(
+                Update,
+                (
+                    rebuild_coils.run_if(needs_rebuild),
+                    apply_view.run_if(view_dirty),
+                ),
+            );
+        app.world_mut().spawn(MachineRoot);
+        app.update();
+        app.update();
+        app
+    }
+
+    fn coil_meshes(app: &mut App) -> Vec<CoilMeshRow> {
+        let mut query = app
+            .world_mut()
+            .query::<(Entity, &CoilTag, &Mesh3d, &Visibility)>();
+        let mut rows: Vec<CoilMeshRow> = query
+            .iter(app.world())
+            .map(|(entity, tag, mesh, visibility)| CoilMeshRow {
+                id: tag.id.clone(),
+                kind: tag.kind,
+                entity,
+                mesh: mesh.0.id(),
+                visibility: *visibility,
+            })
+            .collect();
+        rows.sort_by(|a, b| (&a.id, kind_slot(a.kind)).cmp(&(&b.id, kind_slot(b.kind))));
+        rows
+    }
+
+    /// The half of a snapshot a visibility change must NOT touch: which entity holds
+    /// which coil's mesh, and which mesh asset it holds. Comparing this across a
+    /// toggle is what proves nothing was despawned and nothing was re-swept.
+    fn mesh_identity(
+        rows: &[CoilMeshRow],
+    ) -> Vec<(String, CoilKind, Entity, bevy::asset::AssetId<Mesh>)> {
+        rows.iter()
+            .map(|row| (row.id.clone(), row.kind, row.entity, row.mesh))
+            .collect()
+    }
+
+    fn visibility_of(rows: &[CoilMeshRow], id: &str, kind: CoilKind) -> Visibility {
+        rows.iter()
+            .find(|row| row.id == id && row.kind == kind)
+            .unwrap_or_else(|| panic!("no {kind:?} mesh spawned for coil {id}"))
+            .visibility
+    }
+
+    /// Show or hide a design the way the design list does: flip the flag, recompute
+    /// the visible `Coils` from it (`csv_load::apply_visible_dataset`), announce it.
+    fn set_design_visible(app: &mut App, index: usize, visible: bool) {
+        let id = app.world().resource::<LoadedJsonDesigns>().designs[index].id;
+        app.world_mut()
+            .resource_mut::<LoadedJsonDesigns>()
+            .set_visible(id, visible);
+        let coils = app.world().resource::<LoadedJsonDesigns>().visible_coils();
+        app.world_mut().resource_mut::<Coils>().0 = coils;
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+        app.update();
+    }
+
+    fn two_visible_designs_app() -> App {
+        let (designs, coils) = two_designs(
+            hbt_clearance_core::Params {
+                bracket_d_mm: 16.256,
+                ..Default::default()
+            },
+            hbt_clearance_core::Params {
+                bracket_d_mm: 13.0821,
+                ..Default::default()
+            },
+        );
+        coil_display_app(designs, coils)
+    }
+
+    /// Hiding a design and showing it again must cost a `Visibility` flip and nothing
+    /// else — same entities, same mesh assets, both times.
+    ///
+    /// Old behaviour despawned EVERY coil entity on each toggle and re-swept the whole
+    /// visible set (~400k triangles per measured pack, on the main thread), so both
+    /// halves of the identity moved: the respawned entities got fresh ids and the
+    /// re-added meshes fresh asset ids. The first `assert_eq!` fails against it, and
+    /// so does the hidden design's `Hidden` assertion — under the old code the hidden
+    /// design had no entity at all and `visibility_of` panics.
+    #[test]
+    fn toggling_a_design_moves_no_coil_entity_and_builds_no_mesh() {
+        let mut app = two_visible_designs_app();
+        let built = coil_meshes(&mut app);
+        assert_eq!(built.len(), 4, "two designs × (tube + pack)");
+
+        set_design_visible(&mut app, 1, false);
+        let hidden = coil_meshes(&mut app);
+        assert_eq!(
+            mesh_identity(&hidden),
+            mesh_identity(&built),
+            "hiding a design must not despawn or re-mesh anything"
+        );
+        assert_eq!(
+            visibility_of(&hidden, SECOND_COIL, CoilKind::Tube),
+            Visibility::Hidden,
+            "the hidden design's coil is kept but not drawn"
+        );
+        assert_eq!(
+            visibility_of(&hidden, FIRST_COIL, CoilKind::Tube),
+            Visibility::Visible,
+            "the shown design is untouched by its neighbour hiding"
+        );
+
+        set_design_visible(&mut app, 1, true);
+        let shown = coil_meshes(&mut app);
+        assert_eq!(
+            mesh_identity(&shown),
+            mesh_identity(&built),
+            "showing a design back must reuse the meshes that were never thrown away"
+        );
+        assert_eq!(
+            visibility_of(&shown, SECOND_COIL, CoilKind::Tube),
+            Visibility::Visible
+        );
+    }
+
+    /// Removing a design despawns exactly its own coil meshes. Old behaviour despawned
+    /// every coil entity and respawned the survivors, so the surviving design's entity
+    /// and mesh ids both changed — the identity assertion fails against it.
+    #[test]
+    fn removing_a_design_despawns_only_its_own_coils() {
+        let mut app = two_visible_designs_app();
+        let built = coil_meshes(&mut app);
+
+        let doomed = app.world().resource::<LoadedJsonDesigns>().designs[1].id;
+        app.world_mut()
+            .resource_mut::<LoadedJsonDesigns>()
+            .remove(doomed);
+        let coils = app.world().resource::<LoadedJsonDesigns>().visible_coils();
+        app.world_mut().resource_mut::<Coils>().0 = coils;
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+        app.update();
+
+        let left = coil_meshes(&mut app);
+        assert!(
+            left.iter().all(|row| row.id == FIRST_COIL),
+            "the removed design's meshes are gone, got {:?}",
+            left.iter().map(|row| &row.id).collect::<Vec<_>>()
+        );
+        let survivors: Vec<_> = built
+            .iter()
+            .filter(|row| row.id == FIRST_COIL)
+            .cloned()
+            .collect();
+        assert_eq!(
+            mesh_identity(&left),
+            mesh_identity(&survivors),
+            "the surviving design must keep the entities and meshes it already had"
+        );
+    }
+
+    /// A CSV load carries plain coil ids and belongs to no design, so it has no
+    /// visibility toggle and must always be drawn. Regression guard rather than a
+    /// fail-on-old test: the bundled boot scene behaved this way before, and the
+    /// point is that routing the display through the design list did not break it.
+    #[test]
+    fn csv_coils_with_no_loaded_designs_spawn_and_stay_visible() {
+        let coils = Coils(CoilSet::from_coils(vec![
+            square_coil("1"),
+            square_coil("2"),
+        ]));
+        let mut app = coil_display_app(LoadedJsonDesigns::default(), coils);
+
+        let rows = coil_meshes(&mut app);
+
+        assert_eq!(rows.len(), 4, "two CSV coils × (tube + pack)");
+        assert_eq!(
+            visibility_of(&rows, "1", CoilKind::Tube),
+            Visibility::Visible
+        );
+        assert_eq!(
+            visibility_of(&rows, "2", CoilKind::Tube),
+            Visibility::Visible
+        );
+    }
+
+    /// A hidden design must stay hidden through a view-mode switch: As-built reveals
+    /// the packs of the SHOWN designs only. Old behaviour had no entity to reveal, so
+    /// an "is not visible" assertion would have passed vacuously — this test asserts
+    /// the pack EXISTS and is `Hidden`, which the old code cannot satisfy.
+    #[test]
+    fn as_built_does_not_reveal_a_hidden_designs_pack() {
+        let mut app = two_visible_designs_app();
+        set_design_visible(&mut app, 1, false);
+
+        *app.world_mut().resource_mut::<ViewMode>() = ViewMode::AsBuilt;
+        app.update();
+
+        let rows = coil_meshes(&mut app);
+        assert_eq!(
+            visibility_of(&rows, FIRST_COIL, CoilKind::Frame),
+            Visibility::Visible,
+            "As-built shows the shown design's winding pack"
+        );
+        assert_eq!(
+            visibility_of(&rows, SECOND_COIL, CoilKind::Frame),
+            Visibility::Hidden,
+            "a hidden design's pack must stay hidden in As-built too"
+        );
+    }
+
+    /// Reuse is keyed on the whole sweep input, params included, so re-declaring one
+    /// design's section re-meshes that design and leaves the other alone. Old
+    /// behaviour re-meshed both (it rebuilt the entire set), failing the first
+    /// assertion; a reuse key that ignored params would fail the second.
+    #[test]
+    fn changing_one_designs_section_remeshes_only_that_design() {
+        let mut app = two_visible_designs_app();
+        let built = coil_meshes(&mut app);
+
+        app.world_mut().resource_mut::<LoadedJsonDesigns>().designs[1]
+            .params
+            .bracket_d_mm = 20.0;
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+        app.update();
+
+        let after = coil_meshes(&mut app);
+        let untouched = |rows: &[CoilMeshRow], id: &str| {
+            mesh_identity(
+                &rows
+                    .iter()
+                    .filter(|row| row.id == id)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            untouched(&after, FIRST_COIL),
+            untouched(&built, FIRST_COIL),
+            "the design whose section did not move must keep its meshes"
+        );
+        assert_ne!(
+            untouched(&after, SECOND_COIL),
+            untouched(&built, SECOND_COIL),
+            "the re-sectioned design must be swept again"
+        );
+        assert_eq!(
+            after.len(),
+            4,
+            "the re-swept design keeps exactly two meshes"
+        );
+    }
+
+    /// The manufacturing joints belong to the design that declares the measured
+    /// section. Old behaviour gated on the single `AppParams`, so with the measured
+    /// design loaded last BOTH coils got seam rings (4, not 2); with it loaded
+    /// first, none did.
+    #[test]
+    fn parting_seams_follow_each_designs_section_shape() {
+        let (designs, coils) = two_designs(
+            hbt_clearance_core::Params {
+                section_shape: SectionShape::Parametric,
+                ..Default::default()
+            },
+            hbt_clearance_core::Params {
+                section_shape: SectionShape::MeasuredStep52mm,
+                ..Default::default()
+            },
+        );
+        let rings_per_measured_coil = MEASURED.parting_line().s.len();
+        assert!(
+            rings_per_measured_coil > 0 && MEASURED.parting_line().enabled_by_default,
+            "the measured profile must declare drawn joints for this test to mean anything"
+        );
+
+        let mut app = App::new();
+        app.insert_resource(coils)
+            .insert_resource(AppParams(hbt_clearance_core::Params::default()))
+            .insert_resource(designs)
+            .init_resource::<PartingSeams>()
+            .add_systems(Update, rebuild_parting_seams);
+
+        app.update();
+
+        let seams = app.world().resource::<PartingSeams>();
+        assert_eq!(
+            seams.0.len(),
+            rings_per_measured_coil,
+            "only the measured-section design's coil should carry parting joints"
+        );
+        assert!(
+            seams.0.iter().all(|ring| ring.len() > 2),
+            "each joint is a closed section outline, not a stub"
+        );
+    }
+
+    /// The parting-seam cache wired the way [`CoilsPlugin`] wires it — run condition
+    /// included — plus a probe that records whether the cache was rewritten on the
+    /// frame just run. `PartingSeams` is only ever written by `rebuild_parting_seams`,
+    /// so `Changed<PartingSeams>` IS "the rings were re-derived this frame".
+    #[derive(Resource, Default)]
+    struct SawSeamRebuild(bool);
+
+    fn parting_seam_app(designs: LoadedJsonDesigns, coils: Coils) -> App {
+        fn watch_seams(seams: Res<PartingSeams>, mut seen: ResMut<SawSeamRebuild>) {
+            seen.0 = seams.is_changed();
+        }
+
+        let mut app = App::new();
+        app.insert_resource(coils)
+            .insert_resource(AppParams(hbt_clearance_core::Params::default()))
+            .insert_resource(designs)
+            .init_resource::<PartingSeams>()
+            .init_resource::<SawSeamRebuild>()
+            .add_systems(
+                Update,
+                (
+                    rebuild_parting_seams.run_if(parting_seams_dirty),
+                    watch_seams,
+                )
+                    .chain(),
+            );
+        // First update derives the rings; the second settles the inserted resources'
+        // "just added" ticks so a later assertion on `SawSeamRebuild` means something.
+        app.update();
+        app.update();
+        app
+    }
+
+    fn measured_and_parametric_designs() -> (LoadedJsonDesigns, Coils) {
+        two_designs(
+            hbt_clearance_core::Params {
+                section_shape: SectionShape::MeasuredStep52mm,
+                ..Default::default()
+            },
+            hbt_clearance_core::Params {
+                section_shape: SectionShape::Parametric,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// A `LoadedJsonDesigns` touch that moves nothing a joint depends on — the flux
+    /// opacity slider makes one on every held frame of a drag — must leave the cached
+    /// rings alone. Fails against the widened `parting_seams_dirty` alone: it opens on
+    /// any `designs.is_changed()`, and the rebuild's first act was `seams.0.clear()`,
+    /// so every such frame re-derived `coil_frames` + `parting_rings` for every coil
+    /// (0.67 ms per ten 1024-point coils) to reproduce identical geometry.
+    #[test]
+    fn a_content_free_designs_touch_does_not_re_derive_seams() {
+        let (designs, coils) = measured_and_parametric_designs();
+        let mut app = parting_seam_app(designs, coils);
+        let derived = app.world().resource::<PartingSeams>().0.clone();
+        assert!(
+            !derived.is_empty(),
+            "the measured design must carry joints for this test to mean anything"
+        );
+        assert!(
+            !app.world().resource::<SawSeamRebuild>().0,
+            "the settle frame must already be quiet"
+        );
+
+        app.world_mut()
+            .resource_mut::<LoadedJsonDesigns>()
+            .set_changed();
+        app.update();
+
+        assert!(
+            !app.world().resource::<SawSeamRebuild>().0,
+            "a designs touch that changes no seam input must not re-derive the rings"
+        );
+        assert_eq!(
+            app.world().resource::<PartingSeams>().0,
+            derived,
+            "and the cached rings must survive it intact"
+        );
+    }
+
+    /// The correctness the noisy gate bought, kept: a design's own section params are
+    /// a seam input, so re-declaring one design's section — and, separately, moving
+    /// the winding radius its frames are built at — must re-derive the rings.
+    #[test]
+    fn a_designs_own_section_params_still_re_derive_seams() {
+        let (designs, coils) = measured_and_parametric_designs();
+        let mut app = parting_seam_app(designs, coils);
+        let one_measured_design = app.world().resource::<PartingSeams>().0.clone();
+
+        // The second (parametric) design opts into the measured section too.
+        app.world_mut().resource_mut::<LoadedJsonDesigns>().designs[1]
+            .params
+            .section_shape = SectionShape::MeasuredStep52mm;
+        app.update();
+
+        let both_measured = app.world().resource::<PartingSeams>().0.clone();
+        assert!(
+            app.world().resource::<SawSeamRebuild>().0,
+            "a design's own section shape is a seam input"
+        );
+        assert_eq!(
+            both_measured.len(),
+            one_measured_design.len() * 2,
+            "both designs' coils should now carry joints"
+        );
+
+        // Same shapes, different winding radius: the frames the rings ride on move.
+        app.world_mut().resource_mut::<LoadedJsonDesigns>().designs[0]
+            .params
+            .winding_r0 *= 0.5;
+        app.update();
+
+        assert!(
+            app.world().resource::<SawSeamRebuild>().0,
+            "a design's winding radius is a seam input"
+        );
+        assert_ne!(
+            app.world().resource::<PartingSeams>().0,
+            both_measured,
+            "halving the winding radius must move the ring geometry"
+        );
+    }
+
+    // --- alpha ----------------------------------------------------------------
+
+    /// A dim episode must not be permanent. `apply_solid_color` used to re-read the
+    /// alpha it had itself written, so the first `Deemphasized` pass (0.18) became
+    /// the solid's new base and the CAD gold never came back to 0.72. Old behaviour
+    /// fails the restore assertion with alpha 0.18.
+    #[test]
+    fn deemphasized_solid_returns_to_its_group_alpha() {
+        let parsed = hbt_clearance_core::parse_coil_csv(SAMPLE_CSV)
+            .expect("bundled sample_coils.csv must parse");
+        let mut materials = Assets::<ClipMaterial>::default();
+        let solid = materials.add(clip_material(Group::CadCoil.material()));
+        let base_alpha = Group::CadCoil.material().base_color.alpha();
+
+        let mut app = App::new();
+        app.insert_resource(ColorMode::Pair)
+            .insert_resource(Coils(parsed.coils))
+            .insert_resource(Clearance(None))
+            .insert_resource(CoilPairView::default())
+            .insert_resource(FocusedCoilPair::default())
+            .insert_resource(HoveredCoilPair::default())
+            .insert_resource(DimNonOverlapping::default())
+            .insert_resource(materials)
+            .add_systems(Update, apply_solid_color);
+        app.world_mut().spawn((
+            CoilSolidTag {
+                mesh_id: "banana_coil_1".to_string(),
+                design_id: None,
+                fallback_group: Group::CadCoil,
+            },
+            MeshMaterial3d(solid.clone()),
+        ));
+        let alpha_of = |app: &App| {
+            app.world()
+                .resource::<Assets<ClipMaterial>>()
+                .get(&solid)
+                .expect("test material exists")
+                .base
+                .base_color
+                .alpha()
+        };
+
+        // Focus a pair this solid is not part of: it de-emphasises to 0.18.
+        app.world_mut()
+            .resource_mut::<FocusedCoilPair>()
+            .set("3", "5");
+        app.update();
+        assert!(
+            (alpha_of(&app) - 0.18).abs() < 1e-6,
+            "an unfocused solid should dim, got alpha {}",
+            alpha_of(&app)
+        );
+
+        // Drop the focus: the solid returns to the translucency its group declares.
+        app.world_mut().resource_mut::<FocusedCoilPair>().clear();
+        app.update();
+        assert!(
+            (alpha_of(&app) - base_alpha).abs() < 1e-6,
+            "clearing the focus should restore the CAD solid's {base_alpha} alpha, got {}",
+            alpha_of(&app)
+        );
+    }
+
+    // --- flat shading ----------------------------------------------------------
+
+    /// A unit cube with the topology the core's sweeps emit: one shared vertex per
+    /// corner, so each corner is a genuine 90° edge between three faces.
+    fn shared_vertex_cube() -> geom::Mesh {
+        geom::Mesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+            indices: vec![
+                0, 2, 1, 0, 3, 2, // -Z
+                4, 5, 6, 4, 6, 7, // +Z
+                0, 1, 5, 0, 5, 4, // -Y
+                1, 2, 6, 1, 6, 5, // +X
+                2, 3, 7, 2, 7, 6, // +Y
+                3, 0, 4, 3, 4, 7, // -X
+            ],
+        }
+    }
+
+    /// Every corner of a shared-vertex box must render as a real edge: each triangle
+    /// carries one axis-aligned face normal on all three of its corners. Old
+    /// behaviour (`to_bevy_mesh`, asserted below as the contrast) averaged the three
+    /// faces meeting at each cube corner into a (±0.577, ±0.577, ±0.577) diagonal —
+    /// the smeared corner that reads as grey specular banding along a swept coil.
+    #[test]
+    fn edge_split_builder_emits_face_constant_normals_on_a_swept_box() {
+        let split = to_bevy_mesh_edge_split(shared_vertex_cube());
+
+        let normals = normals_of(&split);
+        let positions = split
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|values| values.as_float3())
+            .expect("positions survive the split");
+        assert_eq!(
+            positions.len(),
+            24,
+            "each of the 8 corners splits into one vertex per face it touches"
+        );
+        let Some(Indices::U32(indices)) = split.indices() else {
+            panic!("the split keeps an index buffer");
+        };
+        assert_eq!(indices.len(), 36, "the triangle set is unchanged");
+
+        for (triangle, corners) in indices.chunks_exact(3).enumerate() {
+            let face: Vec<[f32; 3]> = corners.iter().map(|&i| normals[i as usize]).collect();
+            assert_eq!(
+                [face[0], face[1]],
+                [face[0], face[2]],
+                "triangle {triangle} must carry one normal on all three corners"
+            );
+            let axes = face[0].iter().filter(|c| c.abs() > 0.999).count();
+            assert_eq!(
+                axes, 1,
+                "triangle {triangle} normal {:?} should be an axis-aligned box face normal, \
+                 not an averaged corner",
+                face[0]
+            );
+        }
+
+        let smooth_normals_of_the_same_box = normals_of(&to_bevy_mesh(shared_vertex_cube()));
+        assert!(
+            smooth_normals_of_the_same_box
+                .iter()
+                .all(|n| n.iter().all(|c| c.abs() > 0.1)),
+            "the smooth builder still averages shared corners — that is why sharp sweeps \
+             need the edge-split one"
+        );
+    }
+
+    /// The other half of the contract: a gently curved run must NOT split, so a
+    /// 1024-station sweep and the section's fillets keep both their smoothness and
+    /// their shared vertices (de-indexing everything would cost ~6× the buffer).
+    #[test]
+    fn edge_split_leaves_a_gently_folded_quad_shared_and_smooth() {
+        // Two triangles over a quad folded ~16° about the shared diagonal — well
+        // under SHARP_EDGE_DEG.
+        let gentle = geom::Mesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.2],
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+
+        let split = to_bevy_mesh_edge_split(gentle);
+
+        let positions = split
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|values| values.as_float3())
+            .expect("positions survive the split");
+        assert_eq!(
+            positions.len(),
+            4,
+            "a fold well under the sharp-edge threshold must keep its shared vertices"
+        );
+        let normals = normals_of(&split);
+        assert_ne!(
+            normals[0], normals[1],
+            "the shared vertices average both faces; the flat-only corner does not"
+        );
+    }
+
+    /// Two triangles over the unit quad, folded by `fold_deg` about their shared
+    /// diagonal. The lift that produces the fold is solved from the fold itself, so
+    /// the caller states the angle it means rather than a magic height.
+    fn folded_quad(fold_deg: f32) -> geom::Mesh {
+        let lift = ((1.0 / fold_deg.to_radians().cos().powi(2) - 1.0) / 2.0).sqrt();
+        geom::Mesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, lift],
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        }
+    }
+
+    /// Brackets [`SHARP_EDGE_DEG`] itself rather than only the (16°, 90°) extremes the
+    /// two tests above pin: the measured outline turns by every angle in between, so
+    /// moving the constant to 25° or 60° would change how the shipped section renders
+    /// while leaving those tests green. Fails on either move.
+    #[test]
+    fn edge_split_brackets_the_sharp_edge_threshold() {
+        let shared_vertex_count = |fold_deg: f32| {
+            to_bevy_mesh_edge_split(folded_quad(fold_deg))
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .and_then(|values| values.as_float3())
+                .expect("positions survive the split")
+                .len()
+        };
+
+        // Literal angles on purpose: expressing them as `SHARP_EDGE_DEG ± 10` would
+        // follow the constant wherever it moved and pin nothing.
+        assert_eq!(
+            shared_vertex_count(30.0),
+            4,
+            "a 30° fold must stay one shared, smooth run"
+        );
+        assert_eq!(
+            shared_vertex_count(50.0),
+            6,
+            "a 50° fold must split both vertices of the shared diagonal"
+        );
+    }
+
+    fn normals_of(mesh: &Mesh) -> Vec<[f32; 3]> {
+        mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+            .and_then(|values| values.as_float3())
+            .expect("normals were computed")
+            .to_vec()
     }
 }

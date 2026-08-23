@@ -165,24 +165,28 @@ pub fn read_manifest(path: &Path) -> SessionManifest {
     }
 }
 
-/// Write `manifest` to `path`, creating the parent directory if needed. Best-effort:
-/// a write failure is logged and swallowed, because failing to persist a session is a
-/// degraded experience, not a correctness fault — the in-memory scene is unaffected.
-pub fn write_manifest(path: &Path, manifest: &SessionManifest) {
+/// Write `manifest` to `path`, creating the parent directory if needed; returns
+/// whether the file on disk now holds `manifest`. A failure is logged and never
+/// propagated — failing to persist a session is a degraded experience, not a
+/// correctness fault — but it IS reported, because a caller that remembers what it
+/// last wrote would otherwise record a failed write (a full disk, a read-only
+/// directory) as done and stop retrying until the content changes again.
+#[must_use = "a caller that caches what it last wrote must not latch a failed write"]
+pub fn write_manifest(path: &Path, manifest: &SessionManifest) -> bool {
     if let Some(parent) = path.parent() {
         if let Err(err) = std::fs::create_dir_all(parent) {
             bevy::log::warn!(
                 "could not create session directory '{}': {err}; session not saved",
                 parent.display()
             );
-            return;
+            return false;
         }
     }
     let text = match serde_json::to_string_pretty(manifest) {
         Ok(text) => text,
         Err(err) => {
             bevy::log::warn!("could not serialize session manifest: {err}; session not saved");
-            return;
+            return false;
         }
     };
     if let Err(err) = std::fs::write(path, text) {
@@ -190,7 +194,9 @@ pub fn write_manifest(path: &Path, manifest: &SessionManifest) {
             "could not write session manifest '{}': {err}; session not saved",
             path.display()
         );
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
@@ -306,8 +312,34 @@ mod tests {
             "rw"
         ));
         let manifest = SessionManifest::from_designs(&[design(Some("/runs/a.json"), false)]);
-        write_manifest(&path, &manifest);
+        assert!(
+            write_manifest(&path, &manifest),
+            "a write to a writable temp path must report success"
+        );
         assert_eq!(read_manifest(&path), manifest);
         std::fs::remove_file(&path).expect("temp session file removable");
+    }
+
+    /// `write_manifest` used to return `()`, so `persist_session` could not tell a
+    /// completed write from a logged-and-swallowed failure and latched its
+    /// "last written" baseline either way — a full disk or an unwritable state
+    /// directory silently stopped the session from ever being saved again.
+    #[test]
+    fn write_manifest_reports_failure_when_the_path_is_unwritable() {
+        // A regular file standing where the parent directory must be: `create_dir_all`
+        // cannot create it, so the write cannot even be attempted.
+        let blocker = std::env::temp_dir().join(format!(
+            "hbt_viewer_session_blocker_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&blocker, "not a directory").expect("temp blocker file writable");
+        let path = blocker.join("session.json");
+
+        assert!(
+            !write_manifest(&path, &SessionManifest::default()),
+            "a write under a non-directory parent must report failure, not success"
+        );
+
+        std::fs::remove_file(&blocker).expect("temp blocker file removable");
     }
 }

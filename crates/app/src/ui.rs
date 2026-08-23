@@ -27,8 +27,9 @@ use bevy::ui::{ComputedNode, OverflowAxis, RelativeCursorPosition, ScrollPositio
 use crate::camera::{CameraCommand, CameraMode};
 use crate::coil_drag::MoveCoilMode;
 use crate::coil_pairs::{
-    family_glyph, family_label, CoilPairKey, CoilPairRow, CoilPairView, CrossFamilySummary,
-    FocusedCoilPair, HoveredCoilPair, SelectedCoils,
+    clear_if_set, family_glyph, family_label, set_many_if_changed, set_pair_if_changed,
+    CoilPairKey, CoilPairRow, CoilPairView, CrossFamilySummary, FocusedCoilPair, HoveredCoilPair,
+    SelectedCoils,
 };
 use crate::contact_status::{
     row_status, status_measure_text, target_row_order, target_status_text,
@@ -40,7 +41,7 @@ use crate::csv_load::{
 use crate::materials::ClipMaterial;
 use crate::orient::OrientationAids;
 use crate::palette::Severity;
-use crate::scene::ViolationMarker;
+use crate::scene::{CoincidentDesignPair, CoincidentVisibleDesigns, ViolationMarker};
 use crate::selection::{FocusedViolation, Selected};
 use crate::state::{
     design_violation_summary, AppParams, CadDeviation, CadOverlayInfo, Clearance, Coils,
@@ -114,6 +115,7 @@ impl Plugin for UiPlugin {
                 Update,
                 (
                     sync_loaded_design_list,
+                    sync_coincident_designs_warning,
                     sync_coil_pair_matrix,
                     sync_coil_pair_hover_text,
                     sync_hud_cross_pair_rows,
@@ -406,6 +408,11 @@ enum Action {
     ResetCamera,
     LoadDesign,
     ToggleLoadedDesign(LoadedDesignId),
+    /// Per-row "show only this design" shortcut: makes `id` the sole visible loaded
+    /// design, hiding every other one via the same [`apply_visible_dataset`] path as
+    /// [`Action::ToggleLoadedDesign`]. A no-op — no visibility write, no
+    /// `CoilsChanged` — when `id` is already the only visible design.
+    SoloLoadedDesign(LoadedDesignId),
     ToggleFluxSurface {
         design_id: LoadedDesignId,
         surface_index: usize,
@@ -558,6 +565,15 @@ struct DesignLoadTarget;
 /// Container whose children are rebuilt from [`LoadedJsonDesigns`].
 #[derive(Component, Debug, Clone, Copy)]
 struct LoadedDesignList;
+
+/// The warning above the design rows naming designs whose coils draw on top of one
+/// another; shown and hidden by [`sync_coincident_designs_warning`]. It sits with
+/// the rows rather than in the top-centre `#banner` so the designs it names and the
+/// Solo button it recommends are in view together, and so a load warning (which
+/// occupies that banner exactly when a second design has just been dropped) can
+/// never suppress it.
+#[derive(Component, Debug, Clone, Copy)]
+struct CoincidentDesignsWarning;
 
 /// Which [`ViolationFilter`] option a tools-panel checkbox toggles + reflects.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
@@ -1168,12 +1184,14 @@ fn spawn_hud(commands: &mut Commands, parent: Entity, params: &Params) {
 }
 
 /// The HUD sub-panel holding the ranked banana↔umbilic collision list; hidden by
-/// [`sync_hud_cross_pair_rows`] while no cross-family pair fails.
+/// [`sync_hud_cross_pair_rows`] only while no cross-family pair fails AND no coil
+/// pair is focused (it stays open, rows-empty, to host the "■ Unfocus" exit when a
+/// pair is focused from elsewhere, e.g. the coil-pair matrix).
 #[derive(Component)]
 struct HudCrossPairSection;
 
 /// The column [`sync_hud_cross_pair_rows`] rebuilds with one clickable row per
-/// failing cross-family pair.
+/// failing cross-family pair, plus the "■ Unfocus" exit whenever any pair is focused.
 #[derive(Component)]
 struct HudCrossPairList;
 
@@ -1983,6 +2001,7 @@ fn add_violation_toggle(commands: &mut Commands, parent: Entity, toggle: Violati
 
 fn add_loaded_design_list(commands: &mut Commands, parent: Entity) {
     add_caption(commands, parent, "Hardware violations");
+    add_coincident_designs_warning(commands, parent);
     commands
         .spawn((
             Node {
@@ -1997,6 +2016,42 @@ fn add_loaded_design_list(commands: &mut Commands, parent: Entity) {
             // loaded design is reachable on any window size instead of clipped under a
             // fixed cap. The camera buttons are pinned outside that scroll region.
             LoadedDesignList,
+        ))
+        .insert(ChildOf(parent));
+}
+
+/// The coincident-designs warning line: hidden at spawn, filled and revealed by
+/// [`sync_coincident_designs_warning`]. Amber on the dark-amber `#banner` fill, so
+/// it reads as the same class of notice as the top-centre banner without competing
+/// with it for that one slot.
+fn add_coincident_designs_warning(commands: &mut Commands, parent: Entity) {
+    commands
+        .spawn((
+            Text::new(""),
+            TextFont {
+                font_size: SMALL_FONT,
+                ..default()
+            },
+            TextColor(WARN),
+            // Design names are unbreakable filename tokens; wrap them mid-word
+            // rather than overflow the panel.
+            TextLayout {
+                linebreak: LineBreak::AnyCharacter,
+                ..default()
+            },
+            Node {
+                width: percent(100.0),
+                max_width: px(PANEL_CONTENT_WIDTH),
+                margin: UiRect::bottom(px(4.0)),
+                padding: UiRect::axes(px(6.0), px(3.0)),
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::all(px(4.0)),
+                display: Display::None,
+                ..default()
+            },
+            BackgroundColor(BANNER_BG),
+            BorderColor::all(BANNER_BORDER),
+            CoincidentDesignsWarning,
         ))
         .insert(ChildOf(parent));
 }
@@ -2514,7 +2569,7 @@ fn on_inspector_row_click(mut click: On<Pointer<Click>>, mut ctx: InspectorRowCl
             *ctx.selected = Selected::Coil(coil.clone());
             ctx.selected_coils.set_single(coil.clone());
             ctx.focused.0 = Some((coil.clone(), target_key, *region));
-            ctx.focused_pair.clear();
+            clear_if_set(&mut ctx.focused_pair);
             // No marker spawned (e.g. a near-miss while the overlay hides them):
             // select + focus still land, the camera just stays put.
             if let Some((_, transform)) = ctx.markers.iter().find(|(marker, _)| {
@@ -2526,14 +2581,14 @@ fn on_inspector_row_click(mut click: On<Pointer<Click>>, mut ctx: InspectorRowCl
         }
         InspectorRowAction::Hardware(key) => {
             *ctx.selected = Selected::Hardware(key);
-            ctx.selected_coils.clear();
-            ctx.focused_pair.clear();
+            clear_if_set(&mut ctx.selected_coils);
+            clear_if_set(&mut ctx.focused_pair);
         }
         InspectorRowAction::CoilPair { a, b, selected: id } => {
             *ctx.selected = Selected::Coil(id.clone());
-            ctx.selected_coils.set_many([a.clone(), b.clone()]);
+            set_many_if_changed(&mut ctx.selected_coils, [a.clone(), b.clone()]);
             ctx.focused.0 = None;
-            ctx.focused_pair.set(a.clone(), b.clone());
+            set_pair_if_changed(&mut ctx.focused_pair, a.clone(), b.clone());
             if let Some(point) = ctx
                 .pair_view
                 .pair_between(a, b)
@@ -2880,9 +2935,7 @@ fn sync_coil_pair_matrix(
         section.display = desired;
     }
     if ids.len() < 2 {
-        if inputs.hovered_pair.0.is_some() {
-            inputs.hovered_pair.clear();
-        }
+        clear_if_set(&mut inputs.hovered_pair);
         if display_changed {
             commands.entity(list).despawn_related::<Children>();
         }
@@ -2894,7 +2947,7 @@ fn sync_coil_pair_matrix(
         .as_ref()
         .is_some_and(|key| !hover_key_available_for_matrix(key, &ids, &inputs.pair_view))
     {
-        inputs.hovered_pair.clear();
+        clear_if_set(&mut inputs.hovered_pair);
     }
 
     commands.entity(list).despawn_related::<Children>();
@@ -3125,7 +3178,7 @@ fn on_matrix_pair_hover_leave(
 ) {
     if let Ok(cell) = cells.get(ev.entity) {
         if hovered_pair.0.as_ref() == Some(&cell.key) {
-            hovered_pair.clear();
+            clear_if_set(&mut hovered_pair);
         }
     }
 }
@@ -3232,10 +3285,25 @@ fn on_action_click(action: Action) -> impl Fn(On<Pointer<Click>>, ClickCtx) {
 /// per-button observers stay one-liners and the resource writes live in one place.
 fn apply_action(action: Action, ctx: &mut ClickCtx) {
     match action {
-        Action::SetView(v) => *ctx.view = v,
-        Action::SetColor(c) => *ctx.color = c,
-        Action::SetCutaway(mode) => ctx.cutaway.mode = mode,
-        Action::SetShellLayout(layout) => *ctx.shell_layout = layout,
+        // `set_if_neq`/the explicit equality check below skip the write entirely
+        // when the value already matches, so re-clicking an already-active segmented
+        // option (view/colour/cutaway-mode/shell-layout) does not mark the resource
+        // changed — old unconditional assignment did, which rescheduled the
+        // swept-solid audit (scene.rs) on every re-click, not just real changes.
+        Action::SetView(v) => {
+            ctx.view.set_if_neq(v);
+        }
+        Action::SetColor(c) => {
+            ctx.color.set_if_neq(c);
+        }
+        Action::SetCutaway(mode) => {
+            if ctx.cutaway.mode != mode {
+                ctx.cutaway.mode = mode;
+            }
+        }
+        Action::SetShellLayout(layout) => {
+            ctx.shell_layout.set_if_neq(layout);
+        }
         Action::ToggleGroup(group) => {
             for (tag, mut vis) in ctx.visibility.iter_mut() {
                 if tag.0 == group {
@@ -3286,16 +3354,16 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
             select_coil_ids(ctx, ids);
         }
         Action::ClearSelectedCoils => {
-            ctx.selected_coils.clear();
-            ctx.focused_pair.clear();
-            ctx.hovered_pair.clear();
+            clear_if_set(&mut ctx.selected_coils);
+            clear_if_set(&mut ctx.focused_pair);
+            clear_if_set(&mut ctx.hovered_pair);
             ctx.focused_violation.0 = None;
             *ctx.selected = Selected::None;
         }
         Action::FocusCoilPair { a, b } => {
-            ctx.selected_coils.set_many([a.clone(), b.clone()]);
-            ctx.focused_pair.set(a.clone(), b.clone());
-            ctx.hovered_pair.clear();
+            set_many_if_changed(&mut ctx.selected_coils, [a.clone(), b.clone()]);
+            set_pair_if_changed(&mut ctx.focused_pair, a.clone(), b.clone());
+            clear_if_set(&mut ctx.hovered_pair);
             ctx.focused_violation.0 = None;
             *ctx.selected = Selected::Coil(a.clone());
             if let Some(point) = ctx
@@ -3307,9 +3375,9 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
             }
         }
         Action::UnfocusCoilPair => {
-            ctx.selected_coils.clear();
-            ctx.focused_pair.clear();
-            ctx.hovered_pair.clear();
+            clear_if_set(&mut ctx.selected_coils);
+            clear_if_set(&mut ctx.focused_pair);
+            clear_if_set(&mut ctx.hovered_pair);
             ctx.focused_violation.0 = None;
             *ctx.selected = Selected::None;
             ctx.camera_cmd.write(CameraCommand::Reset);
@@ -3325,6 +3393,34 @@ fn apply_action(action: Action, ctx: &mut ClickCtx) {
             // visible designs. An unknown id is a no-op.
             if ctx.loaded_jsons.toggle_visible(id).is_none() {
                 return;
+            }
+            apply_visible_dataset(
+                &ctx.loaded_jsons,
+                &mut ctx.app_params,
+                &mut ctx.coils,
+                &mut ctx.coils_changed,
+            );
+        }
+        Action::SoloLoadedDesign(id) => {
+            // Collect only the designs whose `visible` flag must actually flip, so an
+            // already-solo design never calls `set_visible` at all — a call marks
+            // `LoadedJsonDesigns` changed via `ResMut`'s `DerefMut` regardless of
+            // whether the write is a logical no-op, which would otherwise rebuild the
+            // design list (`sync_loaded_design_list`) on a click that changed nothing.
+            let flips: Vec<(LoadedDesignId, bool)> = ctx
+                .loaded_jsons
+                .designs
+                .iter()
+                .filter_map(|design| {
+                    let visible = design.id == id;
+                    (design.visible != visible).then_some((design.id, visible))
+                })
+                .collect();
+            if flips.is_empty() {
+                return;
+            }
+            for (design_id, visible) in flips {
+                ctx.loaded_jsons.set_visible(design_id, visible);
             }
             apply_visible_dataset(
                 &ctx.loaded_jsons,
@@ -3357,9 +3453,9 @@ fn coil_ids_matching(coils: &Coils, keep: impl Fn(CoilFamily) -> bool) -> Vec<St
 }
 
 fn select_coil_ids(ctx: &mut ClickCtx, ids: Vec<String>) {
-    ctx.selected_coils.set_many(ids);
-    ctx.focused_pair.clear();
-    ctx.hovered_pair.clear();
+    set_many_if_changed(&mut ctx.selected_coils, ids);
+    clear_if_set(&mut ctx.focused_pair);
+    clear_if_set(&mut ctx.hovered_pair);
     ctx.focused_violation.0 = None;
     *ctx.selected = ctx
         .selected_coils
@@ -3532,7 +3628,23 @@ fn set_slider(
             design_id,
             surface_index,
         } => {
-            loaded_jsons.set_flux_surface_opacity(design_id, surface_index, value);
+            // `Pointer<Drag>` fires every held frame, not only on cursor movement, so
+            // an unconditional write DerefMuts `LoadedJsonDesigns` (and the
+            // `persist_session` write that follows) once per frame even while the
+            // slider is parked. What is stored is the CLAMPED value, so the comparison
+            // has to clamp too — through `state::clamped_flux_opacity`, the clamp's
+            // one owner, never by restating its bounds here. Comparing the raw value
+            // instead missed the whole of [0, 0.02) and (0.95, 1], which is exactly
+            // where an ordinary drag-past-the-end of the track parks the cursor.
+            // `flux_surface_control` takes `&self`, so reading it here derefs
+            // immutably and marks nothing changed.
+            let clamped = crate::state::clamped_flux_opacity(f64::from(value)) as f32;
+            let unchanged = loaded_jsons
+                .flux_surface_control(design_id, surface_index)
+                .is_some_and(|control| control.opacity == clamped);
+            if !unchanged {
+                loaded_jsons.set_flux_surface_opacity(design_id, surface_index, value);
+            }
         }
     }
 }
@@ -3904,6 +4016,79 @@ fn sync_dim_overlap_checkbox(
 struct PanelExpandState<'w> {
     targets: Res<'w, ExpandedViolationTargets>,
     designs: Res<'w, ExpandedDesigns>,
+}
+
+/// Show or hide the coincident-designs warning above the design rows. The viewer
+/// draws stacked coil packs exactly as it draws any other — no depth bias, no pack
+/// suppression — so the only cue that one design is hidden behind another is this
+/// line; it is deliberately a notice rather than a silent render fix.
+fn sync_coincident_designs_warning(
+    coincident: Res<CoincidentVisibleDesigns>,
+    loaded_jsons: Res<LoadedJsonDesigns>,
+    mut warnings: Query<(&mut Text, &mut Node), With<CoincidentDesignsWarning>>,
+) {
+    if !coincident.is_changed() && !loaded_jsons.is_changed() {
+        return;
+    }
+    let message = coincident_designs_warning_text(&coincident.0, &loaded_jsons);
+    let desired_display = match message {
+        Some(_) => Display::Flex,
+        None => Display::None,
+    };
+    for (mut text, mut node) in warnings.iter_mut() {
+        if let Some(message) = &message {
+            if text.0 != *message {
+                text.0 = message.clone();
+            }
+        }
+        if node.display != desired_display {
+            node.display = desired_display;
+        }
+    }
+}
+
+/// The coincident-designs warning text, or `None` when no two visible designs share
+/// a centerline. One line per design pair, each naming both designs as their rows
+/// name them, how many of their coils are stacked, and the way out. Pairs whose
+/// designs are no longer loaded are dropped rather than named by a bare id.
+fn coincident_designs_warning_text(
+    pairs: &[CoincidentDesignPair],
+    loaded_jsons: &LoadedJsonDesigns,
+) -> Option<String> {
+    let name_of = |id: LoadedDesignId| {
+        loaded_jsons
+            .designs
+            .iter()
+            .find(|design| design.id == id)
+            .map(|design| middle_ellipsize(&design.info.source_name, ROW_FILENAME_MAX_CHARS))
+    };
+    let lines: Vec<String> = pairs
+        .iter()
+        .filter_map(|pair| {
+            let mut name_a = name_of(pair.design_a)?;
+            let mut name_b = name_of(pair.design_b)?;
+            if name_a == name_b {
+                // Identical display names — the motivating case is a raw file next
+                // to its own .viewer.json sidecar, whose label is its declared
+                // source. Tag each with the jsonN prefix its coils already carry.
+                name_a = format!(
+                    "{name_a} ({})",
+                    crate::state::scene_design_prefix(pair.design_a)
+                );
+                name_b = format!(
+                    "{name_b} ({})",
+                    crate::state::scene_design_prefix(pair.design_b)
+                );
+            }
+            let plural = if pair.coil_count == 1 { "" } else { "s" };
+            Some(format!(
+                "⚠ {} coincident coil{plural}: {name_a} and {name_b} draw on top of \
+                 each other — Solo one to compare.",
+                pair.coil_count
+            ))
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn sync_loaded_design_list(
@@ -4302,10 +4487,12 @@ fn add_loaded_design_row(
         ))
         .insert(ChildOf(parent))
         .with_children(|p| {
-            // Header line: [disclosure chevron] [visibility checkbox + filename]. The
-            // chevron collapses/expands this design's whole tree; the checkbox+label
-            // button keeps owning the scene-visibility toggle. They are siblings (not
-            // nested), so each click routes only to its own observer.
+            // Header line: [disclosure chevron] [checkbox] [filename] [Solo] [Remove].
+            // Only the checkbox `Button` carries the `ToggleLoadedDesign` observer —
+            // the filename is a plain, non-toggling label sitting beside it, since a
+            // combined checkbox+filename button previously made clicking the filename
+            // (the natural "select this design" gesture) silently hide/show it. All
+            // five are siblings, so each click routes only to its own observer.
             p.spawn(Node {
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
@@ -4315,20 +4502,16 @@ fn add_loaded_design_row(
             .with_children(|header| {
                 add_design_disclosure(header, design.id, has_tree, expansion.design_expanded);
                 header
-                    .spawn((
-                        Button,
-                        Node {
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            column_gap: px(7.0),
-                            padding: UiRect::all(px(1.0)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::NONE),
-                    ))
-                    .observe(on_action_click(Action::ToggleLoadedDesign(design.id)))
+                    .spawn(Node {
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(7.0),
+                        padding: UiRect::all(px(1.0)),
+                        ..default()
+                    })
                     .with_children(|b| {
                         b.spawn((
+                            Button,
                             Node {
                                 width: px(13.0),
                                 height: px(13.0),
@@ -4342,6 +4525,7 @@ fn add_loaded_design_row(
                             BorderColor::all(LINE),
                             BackgroundColor(CONTROL_BG),
                         ))
+                        .observe(on_action_click(Action::ToggleLoadedDesign(design.id)))
                         .with_children(|box_parent| {
                             box_parent.spawn((
                                 Text::new("✓"),
@@ -4369,14 +4553,36 @@ fn add_loaded_design_row(
                             },
                         ));
                     });
-                // Spacer pushes the Remove control to the row's right edge, set apart
-                // from the visibility checkbox so "remove from the list" reads as
-                // distinct from "hide its geometry".
+                // Spacer pushes Solo + Remove to the row's right edge, set apart from
+                // the visibility checkbox so "remove from the list"/"show only this
+                // one" read as distinct from "hide its geometry".
                 header.spawn(Node {
                     flex_grow: 1.0,
                     flex_basis: px(8.0),
                     ..default()
                 });
+                header
+                    .spawn((
+                        Button,
+                        Node {
+                            padding: UiRect::axes(px(5.0), px(2.0)),
+                            flex_shrink: 0.0,
+                            border: UiRect::all(px(1.0)),
+                            border_radius: BorderRadius::all(px(5.0)),
+                            ..default()
+                        },
+                        BackgroundColor(CONTROL_BG),
+                        BorderColor::all(LINE),
+                        children![(
+                            Text::new("Solo"),
+                            TextFont {
+                                font_size: 10.5,
+                                ..default()
+                            },
+                            TextColor(DIM),
+                        )],
+                    ))
+                    .observe(on_action_click(Action::SoloLoadedDesign(design.id)));
                 header
                     .spawn((
                         Button,
@@ -5326,10 +5532,13 @@ const HUD_CROSS_ROWS_MAX: usize = 6;
 /// failing cross-family pair (worst first, capped at [`HUD_CROSS_ROWS_MAX`]), each
 /// showing both coils and its severity-coloured measure — penetration depth for
 /// overlaps, gap for near-misses. A row click focuses that pair (selects both coils
-/// and flies the camera to the contact, the same drill-in as an inspector row);
-/// while any listed pair is focused an explicit `■ Unfocus` exit shows below the
-/// rows. Hidden entirely when no cross pair fails — the header text still carries
-/// the clear verdict.
+/// and flies the camera to the contact, the same drill-in as an inspector row).
+/// Whenever [`FocusedCoilPair`] holds a pair — from a row here, the coil-pair matrix,
+/// or any other focus path — an explicit `■ Unfocus` exit shows below the rows, since
+/// a focused pair dims every other coil to 18% alpha and parks the camera (coils.rs)
+/// with no other visible cue that it is reversible. The section itself is hidden only
+/// when both no cross pair fails and no pair is focused; the header text above still
+/// carries the clear verdict either way.
 fn sync_hud_cross_pair_rows(
     mut commands: Commands,
     pair_view: Res<CoilPairView>,
@@ -5347,7 +5556,12 @@ fn sync_hud_cross_pair_rows(
         return;
     };
     let rows = pair_view.failing_cross_rows();
-    if rows.is_empty() {
+    // The SSOT for "is a pair focused" is `FocusedCoilPair` itself, not membership in
+    // `rows`: a pair can be focused from the coil-pair matrix (any family
+    // combination, not just a failing cross pair) or a row this cap has folded away,
+    // and the escape hatch must still be reachable then.
+    let pair_is_focused = focused_pair.0.is_some();
+    if rows.is_empty() && !pair_is_focused {
         if section.display != Display::None {
             section.display = Display::None;
         }
@@ -5359,10 +5573,8 @@ fn sync_hud_cross_pair_rows(
     }
     commands.entity(list).despawn_related::<Children>();
 
-    let mut any_focused = false;
     for row in rows.iter().take(HUD_CROSS_ROWS_MAX) {
         let focused = pair_focused(&focused_pair, &row.a, &row.b);
-        any_focused |= focused;
         add_coil_pair_inspector_row(
             &mut commands,
             list,
@@ -5395,7 +5607,7 @@ fn sync_hud_cross_pair_rows(
             ))
             .insert(ChildOf(list));
     }
-    if any_focused {
+    if pair_is_focused {
         add_compact_action_button(&mut commands, list, "■ Unfocus", Action::UnfocusCoilPair);
     }
 }
@@ -5617,11 +5829,536 @@ fn pass_fail(value: bool) -> &'static str {
 mod tests {
     use super::*;
     use crate::coil_pairs::build_coil_pair_view;
+    use bevy::ecs::observer::ObservedBy;
     use bevy::ecs::system::SystemState;
     use hbt_clearance_core::{
         ClearanceReport, Coil, CoilSet, Contact, ContactRegion, HardwareTargetContact,
         HardwareViolation, InterferenceReport, PairContact, Params, Witness,
     };
+    use std::collections::VecDeque;
+
+    // --- `apply_action` harness -------------------------------------------------
+    //
+    // `apply_action` takes a `ClickCtx` (a `SystemParam` bundling every resource +
+    // query a click may touch), so it can only be driven through a real `World`/
+    // `App` — not called as a bare function in a test. `PendingActions` is the
+    // seam: `apply_pending_action` drains one queued `Action` per `Update` tick, so
+    // a test can queue an action, `app.update()`, inspect state via change-tracking
+    // reader systems (mirroring `apply_visible_dataset_test_app` in csv_load.rs),
+    // queue another, and `app.update()` again to observe the second tick in
+    // isolation.
+
+    #[derive(Resource, Default)]
+    struct PendingActions(VecDeque<Action>);
+
+    fn apply_pending_action(mut pending: ResMut<PendingActions>, mut ctx: ClickCtx) {
+        if let Some(action) = pending.0.pop_front() {
+            apply_action(action, &mut ctx);
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct ShellLayoutChangedCount(usize);
+
+    fn count_shell_layout_changes(
+        shell_layout: Res<ShellLayout>,
+        mut count: ResMut<ShellLayoutChangedCount>,
+    ) {
+        if shell_layout.is_changed() {
+            count.0 += 1;
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct CoilsChangedCount(usize);
+
+    fn count_coils_changed(
+        mut reader: MessageReader<CoilsChanged>,
+        mut count: ResMut<CoilsChangedCount>,
+    ) {
+        count.0 += reader.read().count();
+    }
+
+    /// Counts `LoadedJsonDesigns::is_changed()` ticks — the signal `set_visible`'s
+    /// `&mut self` DerefMut trips on *every* call regardless of whether the flag it
+    /// writes actually differs. Distinguishes `SoloLoadedDesign`'s real no-op guard
+    /// (skip the call entirely) from one that merely relies on
+    /// `apply_visible_dataset`'s own downstream `CoilsChanged` guard, which would
+    /// still call `set_visible` — and so still mark this changed — every time.
+    #[derive(Resource, Default)]
+    struct LoadedJsonDesignsChangedCount(usize);
+
+    fn count_loaded_jsons_changed(
+        loaded_jsons: Res<LoadedJsonDesigns>,
+        mut count: ResMut<LoadedJsonDesignsChangedCount>,
+    ) {
+        if loaded_jsons.is_changed() {
+            count.0 += 1;
+        }
+    }
+
+    /// Counts how many of `SelectedCoils`/`FocusedCoilPair`/`HoveredCoilPair` tick
+    /// `is_changed()` on a tick. `sync_selection_inspector`, `sync_coil_pair_matrix`,
+    /// `sync_coil_pair_hover_text`, and `sync_hud_cross_pair_rows` all gate a full
+    /// panel rebuild on these three, so an action that touches all three
+    /// unconditionally (the old `.clear()`/`.set_many()` call sites) rebuilds four
+    /// panels even when nothing about the selection actually changed.
+    #[derive(Resource, Default)]
+    struct SelectionResourcesChangedCount(usize);
+
+    fn count_selection_resources_changed(
+        selected_coils: Res<SelectedCoils>,
+        focused_pair: Res<FocusedCoilPair>,
+        hovered_pair: Res<HoveredCoilPair>,
+        mut count: ResMut<SelectionResourcesChangedCount>,
+    ) {
+        count.0 += [
+            selected_coils.is_changed(),
+            focused_pair.is_changed(),
+            hovered_pair.is_changed(),
+        ]
+        .into_iter()
+        .filter(|changed| *changed)
+        .count();
+    }
+
+    /// A bare `App` carrying every resource `ClickCtx` needs, all at their
+    /// defaults, plus the harness's pending-action queue and change counters. The
+    /// systems are chained so a queued action's effects are observable by the
+    /// counters within the same `app.update()` call.
+    fn apply_action_test_app() -> App {
+        let mut app = App::new();
+        app.add_message::<CameraCommand>()
+            .add_message::<OpenDesignDialogRequest>()
+            .add_message::<RemoveDesignRequest>()
+            .add_message::<CoilsChanged>()
+            .init_resource::<PendingActions>()
+            .init_resource::<ShellLayoutChangedCount>()
+            .init_resource::<CoilsChangedCount>()
+            .init_resource::<LoadedJsonDesignsChangedCount>()
+            .init_resource::<SelectionResourcesChangedCount>()
+            .init_resource::<ViewMode>()
+            .init_resource::<ColorMode>()
+            .init_resource::<CutawayState>()
+            .init_resource::<ShellLayout>()
+            .insert_resource(AppParams(Params::default()))
+            .insert_resource(Coils(CoilSet::default()))
+            .init_resource::<Selected>()
+            .init_resource::<FocusedViolation>()
+            .init_resource::<SelectedCoils>()
+            .init_resource::<FocusedCoilPair>()
+            .init_resource::<HoveredCoilPair>()
+            .init_resource::<CoilPairView>()
+            .init_resource::<LoadedJsonDesigns>()
+            .init_resource::<ViolationFilter>()
+            .init_resource::<OrientationAids>()
+            .init_resource::<DimNonOverlapping>()
+            .init_resource::<ControlsOverlayVisible>()
+            .init_resource::<MoveCoilMode>()
+            .init_resource::<ProvenanceVisible>()
+            .init_resource::<ExpandedViolationTargets>()
+            .init_resource::<ExpandedDesigns>()
+            .init_resource::<HardwareContacts>()
+            .add_systems(
+                Update,
+                (
+                    apply_pending_action,
+                    count_shell_layout_changes,
+                    count_coils_changed,
+                    count_loaded_jsons_changed,
+                    count_selection_resources_changed,
+                )
+                    .chain(),
+            );
+        app
+    }
+
+    fn queue_action(app: &mut App, action: Action) {
+        app.world_mut()
+            .resource_mut::<PendingActions>()
+            .0
+            .push_back(action);
+    }
+
+    #[test]
+    fn reapplying_the_active_shell_layout_does_not_mark_it_changed() {
+        // Old behaviour (`*ctx.shell_layout = layout` unconditionally) marked the
+        // resource changed on every click regardless of whether the value actually
+        // moved. `ShellLayout` becoming `is_changed()` reschedules the swept-solid
+        // audit (scene.rs), so re-clicking an already-active shell-layout segment
+        // used to re-trigger that audit for nothing. This fails against the old code
+        // because it would count 2 below; the `set_if_neq` fix must hold it at 1.
+        let mut app = apply_action_test_app();
+
+        queue_action(
+            &mut app,
+            Action::SetShellLayout(ShellLayout::Outboard5MmAt45Degrees),
+        );
+        app.update(); // Nominal -> Outboard5Mm is a real change.
+        assert_eq!(
+            app.world().resource::<ShellLayoutChangedCount>().0,
+            1,
+            "the first, value-changing apply must still register once"
+        );
+
+        queue_action(
+            &mut app,
+            Action::SetShellLayout(ShellLayout::Outboard5MmAt45Degrees),
+        );
+        app.update(); // Same value again -> must stay inert.
+        assert_eq!(
+            app.world().resource::<ShellLayoutChangedCount>().0,
+            1,
+            "re-applying the already-active layout must not mark ShellLayout \
+             changed again"
+        );
+    }
+
+    #[test]
+    fn clearing_an_already_empty_selection_touches_no_selection_resource() {
+        // `ResMut<T>::clear()` DerefMuts `T` regardless of whether it was already at
+        // its default, so `ClearSelectedCoils`/`UnfocusCoilPair`/`FocusCoilPair`'s old
+        // unconditional `.clear()`/`.set_many()` calls marked `SelectedCoils`,
+        // `FocusedCoilPair`, and `HoveredCoilPair` changed on every click — even one
+        // that started from and ended at the empty/unfocused state. Four real panels
+        // (`sync_selection_inspector`, `sync_coil_pair_matrix`,
+        // `sync_coil_pair_hover_text`, `sync_hud_cross_pair_rows`) gate a full rebuild
+        // on these three resources' `is_changed()`, so this fails against the old
+        // code because it would count 3 (all three DerefMut) instead of 0.
+        let mut app = apply_action_test_app();
+        // A freshly inserted resource reads as changed on its first tick, so burn
+        // that in and start the count from the steady state a real click lands in.
+        app.update();
+        app.world_mut()
+            .resource_mut::<SelectionResourcesChangedCount>()
+            .0 = 0;
+
+        // Both no-op-shaped actions: each calls `clear_if_set` on all three.
+        for action in [Action::ClearSelectedCoils, Action::UnfocusCoilPair] {
+            queue_action(&mut app, action);
+            app.update();
+        }
+
+        assert_eq!(
+            app.world().resource::<SelectionResourcesChangedCount>().0,
+            0,
+            "clearing an already-empty/unfocused/unhovered selection must not mark \
+             any of SelectedCoils/FocusedCoilPair/HoveredCoilPair changed"
+        );
+    }
+
+    #[test]
+    fn a_selection_that_really_changes_still_marks_its_resources() {
+        // The guard above must not have bought its quiet by never writing at all:
+        // selecting a pair has to mark `SelectedCoils` and `FocusedCoilPair`, and
+        // clearing it afterwards has to mark them back down.
+        let mut app = apply_action_test_app();
+        app.update();
+        app.world_mut()
+            .resource_mut::<SelectionResourcesChangedCount>()
+            .0 = 0;
+
+        queue_action(
+            &mut app,
+            Action::FocusCoilPair {
+                a: "banana_001".to_string(),
+                b: "banana_002".to_string(),
+            },
+        );
+        app.update();
+        assert_eq!(
+            app.world().resource::<SelectionResourcesChangedCount>().0,
+            2,
+            "focusing a pair must mark SelectedCoils and FocusedCoilPair (not \
+             HoveredCoilPair, which was and stays empty)"
+        );
+
+        queue_action(&mut app, Action::ClearSelectedCoils);
+        app.update();
+        assert_eq!(
+            app.world().resource::<SelectionResourcesChangedCount>().0,
+            4,
+            "clearing a real selection must mark those same two resources back down"
+        );
+    }
+
+    #[test]
+    fn refocusing_the_already_focused_pair_touches_no_selection_resource() {
+        // `ResMut<FocusedCoilPair>::set(a, b)` DerefMuts the resource whether or not
+        // that pair was already the focused one, so re-clicking the same matrix cell
+        // (or the same inspector CoilPair row, which calls the same setter) re-ran
+        // every `Changed<FocusedCoilPair>` reader: `coils.rs`'s `apply_color` and
+        // `apply_solid_color` repaint EVERY coil material, and four panels rebuild.
+        // Fails against that old call because the repeat click would count 1 here.
+        let mut app = apply_action_test_app();
+        app.update();
+        app.world_mut()
+            .resource_mut::<SelectionResourcesChangedCount>()
+            .0 = 0;
+        let focus = || Action::FocusCoilPair {
+            a: "banana_001".to_string(),
+            b: "banana_002".to_string(),
+        };
+
+        queue_action(&mut app, focus());
+        app.update();
+        assert_eq!(
+            app.world().resource::<SelectionResourcesChangedCount>().0,
+            2,
+            "the first focus must still mark SelectedCoils and FocusedCoilPair"
+        );
+
+        app.world_mut()
+            .resource_mut::<SelectionResourcesChangedCount>()
+            .0 = 0;
+        queue_action(&mut app, focus());
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<SelectionResourcesChangedCount>().0,
+            0,
+            "re-clicking the already-focused pair must mark none of \
+             SelectedCoils/FocusedCoilPair/HoveredCoilPair changed"
+        );
+    }
+
+    /// Where a held `Pointer<Drag>` has parked the cursor, as a `[0, 1]` fraction of
+    /// the opacity slider's track.
+    #[derive(Resource, Clone, Copy)]
+    struct DraggedTrackFraction(f32);
+
+    fn drag_the_opacity_slider(
+        fraction: Res<DraggedTrackFraction>,
+        cutaway: ResMut<CutawayState>,
+        alpha: ResMut<VesselAlpha>,
+        loaded_jsons: ResMut<LoadedJsonDesigns>,
+    ) {
+        // `RelativeCursorPosition::normalized` is centre-relative, so the track's left
+        // edge is -0.5 and its right edge +0.5; `set_slider` shifts it back into [0,1].
+        let rel = RelativeCursorPosition {
+            normalized: Some(Vec2::new(fraction.0 - 0.5, 0.0)),
+            ..default()
+        };
+        set_slider(
+            SliderKind::FluxSurfaceOpacity {
+                design_id: 0,
+                surface_index: 0,
+            },
+            &rel,
+            cutaway,
+            alpha,
+            loaded_jsons,
+        );
+    }
+
+    /// One design carrying one flux surface already parked at `stored` opacity, with
+    /// a held drag on that surface's slider re-firing every frame at track fraction
+    /// `track` — the state a real drag settles into the moment the cursor runs past
+    /// the end of the track and stops moving.
+    fn held_opacity_drag_app(track: f32, stored: f32) -> App {
+        let mut loaded_jsons = LoadedJsonDesigns::default();
+        let design_id = loaded_jsons.add(
+            LoadedDesignInfo::none(),
+            Params::default(),
+            CoilSet::default(),
+            None,
+        );
+        assert_eq!(design_id, 0, "the drag system above names design 0");
+        loaded_jsons.designs[0].flux_surfaces = vec![FluxSurfaceDisplay {
+            id: "eqdsk_lcfs".to_string(),
+            volume_label: None,
+            visible: true,
+            opacity: stored,
+        }];
+
+        let mut app = App::new();
+        app.insert_resource(DraggedTrackFraction(track))
+            .insert_resource(loaded_jsons)
+            .init_resource::<CutawayState>()
+            .init_resource::<VesselAlpha>()
+            .init_resource::<LoadedJsonDesignsChangedCount>()
+            .add_systems(
+                Update,
+                (drag_the_opacity_slider, count_loaded_jsons_changed).chain(),
+            );
+        // Burn the freshly-inserted resource's own changed tick, then count from the
+        // steady state a parked drag actually lives in.
+        app.update();
+        app.world_mut()
+            .resource_mut::<LoadedJsonDesignsChangedCount>()
+            .0 = 0;
+        app
+    }
+
+    /// A drag held past either end of the opacity track must not rewrite
+    /// `LoadedJsonDesigns` every frame. Fails against the old guard, which compared
+    /// the RAW track value against the STORED clamped one: at track 1.0 it saw
+    /// `1.0 != 0.95` and at track 0.0 `0.0 != 0.02`, so it wrote — and DerefMut'd the
+    /// resource, and re-ran `persist_session` — on all three frames below instead of
+    /// none. The clamp band [0, 0.02) ∪ (0.95, 1] is not an exotic corner: dragging
+    /// past the end of the track and holding is the ordinary way to reach it.
+    #[test]
+    fn a_drag_held_past_either_end_of_the_opacity_track_rewrites_nothing() {
+        for (track, stored, end) in [(1.0, 0.95, "upper"), (0.0, 0.02, "lower")] {
+            let mut app = held_opacity_drag_app(track, stored);
+
+            for _ in 0..3 {
+                app.update();
+            }
+
+            assert_eq!(
+                app.world().resource::<LoadedJsonDesignsChangedCount>().0,
+                0,
+                "a drag parked past the {end} end must leave LoadedJsonDesigns untouched"
+            );
+            assert_eq!(
+                app.world()
+                    .resource::<LoadedJsonDesigns>()
+                    .flux_surface_control(0, 0)
+                    .map(|control| control.opacity),
+                Some(stored),
+                "and must leave the stored opacity at the {end} clamp"
+            );
+        }
+    }
+
+    /// The guard must not have bought its quiet by never writing: a drag that lands
+    /// somewhere new still moves the opacity, once.
+    #[test]
+    fn a_drag_to_a_new_opacity_still_writes_it_once() {
+        // Parked mid-track on the value it already holds, so the settle frame in the
+        // helper writes nothing and the counter starts from a genuine steady state.
+        let mut app = held_opacity_drag_app(0.5, 0.5);
+
+        app.world_mut().resource_mut::<DraggedTrackFraction>().0 = 0.8;
+        app.update();
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<LoadedJsonDesignsChangedCount>().0,
+            1,
+            "the frame the value actually moves must mark LoadedJsonDesigns changed, \
+             and the frame after it, still held there, must not"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<LoadedJsonDesigns>()
+                .flux_surface_control(0, 0)
+                .map(|control| control.opacity),
+            Some(0.8)
+        );
+    }
+
+    #[test]
+    fn solo_loaded_design_hides_every_other_design_and_is_a_noop_when_already_solo() {
+        // Old behaviour had no per-row "show only this one" action at all —
+        // `ToggleLoadedDesign` flips one design at a time, so isolating one design
+        // among N took N-1 extra clicks. This proves `SoloLoadedDesign` collapses
+        // that to one click AND, once solo, stays inert. `apply_visible_dataset`
+        // already no-ops its own `CoilsChanged` write on an unchanged visible set, so
+        // that alone would pass even a naive "call `set_visible` on every design,
+        // every time" implementation; the `LoadedJsonDesignsChangedCount` assertion
+        // below is what actually catches that naive version, since its unconditional
+        // `set_visible` calls would still DerefMut `LoadedJsonDesigns` (and so re-run
+        // `sync_loaded_design_list`) on the repeat, which the real fix's `flips`
+        // early-return avoids entirely.
+        let mut loaded_jsons = LoadedJsonDesigns::default();
+        let coils_a = CoilSet::from_coils(vec![Coil::new("a1".to_string(), vec![[0.0; 3]])]);
+        let coils_b = CoilSet::from_coils(vec![Coil::new("b1".to_string(), vec![[1.0, 0.0, 0.0]])]);
+        let a = loaded_jsons.add(LoadedDesignInfo::none(), Params::default(), coils_a, None);
+        let b = loaded_jsons.add(LoadedDesignInfo::none(), Params::default(), coils_b, None);
+
+        let mut app = apply_action_test_app();
+        *app.world_mut().resource_mut::<LoadedJsonDesigns>() = loaded_jsons;
+
+        queue_action(&mut app, Action::SoloLoadedDesign(a));
+        app.update();
+        {
+            let designs = &app.world().resource::<LoadedJsonDesigns>().designs;
+            assert!(
+                designs.iter().find(|d| d.id == a).unwrap().visible,
+                "the solo'd design stays visible"
+            );
+            assert!(
+                !designs.iter().find(|d| d.id == b).unwrap().visible,
+                "every other design is hidden"
+            );
+        }
+        assert_eq!(
+            app.world().resource::<CoilsChangedCount>().0,
+            1,
+            "soloing while another design is visible must fire CoilsChanged once"
+        );
+        let changed_after_first_solo = app.world().resource::<LoadedJsonDesignsChangedCount>().0;
+
+        queue_action(&mut app, Action::SoloLoadedDesign(a));
+        app.update();
+        assert_eq!(
+            app.world().resource::<CoilsChangedCount>().0,
+            1,
+            "re-soloing an already-solo design must not emit a second CoilsChanged"
+        );
+        assert_eq!(
+            app.world().resource::<LoadedJsonDesignsChangedCount>().0,
+            changed_after_first_solo,
+            "re-soloing an already-solo design must not touch LoadedJsonDesigns at \
+             all (no `set_visible` call), not merely rely on apply_visible_dataset's \
+             own downstream guard"
+        );
+    }
+
+    /// Old behaviour wrapped the checkbox and the filename in one `Button` sharing a
+    /// single `ToggleLoadedDesign` observer, so clicking the filename — the natural
+    /// "select this design" gesture — silently hid/showed it (full re-mesh +
+    /// re-audit). This fails against that structure: there, the observer sits on
+    /// their shared *parent*, so neither the checkbox box nor the filename text
+    /// entity individually carries an `ObservedBy` — this assertion could not
+    /// distinguish them. The fix moves the observer onto the checkbox box itself.
+    #[test]
+    fn design_row_checkbox_alone_carries_the_toggle_observer() {
+        let fixture = design(0, "example.viewer.json");
+        let expected_label = loaded_design_row_label(&fixture);
+        let mut app = App::new();
+        app.add_systems(Startup, move |mut commands: Commands| {
+            let parent = commands.spawn(Node::default()).id();
+            add_loaded_design_row(
+                &mut commands,
+                parent,
+                &fixture,
+                DesignBadge::Clear,
+                Vec::new(),
+                &HardwareContacts(None),
+                DesignRowExpansion {
+                    design_expanded: false,
+                    targets: &ExpandedViolationTargets::default(),
+                },
+            );
+        });
+        app.update();
+
+        let world = app.world_mut();
+        let checkbox = world
+            .query::<(Entity, &Node)>()
+            .iter(world)
+            .find(|(_, node)| node.width == px(13.0) && node.height == px(13.0))
+            .map(|(entity, _)| entity)
+            .expect("the design row's visibility checkbox must exist");
+        let label = world
+            .query::<(Entity, &Text)>()
+            .iter(world)
+            .find(|(_, text)| text.0 == expected_label)
+            .map(|(entity, _)| entity)
+            .expect("the design row's filename label must exist");
+
+        assert!(
+            world.get::<ObservedBy>(checkbox).is_some(),
+            "the checkbox must own the ToggleLoadedDesign click observer"
+        );
+        assert!(
+            world.get::<ObservedBy>(label).is_none(),
+            "the filename label must not be independently clickable"
+        );
+    }
 
     #[test]
     fn move_coil_button_visuals_preserve_hover_and_armed_precedence() {
@@ -6146,6 +6883,187 @@ mod tests {
         assert!(
             label.contains("0 coils · volume 0.425434"),
             "single-surface row should show the volume without expanding: {label}"
+        );
+    }
+
+    /// A `LoadedJsonDesigns` holding `names[i]` under design id `i`, matching the
+    /// ids `CoincidentVisibleDesigns` reports.
+    fn loaded_designs(names: &[&str]) -> LoadedJsonDesigns {
+        let mut loaded = LoadedJsonDesigns::default();
+        for (index, name) in names.iter().enumerate() {
+            loaded.designs.push(design(index as LoadedDesignId, name));
+        }
+        loaded
+    }
+
+    #[test]
+    fn the_coincidence_warning_names_both_designs_their_stacked_coils_and_the_way_out() {
+        let text = coincident_designs_warning_text(
+            &[CoincidentDesignPair {
+                design_a: 0,
+                design_b: 1,
+                coil_count: 10,
+            }],
+            &loaded_designs(&["run_a.viewer.json", "run_b.viewer.json"]),
+        );
+
+        assert_eq!(
+            text.as_deref(),
+            Some(
+                "⚠ 10 coincident coils: run_a.viewer.json and run_b.viewer.json draw \
+                 on top of each other — Solo one to compare."
+            ),
+            "the warning must name the count, both designs, and the Solo remedy"
+        );
+    }
+
+    #[test]
+    fn identically_named_designs_are_told_apart_by_their_scene_prefix() {
+        let text = coincident_designs_warning_text(
+            &[CoincidentDesignPair {
+                design_a: 0,
+                design_b: 1,
+                coil_count: 10,
+            }],
+            &loaded_designs(&["boozer_surface.json", "boozer_surface.json"]),
+        );
+
+        assert_eq!(
+            text.as_deref(),
+            Some(
+                "⚠ 10 coincident coils: boozer_surface.json (json1) and \
+                 boozer_surface.json (json2) draw on top of each other — Solo one \
+                 to compare."
+            ),
+            "a raw file and its sidecar share a display name; the jsonN prefix \
+             is the only handle that says which is which"
+        );
+    }
+
+    #[test]
+    fn the_coincidence_warning_is_absent_when_nothing_coincides() {
+        assert_eq!(
+            coincident_designs_warning_text(&[], &loaded_designs(&["run_a.json", "run_b.json"])),
+            None,
+            "no coincident pair means no warning at all, not an empty banner"
+        );
+    }
+
+    #[test]
+    fn a_lone_stacked_coil_reads_singular_and_several_pairs_get_a_line_each() {
+        let text = coincident_designs_warning_text(
+            &[
+                CoincidentDesignPair {
+                    design_a: 0,
+                    design_b: 1,
+                    coil_count: 1,
+                },
+                CoincidentDesignPair {
+                    design_a: 0,
+                    design_b: 2,
+                    coil_count: 4,
+                },
+            ],
+            &loaded_designs(&["a.json", "b.json", "c.json"]),
+        )
+        .expect("two coincident pairs warn");
+
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "one line per design pair: {text}");
+        assert!(
+            lines[0].starts_with("⚠ 1 coincident coil:"),
+            "a single stacked coil must not read as \"1 coils\": {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("⚠ 4 coincident coils:"),
+            "four stacked coils stay plural: {}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn the_coincidence_warning_shortens_long_design_names_as_the_rows_do() {
+        // A design row middle-ellipsizes its filename to fit the ~236 px panel; the
+        // warning names the same designs and must not be the one line that overflows.
+        let long = "MR=0.905-TF=0.34-LW=0.0005-CCW=100-Order=2.viewer.json";
+        let text = coincident_designs_warning_text(
+            &[CoincidentDesignPair {
+                design_a: 0,
+                design_b: 1,
+                coil_count: 2,
+            }],
+            &loaded_designs(&[long, "short.json"]),
+        )
+        .expect("a coincident pair warns");
+
+        assert!(
+            !text.contains(long),
+            "the raw {}-char filename must not reach the warning: {text}",
+            long.chars().count()
+        );
+        assert!(
+            text.contains(&middle_ellipsize(long, ROW_FILENAME_MAX_CHARS)),
+            "the warning must name the design exactly as its row does: {text}"
+        );
+    }
+
+    #[test]
+    fn the_coincidence_warning_appears_and_clears_with_the_reported_pairs() {
+        // Drives the real system over three frames: hidden while nothing coincides,
+        // shown with the pair's text once one is reported, hidden again once the
+        // report empties (a design was hidden or removed).
+        let mut app = App::new();
+        app.init_resource::<CoincidentVisibleDesigns>()
+            .insert_resource(loaded_designs(&["run_a.json", "run_b.json"]))
+            .add_systems(Update, sync_coincident_designs_warning);
+        let warning = app
+            .world_mut()
+            .spawn((
+                Text::default(),
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+                CoincidentDesignsWarning,
+            ))
+            .id();
+
+        let displayed = |app: &App| {
+            let entity = app.world().entity(warning);
+            (
+                entity.get::<Node>().unwrap().display,
+                entity.get::<Text>().unwrap().0.clone(),
+            )
+        };
+
+        app.update();
+        assert_eq!(
+            displayed(&app).0,
+            Display::None,
+            "no coincident pair: the warning stays hidden"
+        );
+
+        app.world_mut().resource_mut::<CoincidentVisibleDesigns>().0 = vec![CoincidentDesignPair {
+            design_a: 0,
+            design_b: 1,
+            coil_count: 10,
+        }];
+        app.update();
+        let (display, text) = displayed(&app);
+        assert_eq!(display, Display::Flex, "a coincident pair reveals the line");
+        assert_eq!(
+            text,
+            "⚠ 10 coincident coils: run_a.json and run_b.json draw on top of each \
+             other — Solo one to compare."
+        );
+
+        app.world_mut().resource_mut::<CoincidentVisibleDesigns>().0 = Vec::new();
+        app.update();
+        assert_eq!(
+            displayed(&app).0,
+            Display::None,
+            "the warning must clear with the pairs, not latch on screen"
         );
     }
 

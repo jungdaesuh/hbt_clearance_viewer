@@ -43,3 +43,14 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# The wildcard above does not reach workspace members (Cargo excludes the local
+# workspace from `[profile.*.package."*"]`), so hbt-clearance-core — the in-house
+# geometry kernel (tri_geom/interference/geom/step_shape) that is the swept-solid
+# audit's hot loop — was compiling at the outer opt-level (1) in dev builds.
+# Measured 1.2-1.7x slower than release on the audit as a result. Naming it here
+# fixes that; app is UI and stays at opt-level 1 for fast incremental rebuilds.
+# Trade-off: a core-only change now recompiles at release-like codegen cost instead
+# of debug-fast, but core changes far less often than app/UI code.
+[profile.dev.package.hbt-clearance-core]
+opt-level = 3

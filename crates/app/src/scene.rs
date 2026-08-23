@@ -23,7 +23,7 @@ use crate::contact_status::{status_measure_text, TargetRowStatus};
 use crate::materials::{clip_material, ClipMaterial};
 use crate::orient::AidGizmos;
 use crate::palette::Severity;
-use crate::state::design_group_of;
+use crate::state::{design_group_of, design_id_of_scene_coil, LoadedDesignId};
 use crate::state::{
     hit_target_keys, nice_label, AppParams, CadDeviation, Clearance, CoilSolidTag, Coils,
     CoilsChanged, Group, GroupTag, HardwareContacts, Interference, LoadedDesignInfo,
@@ -34,13 +34,16 @@ use bevy::ecs::system::SystemParam;
 use bevy::gltf::{Gltf, GltfMesh, GltfNode};
 use bevy::prelude::*;
 use bevy::tasks::{block_on, futures_lite::future, AsyncComputeTaskPool, Task};
+use hbt_clearance_core::coils::{coincident_index_pairs, COINCIDENT_CENTERLINE_TOL_M};
 use hbt_clearance_core::{
     cad_surface_deviation, compute_grouped, geom, oriented_coil_trimesh, shell_outboard_segments,
-    translated_fused_mesh, AuditCoil, CadDeviationError, CadDeviationReport, CoilAuditKey,
-    CoilPairSeverity, CoilSet, HardwareGroup, HardwareSeverity, HardwareTarget, HardwareViolation,
-    InterferenceReport, MachineShapes, TriMesh, HARDWARE_NEAR_MISS_MM,
+    translated_fused_mesh, AuditCoil, CadDeviationError, CadDeviationReport, ClearanceReport, Coil,
+    CoilAuditKey, CoilFamily, CoilPairSeverity, CoilSet, HardwareGroup, HardwareSeverity,
+    HardwareTarget, HardwareViolation, InterferenceReport, MachineShapes, TriMesh,
+    HARDWARE_NEAR_MISS_MM,
 };
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,6 +60,7 @@ impl Plugin for ScenePlugin {
         app.insert_resource(worker.trimesh_cache.clone());
         app.insert_resource(worker)
             .init_resource::<ViolationMarkerAssets>()
+            .init_resource::<CoincidentVisibleDesigns>()
             .add_systems(Startup, setup_root_and_load)
             .add_systems(
                 Update,
@@ -72,7 +76,13 @@ impl Plugin for ScenePlugin {
                 PreUpdate,
                 (
                     sync_shell_layout,
-                    recompute_reports.after(sync_shell_layout),
+                    // After picking, so a `CoilsChanged` written by a click
+                    // observer (per-design visibility) is read in the frame the
+                    // click landed instead of racing the display rebuild.
+                    recompute_reports
+                        .after(sync_shell_layout)
+                        .after(bevy::picking::PickingSystems::Last),
+                    flag_coincident_visible_designs.after(bevy::picking::PickingSystems::Last),
                 ),
             );
     }
@@ -89,7 +99,18 @@ pub(crate) struct CoilAuditCache(pub(crate) Arc<Mutex<HashMap<u64, CachedAudit>>
 struct ReportComputeWorker {
     next_job_id: u64,
     pending_job_id: Option<u64>,
-    pending_task: Option<Task<ReportComputeResult>>,
+    /// Inputs the in-flight job was scheduled for. A change that resolves to this
+    /// same key needs no second job — the one already running answers it.
+    pending_inputs: Option<ReportInputKey>,
+    /// A superseded job stops early and yields nothing; see [`superseded`].
+    pending_task: Option<Task<Option<ReportComputeResult>>>,
+    /// Inputs that ALL FOUR report resources (`Clearance`, `Interference`,
+    /// `HardwareContacts`, `CadDeviation`) currently describe, so a change
+    /// resolving to the same key is a no-op. `None` while they are empty or
+    /// invalidated. Sound because this module is their only runtime writer.
+    current_inputs: Option<ReportInputKey>,
+    /// Completed report sets, newest last, at most [`REPORT_MEMO_LEN`].
+    memo: VecDeque<MemoizedReports>,
     /// Audit results (ORIENTED trimesh + clash verdict) keyed by a content
     /// hash of the INPUTS — coil geometry and envelope params — so a hit
     /// skips the assembly constructor entirely and an incremental design drop
@@ -104,12 +125,61 @@ struct ReportComputeWorker {
     /// overlap. Correctness never depends on the cache (every `AuditCoil`
     /// holds its own `Arc`), but an overlapping stale job's prune could evict
     /// entries the newer job just built, which is why pruning is gated on
-    /// `cache_generation`.
+    /// `live_job_id`.
     trimesh_cache: CoilAuditCache,
-    /// Highest job id allowed to prune the cache. A superseded job sees a
-    /// newer value here and skips its prune, leaving the newest job's entries
-    /// intact.
-    cache_generation: Arc<AtomicU64>,
+    /// The job whose result is still wanted, published to the running tasks:
+    /// any task reading a different id has been superseded, so it stops at its
+    /// next checkpoint and skips its prune ([`superseded`]).
+    /// [`ReportComputeWorker::abandon_pending`] parks this at `next_job_id`, an
+    /// id no running job holds, so an abandoned job stops too.
+    live_job_id: Arc<AtomicU64>,
+}
+
+/// How many completed report sets are kept for restore. The working loop
+/// alternates two designs' visibility (A→B→A→B), so 2 already removes the
+/// recompute; 4 also covers those two designs against two shell layouts. Each
+/// entry is one scene's reports (bounded by coil count), not its geometry.
+const REPORT_MEMO_LEN: usize = 4;
+
+/// One completed report set, restorable when its inputs come back. Held whole —
+/// analytic clearance included — so a restore never recomputes part of the answer.
+#[derive(Clone)]
+struct MemoizedReports {
+    key: ReportInputKey,
+    clearance: ClearanceReport,
+    interference: InterferenceReport,
+    hardware: Option<Vec<HardwareViolation>>,
+    cad_deviation: Option<Result<CadDeviationReport, CadDeviationError>>,
+}
+
+impl ReportComputeWorker {
+    /// Abandon the in-flight job: its result no longer describes the scene.
+    /// Dropping the `Task` cannot stop the body, so this also parks
+    /// `live_job_id` at an id no running job holds.
+    fn abandon_pending(&mut self) {
+        self.pending_job_id = None;
+        self.pending_inputs = None;
+        self.pending_task = None;
+        self.live_job_id.store(self.next_job_id, Ordering::Release);
+    }
+
+    fn memoized(&self, key: ReportInputKey) -> Option<&MemoizedReports> {
+        self.memo.iter().find(|entry| entry.key == key)
+    }
+
+    /// Keep a completed report set, evicting the oldest past [`REPORT_MEMO_LEN`].
+    /// A key already held is dropped rather than re-inserted: the reports are a
+    /// pure function of the key, so the two entries are identical, and keeping
+    /// the older one preserves insertion-ordered eviction.
+    fn remember(&mut self, entry: MemoizedReports) {
+        if self.memoized(entry.key).is_some() {
+            return;
+        }
+        if self.memo.len() == REPORT_MEMO_LEN {
+            self.memo.pop_front();
+        }
+        self.memo.push_back(entry);
+    }
 }
 
 struct ReportComputeResult {
@@ -499,6 +569,12 @@ fn sync_shell_layout(
 /// meshes), and the swept-solid interference once the machine meshes are available
 /// and either the coils changed or interference has not yet been computed. Cheap +
 /// idempotent: it does nothing on a steady-state frame.
+///
+/// A change that resolves to a [`ReportInputKey`] already answered costs nothing:
+/// the reports on hand stay, an in-flight job for the same key is left to finish,
+/// and a previously completed set is restored from the memo. Only genuinely new
+/// inputs invalidate and schedule — a hide→show visibility round trip rebuilds
+/// byte-identical coils and used to re-run the whole audit.
 #[derive(SystemParam)]
 struct ReportCtx<'w> {
     /// Per-design `Params` source, so each coil is swept at its own design's
@@ -510,6 +586,145 @@ struct ReportCtx<'w> {
     cad_deviation: ResMut<'w, CadDeviation>,
     worker: ResMut<'w, ReportComputeWorker>,
     status: ResMut<'w, ReportComputeStatus>,
+}
+
+/// Content hash of every input the report pipeline reads. Equal keys mean the
+/// reports would come out identical, which is what lets an unchanged scene reuse
+/// them instead of re-running the ~0.6 s audit. A missed input would show a stale
+/// verdict, so whole structs are hashed, never the subset today's math happens to
+/// read — see [`ReportInputs::resolve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReportInputKey(u64);
+
+/// The report pipeline's resolved inputs: the per-coil values the job will consume,
+/// and their [`ReportInputKey`]. Resolved once per decision and then handed to the
+/// job, so the key can never describe inputs other than the ones the job ran on.
+struct ReportInputs {
+    /// Each coil swept at ITS OWN design's section (see [`start_report_job`]).
+    coil_params: Vec<hbt_clearance_core::Params>,
+    audit_keys: Vec<CoilAuditKey>,
+    key: ReportInputKey,
+}
+
+impl ReportInputs {
+    fn resolve(
+        loaded_jsons: &LoadedJsonDesigns,
+        coils: &CoilSet,
+        params: &hbt_clearance_core::Params,
+        machine_meshes: &MachineMeshes,
+    ) -> Self {
+        let coil_params = loaded_jsons.coil_design_params(coils, params);
+        let audit_keys = LoadedJsonDesigns::coil_audit_keys(coils);
+
+        let mut hasher = DefaultHasher::new();
+        coils.len().hash(&mut hasher);
+        for ((coil, coil_params), audit_key) in coils.iter().zip(&coil_params).zip(&audit_keys) {
+            // The audited solid is pure in these inputs — the same claim the audit
+            // cache is built on — so the swept report is too.
+            coil_audit_cache_key(coil, coil_params).hash(&mut hasher);
+            // Pair identity: which coils the cross-design rule measures against
+            // which. Derived from the ids today, hashed explicitly so a future
+            // derivation cannot silently drop out of the key.
+            audit_key.design.hash(&mut hasher);
+            match audit_key.family {
+                CoilFamily::Banana => 0u8,
+                CoilFamily::Umbilic => 1u8,
+            }
+            .hash(&mut hasher);
+        }
+        hash_scene_params(params, &mut hasher);
+        hash_machine_inputs(machine_meshes, &mut hasher);
+
+        ReportInputs {
+            coil_params,
+            audit_keys,
+            key: ReportInputKey(hasher.finish()),
+        }
+    }
+}
+
+/// Hash the scene-wide `Params` — every field, by destructuring rather than by
+/// picking the ones `compute_grouped` reads today, so adding a field breaks this
+/// function instead of quietly producing a stale report. Over-hashing costs at
+/// most one redundant recompute; under-hashing shows a wrong verdict.
+fn hash_scene_params(params: &hbt_clearance_core::Params, hasher: &mut impl Hasher) {
+    let hbt_clearance_core::Params {
+        units,
+        run_id,
+        vessel_r0,
+        vessel_a,
+        shell_r0,
+        shell_a,
+        winding_r0,
+        winding_a,
+        bracket_w_mm,
+        bracket_d_mm,
+        bracket_d_offset_mm,
+        section_shape,
+        umb_jacket_w_mm,
+        umb_jacket_d_mm,
+        cable_d_mm,
+        cc_limit_mm,
+        cc_surface_limit_mm,
+        coil_plasma_limit_mm,
+        tf_ka,
+    } = params;
+    units.hash(hasher);
+    run_id.hash(hasher);
+    for value in [
+        vessel_r0,
+        vessel_a,
+        shell_r0,
+        shell_a,
+        winding_r0,
+        winding_a,
+        bracket_w_mm,
+        bracket_d_mm,
+        bracket_d_offset_mm,
+        cable_d_mm,
+        cc_limit_mm,
+        cc_surface_limit_mm,
+        coil_plasma_limit_mm,
+    ] {
+        value.to_bits().hash(hasher);
+    }
+    for value in [umb_jacket_w_mm, umb_jacket_d_mm, tf_ka] {
+        value.map(f64::to_bits).hash(hasher);
+    }
+    // Exhaustive match, not a bool: a future third shape must not alias an
+    // existing one (the same rule `coil_audit_cache_key` states).
+    match section_shape {
+        hbt_clearance_core::SectionShape::Parametric => 0u8,
+        hbt_clearance_core::SectionShape::MeasuredStep52mm => 1u8,
+    }
+    .hash(hasher);
+}
+
+/// Hash the surfaces the report runs against. Both sets are harvested once from
+/// the GLBs and never mutated in place — the shell contact target is *rebuilt*
+/// from `applied_shell_layout` — so a surface's identity is its key and size, and
+/// the layout is what distinguishes two builds of the same shells.
+fn hash_machine_inputs(machine_meshes: &MachineMeshes, hasher: &mut impl Hasher) {
+    machine_meshes.shapes.is_some().hash(hasher);
+    match machine_meshes.applied_shell_layout {
+        None => 0u8,
+        Some(ShellLayout::Nominal) => 1,
+        Some(ShellLayout::Outboard5MmAt45Degrees) => 2,
+        Some(ShellLayout::Outboard10MmAt45Degrees) => 3,
+    }
+    .hash(hasher);
+    machine_meshes.static_hardware_targets.len().hash(hasher);
+    for target in &machine_meshes.static_hardware_targets {
+        target.key.hash(hasher);
+        target.mesh.positions.len().hash(hasher);
+        target.mesh.indices.len().hash(hasher);
+    }
+    machine_meshes.cad_coils.len().hash(hasher);
+    for (id, mesh) in &machine_meshes.cad_coils {
+        id.hash(hasher);
+        mesh.positions.len().hash(hasher);
+        mesh.indices.len().hash(hasher);
+    }
 }
 
 fn recompute_reports(
@@ -530,6 +745,48 @@ fn recompute_reports(
     let coils_dirty = coils_changed.read().count() > 0;
     let shell_layout_dirty = shell_layout.is_changed() && !machine_meshes.shell_segments.is_empty();
 
+    // `hardware` always lands together with `interference` (see
+    // `drain_report_worker`), so this is the whole "swept-solid products in hand"
+    // test, and the schedule below is the only thing that can supply them.
+    let report_missing = report.interference.0.is_none()
+        || (!machine_meshes.cad_coils.is_empty() && report.cad_deviation.0.is_none());
+    let can_schedule = analysis_active && !coils.0.is_empty() && machine_meshes.ready();
+
+    // Resolving the input key walks every coil, so leave a steady-state frame
+    // before paying for it: nothing changed, and no job is waiting to start.
+    let job_owed = can_schedule && report_missing && report.worker.pending_job_id.is_none();
+    if !(coils_dirty || shell_layout_dirty || job_owed) {
+        return;
+    }
+
+    let inputs = analysis_active
+        .then(|| ReportInputs::resolve(&report.loaded_jsons, &coils.0, &params.0, &machine_meshes));
+    if let Some(inputs) = &inputs {
+        // Already answered: the reports on hand, or the job in flight, were
+        // produced from exactly these inputs. A hide→show round trip restores
+        // byte-identical coils and lands here.
+        if report.worker.current_inputs == Some(inputs.key)
+            || report.worker.pending_inputs == Some(inputs.key)
+        {
+            return;
+        }
+        // Answered before: the working loop alternates between a handful of
+        // scenes, so restore that answer instead of re-running the audit.
+        if let Some(memo) = report.worker.memoized(inputs.key).cloned() {
+            report.worker.abandon_pending();
+            report.clearance.0 = Some(memo.clearance);
+            report.interference.0 = Some(memo.interference);
+            report.hardware.0 = memo.hardware;
+            report.cad_deviation.0 = memo.cad_deviation;
+            report.worker.current_inputs = Some(memo.key);
+            if report.status.pending {
+                report.status.pending = false;
+            }
+            info!("restored memoized reports for a previously audited scene");
+            return;
+        }
+    }
+
     if coils_dirty {
         report.clearance.0 = analysis_active.then(|| {
             // Same pair-audit rule as the swept-solid report: without it, a
@@ -545,8 +802,8 @@ fn recompute_reports(
         report.interference.0 = None;
         report.hardware.0 = None;
         report.cad_deviation.0 = None;
-        report.worker.pending_job_id = None;
-        report.worker.pending_task = None;
+        report.worker.current_inputs = None;
+        report.worker.abandon_pending();
         report.status.pending = false;
     }
 
@@ -555,28 +812,113 @@ fn recompute_reports(
     if shell_layout_dirty {
         report.interference.0 = None;
         report.hardware.0 = None;
-        report.worker.pending_job_id = None;
-        report.worker.pending_task = None;
+        report.worker.current_inputs = None;
+        report.worker.abandon_pending();
         report.status.pending = false;
     }
 
-    if !analysis_active || coils.0.is_empty() || !machine_meshes.ready() {
+    // The bundled boot scene resolves no inputs and schedules nothing.
+    let Some(inputs) = inputs else {
+        return;
+    };
+    if !can_schedule {
         return;
     }
 
-    let report_missing = report.interference.0.is_none()
-        || (!machine_meshes.cad_coils.is_empty() && report.cad_deviation.0.is_none());
-    if report_missing && report.worker.pending_job_id.is_none() {
-        let loaded_jsons = report.loaded_jsons.clone();
+    // Either invalidation just emptied `interference`, or it was never computed:
+    // these inputs have no report and no job running for them.
+    if (report_missing || coils_dirty || shell_layout_dirty)
+        && report.worker.pending_job_id.is_none()
+    {
         start_report_job(
-            &loaded_jsons,
+            &report.loaded_jsons,
             report.worker.as_mut(),
             report.status.as_mut(),
+            inputs,
             &coils,
-            &params,
             &machine_meshes,
         );
     }
+}
+
+/// Visible coils that draw on top of one another because two loaded designs trace
+/// the same centerline, grouped by the design pair they span and ordered by it.
+/// Empty unless two designs are visible; two coils of one design never count, as a
+/// design's own coils are distinct by construction. Display-side only — no report
+/// reads this and the viewer renders coincident packs unchanged (no depth bias, no
+/// pack suppression); it exists so `ui::sync_coincident_designs_warning` can say
+/// why one design is invisible behind another.
+#[derive(Resource, Debug, Default, PartialEq)]
+pub(crate) struct CoincidentVisibleDesigns(pub(crate) Vec<CoincidentDesignPair>);
+
+/// Two loaded designs and how many of their visible coils stack. `design_a <
+/// design_b`, so the pair reads the same whichever design's coils the scene lists
+/// first. `coil_count` counts coincident *pairs*, which is the number of coils
+/// hidden in the 1:1 case this reports in practice — two loads of one design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoincidentDesignPair {
+    pub(crate) design_a: LoadedDesignId,
+    pub(crate) design_b: LoadedDesignId,
+    pub(crate) coil_count: usize,
+}
+
+/// Keep [`CoincidentVisibleDesigns`] in step with the visible coil set. Reads the
+/// same `CoilsChanged` as `recompute_reports` — a `MessageReader` cursor is
+/// per-system, so both see every write — and leaves the resource unmarked when the
+/// verdict is unchanged, because a per-frame change here would rebuild the HUD
+/// every frame.
+fn flag_coincident_visible_designs(
+    mut coils_changed: MessageReader<CoilsChanged>,
+    coils: Res<Coils>,
+    mut coincident: ResMut<CoincidentVisibleDesigns>,
+) {
+    if coils_changed.read().count() == 0 {
+        return;
+    }
+    coincident.set_if_neq(CoincidentVisibleDesigns(coincident_design_pairs(&coils.0)));
+}
+
+/// The visible design pairs whose coils coincide, ascending by design id. Coils
+/// outside any loaded design (raw CSV loads) carry no design id and are skipped.
+/// Quadratic in the visible coils, but each coil's bounds are folded once and every
+/// pair that is not genuinely stacked stops at a single box-vs-box compare — see
+/// [`coincident_index_pairs`]; only stacked pairs pay the point-to-segment walk.
+fn coincident_design_pairs(coils: &CoilSet) -> Vec<CoincidentDesignPair> {
+    let of_designs: Vec<(LoadedDesignId, &Coil)> = coils
+        .iter()
+        .filter_map(|coil| Some((design_id_of_scene_coil(&coil.id)?, coil)))
+        .collect();
+
+    // One visible design (or none) can span no design pair, so skip the walk.
+    let mut ids = of_designs.iter().map(|(id, _)| *id);
+    let Some(first_id) = ids.next() else {
+        return Vec::new();
+    };
+    if !ids.any(|id| id != first_id) {
+        return Vec::new();
+    }
+
+    let coil_refs: Vec<&Coil> = of_designs.iter().map(|(_, coil)| *coil).collect();
+    let mut coils_per_pair: HashMap<(LoadedDesignId, LoadedDesignId), usize> = HashMap::new();
+    for (a, b) in coincident_index_pairs(&coil_refs, COINCIDENT_CENTERLINE_TOL_M) {
+        let (id_a, _) = of_designs[a];
+        let (id_b, _) = of_designs[b];
+        if id_a != id_b {
+            let pair = (id_a.min(id_b), id_a.max(id_b));
+            *coils_per_pair.entry(pair).or_default() += 1;
+        }
+    }
+
+    let mut pairs: Vec<CoincidentDesignPair> = coils_per_pair
+        .into_iter()
+        .map(|((design_a, design_b), coil_count)| CoincidentDesignPair {
+            design_a,
+            design_b,
+            coil_count,
+        })
+        .collect();
+    pairs.sort_unstable_by_key(|pair| (pair.design_a, pair.design_b));
+    pairs
 }
 
 /// Poll the async report worker and, only when a fresh result lands, write it into
@@ -592,14 +934,41 @@ fn drain_report_worker(report: &mut ReportCtx) {
     let Some(task) = &mut report.worker.pending_task else {
         return;
     };
-    let Some(result) = block_on(future::poll_once(task)) else {
+    let Some(finished) = block_on(future::poll_once(task)) else {
         return;
     };
     report.worker.pending_task = None;
+    // A superseded job stops early and yields nothing. Normally unobservable —
+    // whatever superseded it also replaced or dropped this handle — but the
+    // early-out has to be representable in the task's return type.
+    let Some(result) = finished else {
+        return;
+    };
 
     if report.worker.pending_job_id != Some(result.job_id) {
         info!("ignored stale swept-solid report job {}", result.job_id);
         return;
+    }
+
+    // Memoize the whole set — the analytic clearance included — before the parts
+    // are handed to the resources, so an alternating visibility loop restores
+    // instead of recomputing. An incomplete set is not kept and does not become
+    // `current_inputs`: both promise a FULL set of reports for their key.
+    let completed = report
+        .worker
+        .pending_inputs
+        .take()
+        .zip(report.clearance.0.clone())
+        .map(|(key, clearance)| MemoizedReports {
+            key,
+            clearance,
+            interference: result.interference.clone(),
+            hardware: result.hardware_contacts.clone(),
+            cad_deviation: result.cad_deviation.clone(),
+        });
+    report.worker.current_inputs = completed.as_ref().map(|entry| entry.key);
+    if let Some(entry) = completed {
+        report.worker.remember(entry);
     }
 
     report.interference.0 = Some(result.interference);
@@ -799,86 +1168,91 @@ fn coil_audit_cache_key(
     hasher.finish()
 }
 
-/// Build each coil's audited solid inside the report task. A cache hit skips
-/// the assembly constructor entirely — trimesh AND clash verdict are both pure
-/// in the key's inputs — so an incremental design drop really does rebuild
-/// only the new coils. On a miss the constructor runs once; a degraded
-/// assembly's own clash-check trimesh is reused directly (it IS the audited
-/// conductor), so the dominant build never happens twice. The clash warning
-/// here fires once per degraded coil per JOB (the display's fires per
-/// rebuild); the verdict itself also reaches every consumer through
-/// `InterferenceReport::degraded`.
+/// Whether `job_id`'s result is still wanted. `live_job_id` names the newest
+/// scheduled job (or, after an abandon, an id no job holds), so any other job is
+/// producing a result nobody will read. The report task must ask this itself:
+/// dropping its `Task` cannot stop the body, whose future has no await points.
+fn superseded(live_job_id: &AtomicU64, job_id: u64) -> bool {
+    live_job_id.load(Ordering::Acquire) != job_id
+}
+
+/// Build each coil's audited solid inside the report task, or `None` once the job
+/// is [`superseded`] — checked per coil, since this is where a job spends most of
+/// its time. A cache hit skips the assembly constructor entirely — trimesh AND
+/// clash verdict are both pure in the key's inputs — so an incremental design drop
+/// really does rebuild only the new coils. On a miss the constructor runs once; a
+/// degraded assembly's own clash-check trimesh is reused directly (it IS the
+/// audited conductor), so the dominant build never happens twice. The clash warning
+/// here fires once per degraded coil per JOB (the display's fires per rebuild); the
+/// verdict itself also reaches every consumer through `InterferenceReport::degraded`.
 fn build_audit_coils(
     cache: &Mutex<HashMap<u64, CachedAudit>>,
-    generation: &AtomicU64,
+    live_job_id: &AtomicU64,
     job_id: u64,
     coils: &CoilSet,
     coil_params: &[hbt_clearance_core::Params],
     keys: Vec<CoilAuditKey>,
-) -> Vec<AuditCoil> {
-    let mut used: Vec<u64> = Vec::with_capacity(keys.len());
-    let audit_coils = coils
-        .iter()
-        .zip(coil_params)
-        .zip(keys)
-        .map(|((coil, params), key)| {
-            let cache_key = coil_audit_cache_key(coil, params);
-            used.push(cache_key);
-            let cached = cache.lock().unwrap().get(&cache_key).cloned();
-            let mut entry = cached.unwrap_or_else(|| {
-                let entry = build_cached_audit(coil, params);
-                cache.lock().unwrap().insert(cache_key, entry.clone());
-                entry
-            });
-            if !entry.clashing.is_empty() {
-                warn!(
-                    "audit {}: accessories replayed into the conductor {:?} (name, \
-                     penetrating vertices); this coil is audited conductor-only — its \
-                     hardware and coil-coil gaps exclude clamp bodies that stand \
-                     ~31-36 mm proud on the generating design",
-                    coil.id, entry.clashing
-                );
+) -> Option<Vec<AuditCoil>> {
+    let mut used: HashSet<u64> = HashSet::with_capacity(keys.len());
+    let mut audit_coils: Vec<AuditCoil> = Vec::with_capacity(keys.len());
+    for ((coil, params), key) in coils.iter().zip(coil_params).zip(keys) {
+        if superseded(live_job_id, job_id) {
+            return None;
+        }
+        let cache_key = coil_audit_cache_key(coil, params);
+        used.insert(cache_key);
+        let cached = cache.lock().unwrap().get(&cache_key).cloned();
+        let mut entry = cached.unwrap_or_else(|| {
+            let entry = build_cached_audit(coil, params);
+            cache.lock().unwrap().insert(cache_key, entry.clone());
+            entry
+        });
+        if !entry.clashing.is_empty() {
+            warn!(
+                "audit {}: accessories replayed into the conductor {:?} (name, \
+                 penetrating vertices); this coil is audited conductor-only — its \
+                 hardware and coil-coil gaps exclude clamp bodies that stand \
+                 ~31-36 mm proud on the generating design",
+                coil.id, entry.clashing
+            );
+        }
+        let trimesh = entry.trimesh.take().unwrap_or_else(|| {
+            // Verdict was cached by the display without a trimesh (the
+            // parametric/fused cases build none for free): build it here,
+            // off the main thread, and backfill so the next job hits.
+            let built = Arc::new(
+                oriented_coil_trimesh(&hbt_clearance_core::coil_assembly_mesh_with_verdict(
+                    coil,
+                    params,
+                    &entry.clashing,
+                ))
+                .unwrap_or_else(|e| panic!("coil envelope TriMesh for coil {}: {e:?}", coil.id)),
+            );
+            if let Some(stored) = cache.lock().unwrap().get_mut(&cache_key) {
+                stored.trimesh = Some(Arc::clone(&built));
             }
-            let trimesh = entry.trimesh.take().unwrap_or_else(|| {
-                // Verdict was cached by the display without a trimesh (the
-                // parametric/fused cases build none for free): build it here,
-                // off the main thread, and backfill so the next job hits.
-                let built = Arc::new(
-                    oriented_coil_trimesh(&hbt_clearance_core::coil_assembly_mesh_with_verdict(
-                        coil,
-                        params,
-                        &entry.clashing,
-                    ))
-                    .unwrap_or_else(|e| {
-                        panic!("coil envelope TriMesh for coil {}: {e:?}", coil.id)
-                    }),
-                );
-                if let Some(stored) = cache.lock().unwrap().get_mut(&cache_key) {
-                    stored.trimesh = Some(Arc::clone(&built));
-                }
-                built
-            });
-            AuditCoil {
-                id: coil.id.clone(),
-                trimesh,
-                key,
-                clashing_accessories: entry.clashing,
-            }
-        })
-        .collect();
+            built
+        });
+        audit_coils.push(AuditCoil {
+            id: coil.id.clone(),
+            trimesh,
+            key,
+            clashing_accessories: entry.clashing,
+        });
+    }
     // Prune only if no newer job has started: a superseded job's body can
     // still be running here (its future has no await points to cancel at), and
     // its `used` set must not evict the newer job's freshly built entries. The
-    // generation is read under the cache lock, so any newer job's inserts
-    // (which happen only after it stored a newer generation) cannot interleave
-    // with a stale prune.
+    // live job id is read under the cache lock, so any newer job's inserts
+    // (which happen only after it published its own id) cannot interleave with
+    // a stale prune.
     {
         let mut guard = cache.lock().unwrap();
-        if generation.load(Ordering::Acquire) == job_id {
+        if !superseded(live_job_id, job_id) {
             guard.retain(|key, _| used.contains(key));
         }
     }
-    audit_coils
+    Some(audit_coils)
 }
 
 /// The cache-miss path: run the assembly constructor once and package its
@@ -920,8 +1294,8 @@ fn start_report_job(
     loaded_jsons: &LoadedJsonDesigns,
     report_worker: &mut ReportComputeWorker,
     report_status: &mut ReportComputeStatus,
+    inputs: ReportInputs,
     coils: &Coils,
-    params: &AppParams,
     machine_meshes: &MachineMeshes,
 ) {
     let Some(shapes) = machine_meshes.shapes.clone() else {
@@ -931,18 +1305,23 @@ fn start_report_job(
     let job_id = report_worker.next_job_id;
     report_worker.next_job_id += 1;
     report_worker.pending_job_id = Some(job_id);
+    report_worker.pending_inputs = Some(inputs.key);
     report_status.pending = true;
 
-    // Each coil is swept at ITS OWN design's section. One `AppParams` names a single
-    // design's contract, so sweeping a multi-design scene through it reported every
-    // coil at the most-recently-loaded design's metal. Only the cheap per-coil
-    // params resolution happens here; the assembly sweeps, clash checks, and
-    // ORIENTED trimesh builds all run inside the task, off the main thread.
-    let coil_params = loaded_jsons.coil_design_params(&coils.0, &params.0);
-    let audit_keys = LoadedJsonDesigns::coil_audit_keys(&coils.0);
+    // Each coil is swept at ITS OWN design's section (resolved with the input key,
+    // so the job runs on exactly the inputs that key describes). One `AppParams`
+    // names a single design's contract, so sweeping a multi-design scene through it
+    // reported every coil at the most-recently-loaded design's metal. The assembly
+    // sweeps, clash checks, and ORIENTED trimesh builds all run inside the task,
+    // off the main thread.
+    let ReportInputs {
+        coil_params,
+        audit_keys,
+        key: _,
+    } = inputs;
     let trimesh_cache = report_worker.trimesh_cache.clone();
-    let cache_generation = Arc::clone(&report_worker.cache_generation);
-    cache_generation.store(job_id, Ordering::Release);
+    let live_job_id = Arc::clone(&report_worker.live_job_id);
+    live_job_id.store(job_id, Ordering::Release);
     let coils = coils.0.clone();
     let sections_disagree = loaded_jsons.visible_sections_disagree();
     let cad_coils = machine_meshes.cad_coils.clone();
@@ -952,27 +1331,39 @@ fn start_report_job(
         let started_at = Instant::now();
         let audit_coils = build_audit_coils(
             &trimesh_cache.0,
-            &cache_generation,
+            &live_job_id,
             job_id,
             &coils,
             &coil_params,
             audit_keys,
-        );
+        )?;
+        // The two dominant stages are the per-coil audit builds above and the
+        // swept report below; a job superseded between them is producing a
+        // result nobody will read.
+        if superseded(&live_job_id, job_id) {
+            return None;
+        }
         let report = shapes.machine_report_with_audit_coils(&audit_coils, HARDWARE_NEAR_MISS_MM);
         let coil_pair_summary = summarize_coil_pair_contacts(&coils, &report.interference);
+        if superseded(&live_job_id, job_id) {
+            return None;
+        }
+        // Never a partial result: a `None` deviation means "no CAD surfaces", and a
+        // result claiming that while surfaces exist would leave the report missing
+        // with nothing scheduled to supply it.
         let cad_deviation = if cad_coils.is_empty() {
             None
         } else {
             Some(cad_surface_deviation(&coils, &cad_coils))
         };
-        ReportComputeResult {
+        Some(ReportComputeResult {
             job_id,
             elapsed: started_at.elapsed(),
             interference: report.interference,
             coil_pair_summary,
             cad_deviation,
             hardware_contacts: Some(report.hardware),
-        }
+        })
     }));
 
     if sections_disagree {
@@ -1612,7 +2003,7 @@ mod tests {
     #[test]
     fn audit_coil_cache_reuses_and_prunes() {
         let cache = Arc::new(Mutex::new(HashMap::new()));
-        let generation = AtomicU64::new(1);
+        let live_job_id = AtomicU64::new(1);
         let params = vec![
             hbt_clearance_core::Params::default(),
             hbt_clearance_core::Params::default(),
@@ -1624,28 +2015,30 @@ mod tests {
         ]);
         let first = build_audit_coils(
             &cache,
-            &generation,
+            &live_job_id,
             1,
             &first_set,
             &params,
             vec![banana_key(); 2],
-        );
+        )
+        .expect("the live job builds its coils");
         assert_eq!(cache.lock().unwrap().len(), 2);
 
         // Second job: coil `a` unchanged, coil `b` replaced by `c` elsewhere.
-        generation.store(2, super::Ordering::Release);
+        live_job_id.store(2, super::Ordering::Release);
         let second_set = hbt_clearance_core::CoilSet::from_coils(vec![
             square_coil("a", 0.0),
             square_coil("c", 9.0),
         ]);
         let second = build_audit_coils(
             &cache,
-            &generation,
+            &live_job_id,
             2,
             &second_set,
             &params,
             vec![banana_key(); 2],
-        );
+        )
+        .expect("the live job builds its coils");
         assert!(
             Arc::ptr_eq(&first[0].trimesh, &second[0].trimesh),
             "the unchanged coil must reuse the cached audit, not rebuild it"
@@ -1662,43 +2055,47 @@ mod tests {
     }
 
     /// A superseded job's body can still be running after its `Task` handle is
-    /// dropped (no await points to cancel at). Its prune must NOT evict the
-    /// entries a newer job just built — that would silently defeat the cache
-    /// on exactly the rapid-edit sequences it exists for.
+    /// dropped (no await points to cancel at), so it has to stop itself: it must
+    /// build nothing (the work is wasted — nobody will read its result) and it
+    /// must not prune, which would evict the entries the newer job just built and
+    /// silently defeat the cache on exactly the rapid-edit sequences it exists for.
     #[test]
-    fn a_stale_job_does_not_prune_the_newer_jobs_cache() {
+    fn a_superseded_job_builds_nothing_and_spares_the_newer_cache() {
         let cache = Arc::new(Mutex::new(HashMap::new()));
-        let generation = AtomicU64::new(2);
+        let live_job_id = AtomicU64::new(2);
         let params = vec![hbt_clearance_core::Params::default()];
 
         // Newer job (id 2) populates the cache.
         let newer_set = hbt_clearance_core::CoilSet::from_coils(vec![square_coil("n", 3.0)]);
-        let _newer = build_audit_coils(
+        let newer = build_audit_coils(
             &cache,
-            &generation,
+            &live_job_id,
             2,
             &newer_set,
             &params,
             vec![banana_key()],
         );
+        assert!(newer.is_some(), "the live job builds its coils");
         assert_eq!(cache.lock().unwrap().len(), 1);
 
-        // Stale job (id 1) finishes afterwards with a disjoint coil set. Its
-        // prune is skipped, so the newer job's entry survives (2 entries: the
-        // stale job still inserted its own, which the NEXT job will prune).
+        // Stale job (id 1) runs afterwards with a disjoint coil set.
         let stale_set = hbt_clearance_core::CoilSet::from_coils(vec![square_coil("s", 7.0)]);
-        let _stale = build_audit_coils(
+        let stale = build_audit_coils(
             &cache,
-            &generation,
+            &live_job_id,
             1,
             &stale_set,
             &params,
             vec![banana_key()],
         );
+        assert!(
+            stale.is_none(),
+            "a superseded job must abandon its build, not finish it"
+        );
         assert_eq!(
             cache.lock().unwrap().len(),
-            2,
-            "stale job must not evict the newer job's entries"
+            1,
+            "the superseded job neither cached its own coil nor evicted the live job's"
         );
     }
 
@@ -2361,6 +2758,280 @@ mod tests {
         );
     }
 
+    /// A three-point banana coil at `x`, far from the vessel/shell targets of
+    /// [`report_pipeline_machine`]. Two different `x` values are two different
+    /// scenes for the report pipeline.
+    fn memo_coils(x: f64) -> CoilSet {
+        CoilSet::from_coils(vec![Coil {
+            id: "banana_001".to_string(),
+            points: vec![[x, 0.5, 0.0], [x + 0.05, 0.5, 0.0], [x + 0.1, 0.5, 0.0]],
+            frames: None,
+            section: None,
+        }])
+    }
+
+    /// Ready machine shapes (the required vessel/shells targets, both far from the
+    /// coils) plus one CAD overlay surface, so the report pipeline runs its full
+    /// set: interference, hardware contacts and CAD deviation.
+    fn report_pipeline_machine() -> MachineMeshes {
+        MachineMeshes {
+            shapes: Some(Arc::new(
+                MachineShapes::build(&[
+                    HardwareTarget::new("vessel", "Vacuum vessel", cube_mesh([5.0, 5.0, 5.0], 1.0)),
+                    HardwareTarget::new(
+                        "shells",
+                        "Conducting shells",
+                        cube_mesh([-5.0, -5.0, -5.0], 1.0),
+                    ),
+                ])
+                .expect("test machine shapes build"),
+            )),
+            cad_coils: vec![("banana_coil_1".to_string(), cube_mesh([0.0, 0.0, 0.0], 1.0))],
+            ..default()
+        }
+    }
+
+    /// The report pipeline as the running app wires it: a real loaded design, ready
+    /// machine meshes, and `recompute_reports` in PreUpdate.
+    fn report_pipeline_app(coils: CoilSet, thread_name: &str) -> App {
+        AsyncComputeTaskPool::get_or_init(|| {
+            TaskPoolBuilder::default()
+                .num_threads(2)
+                .thread_name(thread_name.to_string())
+                .build()
+        });
+        let mut app = App::new();
+        app.add_message::<CoilsChanged>()
+            .init_resource::<ReportComputeWorker>()
+            .init_resource::<ShellLayout>()
+            .insert_resource(AppParams(Params::default()))
+            .insert_resource(LoadedJsonDesigns::default())
+            .insert_resource(Coils(coils))
+            .insert_resource(Clearance::default())
+            .insert_resource(Interference::default())
+            .insert_resource(HardwareContacts::default())
+            .insert_resource(CadDeviation::default())
+            .insert_resource(ReportComputeStatus::default())
+            .insert_resource(LoadedDesignInfo::csv("test_design", 1))
+            .insert_resource(report_pipeline_machine())
+            .add_systems(PreUpdate, recompute_reports);
+        app
+    }
+
+    /// Drive frames until the scheduled swept-solid job has landed.
+    fn run_until_report_lands(app: &mut App) {
+        for _ in 0..200 {
+            app.update();
+            if !app.world().resource::<ReportComputeStatus>().pending {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("swept-solid report job never landed");
+    }
+
+    fn scheduled_jobs(app: &App) -> u64 {
+        app.world().resource::<ReportComputeWorker>().next_job_id
+    }
+
+    /// The input key must separate every input the reports are a function of.
+    /// Under-hashing is the dangerous direction — it shows a stale verdict — so
+    /// this pins the non-obvious members too: a `Params` field the report's math
+    /// does not read today, the shell layout the hardware shapes were built at,
+    /// and the CAD overlay surfaces.
+    #[test]
+    fn report_input_key_separates_every_scene_input() {
+        let designs = LoadedJsonDesigns::default();
+        let params = Params::default();
+        let machine = report_pipeline_machine();
+        let coils = memo_coils(0.5);
+        let key = |coils: &CoilSet, params: &Params, machine: &MachineMeshes| {
+            ReportInputs::resolve(&designs, coils, params, machine).key
+        };
+
+        let base = key(&coils, &params, &machine);
+        assert_eq!(
+            base,
+            key(&memo_coils(0.5), &params, &machine),
+            "an identically rebuilt scene must key identically, or nothing is ever reused"
+        );
+        assert_ne!(
+            base,
+            key(&memo_coils(0.6), &params, &machine),
+            "moved coils are a different report"
+        );
+        assert_ne!(
+            base,
+            key(
+                &coils,
+                &Params {
+                    cc_surface_limit_mm: params.cc_surface_limit_mm + 1.0,
+                    ..params.clone()
+                },
+                &machine
+            ),
+            "every Params field keys, including ones today's report math ignores"
+        );
+
+        let mut moved_shells = machine.clone();
+        moved_shells.applied_shell_layout = Some(ShellLayout::Outboard10MmAt45Degrees);
+        assert_ne!(
+            base,
+            key(&coils, &params, &moved_shells),
+            "the shell layout the contact shapes were built at is an input"
+        );
+
+        let mut no_cad = machine.clone();
+        no_cad.cad_coils.clear();
+        assert_ne!(
+            base,
+            key(&coils, &params, &no_cad),
+            "the CAD overlay surfaces are an input"
+        );
+    }
+
+    /// A `CoilsChanged` that rebuilds byte-identical coils — the per-design
+    /// visibility round trip — must not re-run the ~0.6 s audit, and must leave the
+    /// reports on hand untouched: re-marking `HardwareContacts` changed rebuilds
+    /// every loaded-design UI row. Before the input key, this scheduled a second
+    /// job and nulled all four report resources on the way.
+    #[test]
+    fn unchanged_inputs_neither_reschedule_nor_disturb_the_reports() {
+        #[derive(Resource, Default)]
+        struct SawHardwareChange(bool);
+
+        fn watch_hardware(hardware: Res<HardwareContacts>, mut seen: ResMut<SawHardwareChange>) {
+            seen.0 = hardware.is_changed();
+        }
+
+        let mut app = report_pipeline_app(memo_coils(0.5), "scene-test-memo-unchanged");
+        app.init_resource::<SawHardwareChange>()
+            .add_systems(Update, watch_hardware);
+
+        app.world_mut().write_message(CoilsChanged);
+        run_until_report_lands(&mut app);
+        assert_eq!(scheduled_jobs(&app), 1, "the new scene is audited once");
+        let audited = app.world().resource::<Interference>().0.clone();
+        assert!(audited.is_some(), "the first audit must land");
+
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+
+        assert_eq!(
+            scheduled_jobs(&app),
+            1,
+            "unchanged inputs must not schedule a second swept-solid job"
+        );
+        assert_eq!(
+            app.world().resource::<Interference>().0,
+            audited,
+            "the report on hand must survive an unchanged rebuild"
+        );
+        assert!(
+            app.world().resource::<Clearance>().0.is_some(),
+            "the analytic clearance must survive an unchanged rebuild"
+        );
+        assert!(
+            !app.world().resource::<ReportComputeStatus>().pending,
+            "nothing is pending: no job was scheduled"
+        );
+        assert!(
+            !app.world().resource::<SawHardwareChange>().0,
+            "HardwareContacts must not be re-marked changed for unchanged inputs"
+        );
+    }
+
+    /// The working loop alternates two designs' visibility, so the input key
+    /// alternates A, B, A, B. Each distinct scene is audited exactly once; every
+    /// repeat is restored from the memo in the same frame. Before the memo, all
+    /// four changes scheduled a job.
+    #[test]
+    fn alternating_scenes_restore_memoized_reports() {
+        let (a, b) = (memo_coils(0.5), memo_coils(0.8));
+        let mut app = report_pipeline_app(a.clone(), "scene-test-memo-alternating");
+
+        app.world_mut().write_message(CoilsChanged);
+        run_until_report_lands(&mut app);
+        let report_a = app.world().resource::<Interference>().0.clone();
+        assert_eq!(scheduled_jobs(&app), 1);
+
+        app.world_mut().insert_resource(Coils(b.clone()));
+        app.world_mut().write_message(CoilsChanged);
+        run_until_report_lands(&mut app);
+        let report_b = app.world().resource::<Interference>().0.clone();
+        assert_eq!(
+            scheduled_jobs(&app),
+            2,
+            "a different scene is a different report and must be audited"
+        );
+        assert_ne!(report_a, report_b, "the two scenes must differ measurably");
+
+        app.world_mut().insert_resource(Coils(a));
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+        assert_eq!(
+            scheduled_jobs(&app),
+            2,
+            "returning to an audited scene must not schedule a job"
+        );
+        assert_eq!(
+            app.world().resource::<Interference>().0,
+            report_a,
+            "scene A's report must be restored, in the same frame"
+        );
+        assert!(app.world().resource::<Clearance>().0.is_some());
+        assert!(app.world().resource::<HardwareContacts>().0.is_some());
+        assert!(app.world().resource::<CadDeviation>().0.is_some());
+
+        app.world_mut().insert_resource(Coils(b));
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+        assert_eq!(scheduled_jobs(&app), 2, "and back again, still no new job");
+        assert_eq!(app.world().resource::<Interference>().0, report_b);
+    }
+
+    /// A `CoilsChanged` that resolves to the inputs a job is ALREADY running for
+    /// must leave that job alone. The old code cancelled the pending job and
+    /// scheduled an identical one — the orphan then ran to completion anyway,
+    /// because its future has no await point to cancel at.
+    ///
+    /// Seeded rather than raced: the worker is put in the in-flight state for
+    /// exactly these inputs, with no task to poll, so the assertion is about the
+    /// scheduling rule and not about how fast a background job finishes.
+    #[test]
+    fn a_pending_job_is_not_duplicated_for_unchanged_inputs() {
+        let coils = memo_coils(0.5);
+        let machine = report_pipeline_machine();
+        let inputs = ReportInputs::resolve(
+            &LoadedJsonDesigns::default(),
+            &coils,
+            &Params::default(),
+            &machine,
+        );
+
+        let mut app = report_pipeline_app(coils, "scene-test-memo-pending");
+        app.insert_resource(ReportComputeWorker {
+            next_job_id: 1,
+            pending_job_id: Some(0),
+            pending_inputs: Some(inputs.key),
+            ..default()
+        });
+
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+
+        let worker = app.world().resource::<ReportComputeWorker>();
+        assert_eq!(
+            worker.next_job_id, 1,
+            "the in-flight job already answers these inputs; a second is pure waste"
+        );
+        assert_eq!(
+            worker.pending_job_id,
+            Some(0),
+            "the in-flight job must not be abandoned and re-scheduled"
+        );
+    }
+
     /// `recompute_reports` must be idempotent on a steady-state frame: with no
     /// pending task and no `CoilsChanged`, it must not mark the report resources
     /// changed. A false per-frame change on `HardwareContacts` makes
@@ -2681,5 +3352,160 @@ mod tests {
             6, 3, 0, 4, 3, 4, 7,
         ];
         geom::Mesh { positions, indices }
+    }
+
+    /// A closed 128-point circular centerline of radius 0.5 m in the z = 0 plane,
+    /// centred `offset_m` along x, carrying the scene-unique id a loaded design's
+    /// coil reaches [`Coils`] under. Two of these at one offset trace one curve to
+    /// well inside [`COINCIDENT_CENTERLINE_TOL_M`] (the 128-chord sagitta is 0.15 mm).
+    fn design_coil(design_id: LoadedDesignId, local_id: &str, offset_m: f64) -> Coil {
+        let points = (0..128)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * f64::from(i) / 128.0;
+                [offset_m + 0.5 * angle.cos(), 0.5 * angle.sin(), 0.0]
+            })
+            .collect();
+        Coil::new(crate::state::scene_coil_id(design_id, local_id), points)
+    }
+
+    /// A bare `App` holding just what `flag_coincident_visible_designs` reads and
+    /// writes, with `Coils` set to `coils` and no `CoilsChanged` written yet.
+    fn coincidence_test_app(coils: Vec<Coil>) -> App {
+        let mut app = App::new();
+        app.add_message::<CoilsChanged>()
+            .init_resource::<CoincidentVisibleDesigns>()
+            .insert_resource(Coils(CoilSet::from_coils(coils)))
+            .add_systems(PreUpdate, flag_coincident_visible_designs);
+        app
+    }
+
+    fn coincident_pairs(app: &App) -> &[CoincidentDesignPair] {
+        &app.world().resource::<CoincidentVisibleDesigns>().0
+    }
+
+    #[test]
+    fn two_visible_designs_tracing_one_curve_report_one_group_of_every_stacked_coil() {
+        let mut app = coincidence_test_app(vec![
+            design_coil(0, "banana_001", 0.0),
+            design_coil(0, "banana_002", 3.0),
+            design_coil(1, "banana_001", 0.0),
+            design_coil(1, "banana_002", 3.0),
+        ]);
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+
+        assert_eq!(
+            coincident_pairs(&app),
+            [CoincidentDesignPair {
+                design_a: 0,
+                design_b: 1,
+                coil_count: 2,
+            }],
+            "both stacked coils belong to the one design pair that spans them"
+        );
+    }
+
+    #[test]
+    fn a_designs_own_duplicate_coils_are_never_reported() {
+        // Coincidence is a "which design is hiding behind which" question. Two coils
+        // of ONE design at one place are that design's own geometry — reporting them
+        // would tell the user to Solo a design against itself. The far second design
+        // keeps this past the "fewer than two designs" early-out, so the
+        // within-design rule itself is what has to reject the stacked pair.
+        let mut app = coincidence_test_app(vec![
+            design_coil(0, "banana_001", 0.0),
+            design_coil(0, "banana_002", 0.0),
+            design_coil(1, "banana_001", 10.0),
+        ]);
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+
+        assert!(
+            coincident_pairs(&app).is_empty(),
+            "a coil stacked on its own design's sibling spans no design pair"
+        );
+    }
+
+    #[test]
+    fn a_single_visible_design_reports_nothing() {
+        let mut app = coincidence_test_app(vec![
+            design_coil(0, "banana_001", 0.0),
+            design_coil(0, "banana_002", 0.0),
+        ]);
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+
+        assert!(
+            coincident_pairs(&app).is_empty(),
+            "one visible design can never span a design pair"
+        );
+    }
+
+    #[test]
+    fn designs_whose_coils_stand_apart_report_nothing() {
+        let mut app = coincidence_test_app(vec![
+            design_coil(0, "banana_001", 0.0),
+            design_coil(1, "banana_001", 2.0 * COINCIDENT_CENTERLINE_TOL_M),
+            design_coil(2, "banana_001", 10.0),
+        ]);
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+
+        assert!(
+            coincident_pairs(&app).is_empty(),
+            "a 13.1 mm offset and a 10 m offset are both separations, not overlaps"
+        );
+    }
+
+    #[test]
+    fn hiding_one_of_two_stacked_designs_clears_the_report() {
+        let stacked = vec![
+            design_coil(0, "banana_001", 0.0),
+            design_coil(1, "banana_001", 0.0),
+        ];
+        let mut app = coincidence_test_app(stacked.clone());
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+        assert_eq!(coincident_pairs(&app).len(), 1, "both designs visible");
+
+        // Hiding a design rebuilds `Coils` from the visible subset and writes
+        // `CoilsChanged`; the report must follow it down, not latch.
+        app.world_mut()
+            .insert_resource(Coils(CoilSet::from_coils(stacked[..1].to_vec())));
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+
+        assert!(
+            coincident_pairs(&app).is_empty(),
+            "hiding one design leaves nothing for the other to hide behind"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_visible_coil_set_leaves_the_report_unmarked() {
+        // The HUD warning rebuilds on `is_changed()`; a verdict recomputed to the
+        // same value must not mark the resource, or every `CoilsChanged` (each
+        // visibility click, each design load) would rebuild the banner for nothing.
+        let mut app = coincidence_test_app(vec![
+            design_coil(0, "banana_001", 0.0),
+            design_coil(1, "banana_001", 0.0),
+        ]);
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+
+        let first_tick = app
+            .world()
+            .resource_ref::<CoincidentVisibleDesigns>()
+            .last_changed();
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+
+        assert_eq!(
+            app.world()
+                .resource_ref::<CoincidentVisibleDesigns>()
+                .last_changed(),
+            first_tick,
+            "recomputing the same verdict must leave CoincidentVisibleDesigns unmarked"
+        );
     }
 }
