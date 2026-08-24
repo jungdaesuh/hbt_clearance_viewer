@@ -11,7 +11,10 @@
 //!
 //! Meshes are built for every LOADED coil, not just the shown ones, and
 //! [`rebuild_coils`] keeps the ones whose inputs have not moved: showing or hiding a
-//! design is a `Visibility` flip in [`apply_view`], never a re-mesh. What is *drawn*
+//! design is a `Visibility` flip in [`apply_view`], never a re-mesh. The sweeps that
+//! do run are handed to the async pool ([`CoilBuildQueue`]) and committed by a later
+//! frame, so a newly loaded design fills in while the window keeps drawing rather
+//! than freezing it. What is *drawn*
 //! is therefore the intersection of three independent rules — the owning design is
 //! shown, the geometry kind is active in the current view, and hit-isolation (if
 //! engaged) admits the coil — all resolved in one place by [`coil_visible`].
@@ -23,7 +26,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::ecs::system::SystemParam;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use bevy::tasks::ComputeTaskPool;
+use bevy::tasks::{block_on, AsyncComputeTaskPool, Task};
 
 use hbt_clearance_core::geom;
 use hbt_clearance_core::{
@@ -44,6 +47,7 @@ use crate::state::{
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Spawns the coil tubes + frames under `MachineRoot`, keeps their visibility and
 /// colour in sync with `ViewMode`/`ColorMode`, and draws the active pair callout.
@@ -52,6 +56,7 @@ pub struct CoilsPlugin;
 impl Plugin for CoilsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PartingSeams>();
+        app.init_resource::<CoilBuildQueue>();
         app.add_systems(
             Update,
             (
@@ -118,9 +123,19 @@ const HIT_MARKER_LIFT_M: f32 = 0.045;
 // the rebuild frame, so they always run against the real entities. This is also
 // why the systems are unordered: rebuild and apply never need to run together.
 
-/// Rebuild on the first frame the coils exist and whenever they change.
-fn needs_rebuild(coils: Res<Coils>, mut changed: MessageReader<CoilsChanged>) -> bool {
-    coils.is_added() || changed.read().count() > 0
+/// Rebuild on the first frame the coils exist, whenever they change, and on every
+/// frame a display build is still in flight — [`rebuild_coils`] both enqueues and
+/// drains the build queue, so it has to keep being ticked until that queue settles.
+fn needs_rebuild(
+    coils: Res<Coils>,
+    mut changed: MessageReader<CoilsChanged>,
+    queue: Res<CoilBuildQueue>,
+) -> bool {
+    // Read the messages unconditionally. `||` short-circuits, so putting the queue
+    // test first would leave changes unread while a build runs and then fire a
+    // redundant pass for them once it drains.
+    let inputs_moved = coils.is_added() || changed.read().count() > 0;
+    inputs_moved || !queue.is_idle()
 }
 
 /// `apply_view` runs when the view mode changes, a design is shown/hidden/removed,
@@ -278,6 +293,160 @@ fn split_sharp_edges(
 
 // --- rebuild ---------------------------------------------------------------
 
+/// One coil's display build, running on the async pool.
+struct PendingCoilBuild {
+    /// The inputs this task is building from. Its result is committed only while
+    /// [`LoadedJsonDesigns::display_coils`] still asks for exactly these, so a build
+    /// the scene has already moved past is dropped instead of drawn.
+    /// Shared with the running task rather than cloned for each, so enqueuing a
+    /// coil copies its centerline once.
+    inputs: Arc<CoilDisplayInputs>,
+    task: Task<CoilGeometry>,
+}
+
+/// The per-coil display builds currently in flight.
+///
+/// Keyed by coil id, so a coil has at most one build outstanding by construction. A
+/// coil whose inputs move mid-build is left to finish, its result then discarded and
+/// the coil re-enqueued at what it now is. Cancelling instead would not actually
+/// save the work: `build_coil_geometry` has no await points, so a task that has
+/// started runs to completion whether or not its `Task` handle still exists —
+/// dropping the handle would only lose the ability to observe that it has.
+#[derive(Resource, Default)]
+pub(crate) struct CoilBuildQueue(HashMap<String, PendingCoilBuild>);
+
+impl CoilBuildQueue {
+    /// No display build is outstanding, so the spawned coil entities are the whole
+    /// scene rather than a prefix of it.
+    ///
+    /// Read by the camera's one-shot fit ([`crate::camera`]) and the headless
+    /// screenshot ([`crate::build_app`]), both of which would otherwise frame or
+    /// capture a half-built machine now that coils arrive over several frames.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// How many coils are mid-build. Only this module's tests need the count;
+    /// everything in the app asks the yes/no question [`Self::is_idle`] answers.
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> usize {
+        self.0.len()
+    }
+
+    /// A queue holding one build that never finishes, so a test of something that
+    /// gates on [`Self::is_idle`] can hold the display mid-build without running —
+    /// or having to out-wait — a real sweep. The task is cancelled when the queue
+    /// is dropped at the end of the test.
+    #[cfg(test)]
+    pub(crate) fn stuck_for_test() -> Self {
+        init_display_build_pool();
+        let mut queue = Self::default();
+        queue.0.insert(
+            "test:building".to_string(),
+            PendingCoilBuild {
+                inputs: Arc::new(CoilDisplayInputs {
+                    coil: Coil::new(
+                        "test:building".to_string(),
+                        vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                    ),
+                    params: Params::default(),
+                }),
+                task: AsyncComputeTaskPool::get().spawn(std::future::pending::<CoilGeometry>()),
+            },
+        );
+        queue
+    }
+}
+
+/// Initialise the pool [`rebuild_coils`] builds on. The real app gets it from
+/// Bevy's `TaskPoolPlugin`; a test `App` has no plugins, so it has to be created
+/// here or `AsyncComputeTaskPool::get()` panics. Global and idempotent.
+#[cfg(test)]
+pub(crate) fn init_display_build_pool() {
+    AsyncComputeTaskPool::get_or_init(|| {
+        bevy::tasks::TaskPoolBuilder::default()
+            .num_threads(2)
+            .thread_name("coil-display-test".to_string())
+            .build()
+    });
+}
+
+/// Step `app` until the coil display has settled: nothing left to trigger a
+/// rebuild, no build in flight, and the `Added<CoilTag>` passes that follow the last
+/// commit have run.
+///
+/// The display is asynchronous, so a fixed number of `update()` calls no longer says
+/// anything about whether the meshes a test is about to assert on exist. Nor is an
+/// empty build queue on its own enough: a caller that has just dropped a file has
+/// not reached the enqueue yet — the drop handler ingests on one frame and
+/// `rebuild_coils` enqueues on the next — so a helper watching only the queue can
+/// count its idle frames through that gap and return having done nothing at all.
+///
+/// So it waits on BOTH halves of the trigger: an outstanding `CoilsChanged` (work
+/// announced but not yet started) and a non-empty queue (work started but not yet
+/// finished). Only when neither has been true for [`IDLE_FRAMES`] consecutive frames
+/// is the display actually quiet. Three frames because a commit reaches `apply_view`
+/// through the FOLLOWING frame's `Added<CoilTag>`; two is the true minimum and the
+/// third is deliberate slack.
+///
+/// Returns whether the pipeline was ever seen with work outstanding. A caller whose
+/// change MUST re-mesh something should go through
+/// [`settle_display_expecting_build`] instead of discarding that: waiting on a
+/// trigger can only observe work that has been ANNOUNCED, so if some future change
+/// makes design ingest span frames the way the sweep now does, this would settle
+/// through the gap and every assertion after it would pass vacuously.
+#[cfg(test)]
+pub(crate) fn settle_display(app: &mut App) -> bool {
+    /// A headless `update()` costs microseconds while even the small 64-point
+    /// measured-section fixture sweeps in ~17.6 ms (instrumented), so the wait has to
+    /// be on the clock: a frame budget spins through hundreds of updates before the
+    /// first build could possibly land. Bounded only so a regression that stops the
+    /// queue draining fails by name instead of hanging the suite; a settling app
+    /// never approaches it.
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    const IDLE_FRAMES: usize = 3;
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let mut idle = 0;
+    let mut observed_work = false;
+    while idle < IDLE_FRAMES {
+        app.update();
+        let world = app.world();
+        let building = !world.resource::<CoilBuildQueue>().is_idle();
+        // `Messages` keeps a message readable for two frames, which is exactly the
+        // window `rebuild_coils` has to pick it up in.
+        let announced = !world.resource::<Messages<CoilsChanged>>().is_empty();
+        if building || announced {
+            idle = 0;
+            observed_work = true;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the coil display never settled within {TIMEOUT:?}"
+            );
+            if building {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        } else {
+            idle += 1;
+        }
+    }
+    observed_work
+}
+
+/// [`settle_display`] for a caller whose change must produce a display build —
+/// loading a design, moving a section. Fails loudly if the pipeline never woke,
+/// rather than letting every assertion that follows pass against a scene nothing
+/// ever built.
+#[cfg(test)]
+pub(crate) fn settle_display_expecting_build(app: &mut App) {
+    assert!(
+        settle_display(app),
+        "the display settled without ever having work to do: the change this test \
+         makes was supposed to re-mesh something, so everything asserted after this \
+         point would be vacuous"
+    );
+}
+
 /// Bring the spawned coil meshes in line with the loaded coils: despawn the ones no
 /// coil asks for any more, sweep the ones that are new or whose inputs moved, and
 /// leave every other coil's tube + pack exactly as they are — same entities, same
@@ -287,6 +456,25 @@ fn split_sharp_edges(
 /// swept geometry always rebuilds and nothing else does. Showing or hiding a design
 /// moves no inputs, so it does no mesh work at all.
 ///
+/// The sweep itself does not happen here. Each rebuilding coil is handed to the
+/// async pool ([`CoilBuildQueue`]) and its meshes are committed by a later run of
+/// this same system, once the build finishes: on native, ~42 ms of sweep + clash
+/// probe per measured-section coil never blocks the schedule, so the window keeps
+/// drawing and responding while a freshly loaded design fills in over a few frames
+/// (measured on the ten-coil shipping scene: this system costs 0.07 ms on the frame
+/// that enqueues and 0.11 ms on the frame that commits all ten, against 170 ms when
+/// it swept them itself). Until a coil's replacement lands it keeps the meshes it
+/// already had, so re-sweeping an existing coil never blinks a hole in the machine.
+///
+/// Two things that claim does NOT cover. On wasm32 `Task::wrap_future` is
+/// `spawn_local`, so a "task" is a main-thread microtask and the work still lands on
+/// the browser's main thread — correct, but not concurrent. And the pool is shared
+/// with the swept-solid report job (`scene::start_report_job`), which Bevy sizes at
+/// a quarter of the cores, clamped to [1, 4]: on a machine with 7 cores or fewer
+/// that is a single thread, the report job is spawned from `PreUpdate` and so gets
+/// it first, and the display builds queue behind its ~0.6 s. There the trade is a
+/// longer wait for the first coil in exchange for a schedule that never stalls.
+///
 /// The display source is every loaded coil, hidden designs included; a hidden coil
 /// spawns already `Hidden` so it never flashes for the frame before [`apply_view`]
 /// takes ownership of its visibility. Each coil is swept — and its clash verdict
@@ -295,6 +483,18 @@ fn split_sharp_edges(
 /// scene draws each design at the section it declares and the display's verdict
 /// probes share the audit's cache keys. Freshly spawned entities are picked up by the
 /// `Added<CoilTag>` run conditions next frame, which drives the view + colour passes.
+///
+/// The pass repeats every frame until the queue drains, so while a design is
+/// building it re-derives `wanted` — one clone of each loaded coil's centerline and
+/// params — per frame. That is ~60 kB a frame for the ten-coil shipping scene, for
+/// the handful of frames a build window lasts, and it is what keeps the commit test
+/// reading live state rather than a snapshot that could go stale under it.
+///
+/// Coils are committed in completion order, not scene order. Nothing downstream
+/// reads coil entities positionally — `apply_view`, `apply_color`, picking, the
+/// selection and emphasis passes and the callouts all resolve a coil by its id, and
+/// the camera fit takes an order-independent union of AABBs — so the drawn scene is
+/// the same set whichever order it assembles in.
 #[allow(clippy::too_many_arguments)] // Bevy system: each param is an ECS binding
 fn rebuild_coils(
     mut commands: Commands,
@@ -302,6 +502,7 @@ fn rebuild_coils(
     params: Res<AppParams>,
     designs: Res<LoadedJsonDesigns>,
     audit_cache: Res<crate::scene::CoilAuditCache>,
+    mut queue: ResMut<CoilBuildQueue>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ClipMaterial>>,
     existing: Query<(Entity, &CoilTag, &CoilDisplayInputs)>,
@@ -312,104 +513,186 @@ fn rebuild_coils(
     };
 
     let wanted = designs.display_coils(&coils.0, &params.0);
-    let reusable = reusable_coil_ids(&existing, &wanted);
+    let wanted_by_id: HashMap<&str, &CoilDisplayInputs> = wanted
+        .iter()
+        .map(|display| (display.coil.id.as_str(), display))
+        .collect();
+
+    // A coil nobody asks for any more loses its meshes now, not when some build
+    // finishes: these entities are the only thing still drawing a removed design.
     for (entity, tag, _) in &existing {
-        if !reusable.contains(tag.id.as_str()) {
+        if !wanted_by_id.contains_key(tag.id.as_str()) {
             commands.entity(entity).despawn();
         }
     }
 
-    // Build every rebuilding coil's geometry on the compute pool, then commit it
-    // here. The split is what the borrows allow, not what any thread requires:
-    // the sweep, the clash probe and the two Bevy `Mesh` conversions are pure, but
-    // `ResMut<Assets<Mesh>>` and `Commands` are unique borrows that N tasks cannot
-    // share, so those stay in the sequential loop below. Measured ~42 ms per
-    // measured-section coil, dominated by the clash probe's trimesh + ~1500 point
-    // containment queries, NOT by the ~2.8 ms sweep: 493 ms -> 170 ms for ten.
-    //
-    // Note this scope is NESTED: `rebuild_coils` takes no `NonSend` param, so the
-    // multi-threaded executor already runs it as a task on this same pool. That is
-    // safe — `scope`'s `block_on` drives the global executor itself, so its tasks
-    // progress even with every pool thread busy — and it is what `par_iter` does.
-    //
-    // Order is preserved: `TaskPool::scope` returns results in spawn order as long
-    // as tasks are spawned directly from the closure and never from inside another
-    // task (bevy_tasks-0.18.1 task_pool.rs:256-261 states both cases). This loop
-    // only spawns from the closure, so entity spawn order — and every id derived
-    // from it — is identical to the sequential build.
-    // Distinct coils hash to distinct cache keys (ids are design-namespaced by
-    // `scene_coil_id`), so parallel probes normally miss on different keys and
-    // contend only on the cache's brief get/insert. Two probes colliding would
-    // merely recompute one verdict and insert the same value twice — a cost, not
-    // a wrong answer.
-    let rebuilding: Vec<&CoilDisplayInputs> = wanted
-        .iter()
-        .filter(|display| !reusable.contains(display.coil.id.as_str()))
-        .collect();
-    let cache = &*audit_cache;
-    let built: Vec<CoilGeometry> = ComputeTaskPool::get().scope(|scope| {
-        for display in rebuilding.iter().copied() {
-            scope.spawn(async move { build_coil_geometry(display, cache) });
-        }
-    });
+    let committed = commit_finished_builds(
+        &mut commands,
+        root,
+        &designs,
+        &wanted_by_id,
+        &mut queue,
+        &mut meshes,
+        &mut materials,
+        &existing,
+    );
 
-    // The `zip` below pairs each coil with its own geometry positionally. If the
-    // scope ever returned fewer results than tasks, the tail would silently never
-    // spawn and `reusable_coil_ids` would ask for it again every frame — a quiet
-    // permanent rebuild loop rather than a visible failure.
-    debug_assert_eq!(rebuilding.len(), built.len());
-    for (display, geometry) in rebuilding.into_iter().zip(built) {
-        let coil = &display.coil;
-        let CoilGeometry {
-            tube,
-            pack,
-            clashing,
-        } = geometry;
-        if !clashing.is_empty() {
-            warn!(
-                "display {}: accessories replayed into the conductor {:?} (name, penetrating \
-                 vertices); rendering conductor-only",
-                coil.id, clashing
-            );
+    // Everything still short of its meshes goes to the pool. Distinct coils hash to
+    // distinct audit-cache keys (ids are design-namespaced by `scene_coil_id`), so
+    // concurrent probes normally miss on different keys and contend only on the
+    // cache's brief get/insert; two probes colliding would merely recompute one
+    // verdict and insert the same value twice — a cost, not a wrong answer.
+    let reusable = reusable_coil_ids(&existing, &wanted);
+    for display in &wanted {
+        let id = display.coil.id.as_str();
+        // `committed` first: those entities were spawned through `Commands` this
+        // frame, so `existing` — and therefore `reusable` — cannot see them yet.
+        if committed.contains(id) || reusable.contains(id) || queue.0.contains_key(id) {
+            continue;
         }
-        let tube = meshes.add(tube);
-        let pack = meshes.add(pack);
-
-        // A coil whose design is hidden is spawned hidden, so it never flashes for
-        // the frame between this spawn and the `apply_view` that then owns it.
-        let visibility = if designs.coil_source_shown(&coil.id) {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        // Each coil owns its tube + pack material so per-coil colour is mutable;
-        // base colour is set by the first `apply_color` pass (post-rebuild).
-        for (mesh, kind) in [(tube, CoilKind::Tube), (pack, CoilKind::Frame)] {
-            commands.spawn((
-                Mesh3d(mesh),
-                MeshMaterial3d(materials.add(clip_material(coil_base_material()))),
-                CoilTag {
-                    id: coil.id.clone(),
-                    kind,
-                },
-                display.clone(),
-                visibility,
-                ChildOf(root),
-            ));
-        }
+        // Build the entry `wanted_by_id` holds, not this iteration's. They are the
+        // same object unless `wanted` repeats a coil id, and then they are not: the
+        // map keeps the last, this loop reaches the first, and the build would carry
+        // inputs its own commit test — which reads the map — could never match, so
+        // the coil would be swept and discarded forever. Both this and the reuse
+        // test resolve a coil id through the map, so there is one answer to "what is
+        // this coil".
+        // One `Arc`, shared by the task and the queue entry: the centerline is
+        // cloned once per enqueue, not once for each of the two things that need it.
+        let inputs = Arc::new(wanted_by_id[id].clone());
+        let building = Arc::clone(&inputs);
+        let cache = (*audit_cache).clone();
+        let task = AsyncComputeTaskPool::get()
+            .spawn(async move { build_coil_geometry(&building, &cache) });
+        queue
+            .0
+            .insert(id.to_string(), PendingCoilBuild { inputs, task });
     }
 }
 
-/// One coil's display meshes, built on the compute pool so the committing loop
-/// only has to hand them to `Assets` and spawn. Holds Bevy `Mesh`es rather than
-/// handles because minting a handle needs the unique `ResMut<Assets<Mesh>>` borrow,
-/// which the concurrent tasks cannot share.
+/// Commit every display build that has finished, and return the coil ids that got
+/// fresh meshes.
+///
+/// A finished build is committed only if the scene still wants exactly the inputs it
+/// was built from; otherwise its geometry is dropped on the floor and the coil is
+/// left for the caller to re-enqueue at what it now is. Either way the entry leaves
+/// the queue, which is what lets a coil under continuous edit make progress.
+#[allow(clippy::too_many_arguments)] // borrows the caller's ECS params, one each
+fn commit_finished_builds(
+    commands: &mut Commands,
+    root: Entity,
+    designs: &LoadedJsonDesigns,
+    wanted_by_id: &HashMap<&str, &CoilDisplayInputs>,
+    queue: &mut CoilBuildQueue,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<ClipMaterial>,
+    existing: &Query<(Entity, &CoilTag, &CoilDisplayInputs)>,
+) -> HashSet<String> {
+    let mut finished: Vec<String> = queue
+        .0
+        .iter()
+        .filter(|(_, pending)| pending.task.is_finished())
+        .map(|(id, _)| id.clone())
+        .collect();
+    // `HashMap` iteration is arbitrary and reseeded per process, so without this two
+    // runs of the same scene emit the per-coil clash warnings below in different
+    // orders and their logs stop diffing cleanly. Sorting by id is not scene order,
+    // but it is stable, which is the property that was worth keeping.
+    finished.sort_unstable();
+
+    let mut committed = HashSet::with_capacity(finished.len());
+    for id in finished {
+        let pending = queue
+            .0
+            .remove(&id)
+            .expect("id was just read from this map, which nothing else has touched since");
+        // Already finished, so this returns the geometry without ever parking.
+        let geometry = block_on(pending.task);
+        if wanted_by_id.get(id.as_str()).copied() != Some(&*pending.inputs) {
+            continue;
+        }
+        // Replace rather than pre-despawn: the coil has carried its previous meshes
+        // for the whole build, so re-sweeping never leaves a gap in the machine.
+        for (entity, tag, _) in existing {
+            if tag.id == id {
+                commands.entity(entity).despawn();
+            }
+        }
+        spawn_coil_meshes(
+            commands,
+            root,
+            designs,
+            meshes,
+            materials,
+            &pending.inputs,
+            geometry,
+        );
+        committed.insert(id);
+    }
+    committed
+}
+
+/// Spawn one coil's tube + as-built pack from a finished build.
+fn spawn_coil_meshes(
+    commands: &mut Commands,
+    root: Entity,
+    designs: &LoadedJsonDesigns,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<ClipMaterial>,
+    display: &CoilDisplayInputs,
+    geometry: CoilGeometry,
+) {
+    let coil = &display.coil;
+    let CoilGeometry {
+        tube,
+        pack,
+        clashing,
+    } = geometry;
+    if !clashing.is_empty() {
+        warn!(
+            "display {}: accessories replayed into the conductor {:?} (name, penetrating \
+             vertices); rendering conductor-only",
+            coil.id, clashing
+        );
+    }
+    let tube = meshes.add(tube);
+    let pack = meshes.add(pack);
+
+    // A coil whose design is hidden is spawned hidden, so it never flashes for
+    // the frame between this spawn and the `apply_view` that then owns it.
+    let visibility = if designs.coil_source_shown(&coil.id) {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    // Each coil owns its tube + pack material so per-coil colour is mutable;
+    // base colour is set by the first `apply_color` pass (post-rebuild).
+    for (mesh, kind) in [(tube, CoilKind::Tube), (pack, CoilKind::Frame)] {
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(materials.add(clip_material(coil_base_material()))),
+            CoilTag {
+                id: coil.id.clone(),
+                kind,
+            },
+            display.clone(),
+            visibility,
+            ChildOf(root),
+        ));
+    }
+}
+
+/// One coil's display meshes, built on the async pool so the committing pass only
+/// has to hand them to `Assets` and spawn. Holds Bevy `Mesh`es rather than handles
+/// because minting a handle needs the unique `ResMut<Assets<Mesh>>` borrow, which a
+/// task running off the schedule cannot hold.
 struct CoilGeometry {
     tube: Mesh,
     pack: Mesh,
     /// The accessories this coil's conductor swallows, from the shared audit
-    /// cache. Carried out of the worker so the warning is logged in scene order
-    /// rather than in whatever order the workers happen to finish.
+    /// cache. Carried out of the worker rather than logged there, so the warning
+    /// comes from the committing pass in a stable order (see
+    /// [`commit_finished_builds`]) instead of in whatever order the workers finish.
     clashing: Vec<(String, usize)>,
 }
 
@@ -448,9 +731,10 @@ fn build_coil_geometry(
 
 /// The coil ids whose spawned meshes can be left untouched: both of the coil's
 /// meshes exist and were built from exactly the inputs `wanted` now asks for.
-/// Everything else is rebuilt — a coil that is new, one whose geometry or section
-/// params moved, and (defensively) one that has somehow lost a mesh — and any coil
-/// id absent from `wanted` is reused by nobody and so gets despawned.
+/// Everything else is enqueued for a rebuild — a coil that is new, one whose
+/// geometry or section params moved, and (defensively) one that has somehow lost a
+/// mesh. Despawning a coil `wanted` has dropped entirely is a separate job, done by
+/// [`rebuild_coils`] against `wanted_by_id` before this is consulted.
 ///
 /// Ids borrow from `wanted`, not from the entities, so the result outlives the
 /// query borrow the caller despawns through.
@@ -1965,6 +2249,7 @@ mod tests {
         );
         let ids: Vec<String> = coils.0.iter().map(|coil| coil.id.clone()).collect();
 
+        init_display_build_pool();
         let mut app = App::new();
         app.insert_resource(coils)
             .insert_resource(AppParams(hbt_clearance_core::Params::default()))
@@ -1972,10 +2257,12 @@ mod tests {
             .insert_resource(crate::scene::CoilAuditCache::default())
             .insert_resource(Assets::<Mesh>::default())
             .insert_resource(Assets::<ClipMaterial>::default())
-            .add_systems(Update, rebuild_coils);
+            .add_message::<CoilsChanged>()
+            .init_resource::<CoilBuildQueue>()
+            .add_systems(Update, rebuild_coils.run_if(needs_rebuild));
         app.world_mut().spawn(MachineRoot);
 
-        app.update();
+        settle_display(&mut app);
 
         let packs: Vec<(String, f64)> = {
             let mut query = app.world_mut().query::<(&CoilTag, &Mesh3d)>();
@@ -2029,10 +2316,20 @@ mod tests {
 
     /// The coil display wired the way the app wires it: `Coils` is the visible set,
     /// `AppParams` the path-less fallback, and the rebuild + view passes are both
-    /// installed, unordered, exactly as [`CoilsPlugin`] adds them. Two `app.update()`
-    /// calls settle a change, because a rebuild's spawns only reach `apply_view`
-    /// through the next frame's `Added<CoilTag>`.
+    /// installed, unordered, exactly as [`CoilsPlugin`] adds them.
+    /// [`settle_display`] runs it out, because the sweeps happen off the schedule
+    /// and a rebuild's spawns only reach `apply_view` through a later frame's
+    /// `Added<CoilTag>`.
     fn coil_display_app(designs: LoadedJsonDesigns, coils: Coils) -> App {
+        let mut app = coil_display_app_unsettled(designs, coils);
+        settle_display_expecting_build(&mut app);
+        app
+    }
+
+    /// [`coil_display_app`] before its first frame, for the tests that need to
+    /// observe the pipeline mid-build rather than after it.
+    fn coil_display_app_unsettled(designs: LoadedJsonDesigns, coils: Coils) -> App {
+        init_display_build_pool();
         let mut app = App::new();
         app.insert_resource(coils)
             .insert_resource(AppParams(hbt_clearance_core::Params::default()))
@@ -2041,6 +2338,7 @@ mod tests {
             .insert_resource(Assets::<Mesh>::default())
             .insert_resource(Assets::<ClipMaterial>::default())
             .add_message::<CoilsChanged>()
+            .init_resource::<CoilBuildQueue>()
             .init_resource::<ViewMode>()
             .init_resource::<ViolationFilter>()
             .init_resource::<HardwareContacts>()
@@ -2052,8 +2350,6 @@ mod tests {
                 ),
             );
         app.world_mut().spawn(MachineRoot);
-        app.update();
-        app.update();
         app
     }
 
@@ -2103,8 +2399,7 @@ mod tests {
         let coils = app.world().resource::<LoadedJsonDesigns>().visible_coils();
         app.world_mut().resource_mut::<Coils>().0 = coils;
         app.world_mut().write_message(CoilsChanged);
-        app.update();
-        app.update();
+        settle_display(app);
     }
 
     fn two_visible_designs_app() -> App {
@@ -2182,8 +2477,7 @@ mod tests {
         let coils = app.world().resource::<LoadedJsonDesigns>().visible_coils();
         app.world_mut().resource_mut::<Coils>().0 = coils;
         app.world_mut().write_message(CoilsChanged);
-        app.update();
-        app.update();
+        settle_display(&mut app);
 
         let left = coil_meshes(&mut app);
         assert!(
@@ -2266,8 +2560,7 @@ mod tests {
             .params
             .bracket_d_mm = 20.0;
         app.world_mut().write_message(CoilsChanged);
-        app.update();
-        app.update();
+        settle_display_expecting_build(&mut app);
 
         let after = coil_meshes(&mut app);
         let untouched = |rows: &[CoilMeshRow], id: &str| {
@@ -2293,6 +2586,200 @@ mod tests {
             after.len(),
             4,
             "the re-swept design keeps exactly two meshes"
+        );
+    }
+
+    // --- asynchronous display builds -------------------------------------------
+    //
+    // "The build is still in flight one frame later" is STRUCTURAL here, not a race
+    // these tests happen to win: a queue entry is removed only by
+    // `commit_finished_builds`, which runs only inside `rebuild_coils`, which runs at
+    // most once per `update()`. So `pending_builds() == 1` after exactly one update
+    // holds however fast the sweep is. The measured section is used because it is
+    // the shipping geometry, not to buy time — it sweeps in ~17.6 ms at the 64-point
+    // fixture size, and nothing below depends on that number.
+
+    /// A single measured-section design, un-run, plus the id of its one coil.
+    fn measured_display_app() -> (App, String) {
+        let coil = measured_ring("banana_001", 64);
+        let (designs, coils) = one_design(coil, measured_ring_params());
+        let id = coils.0.iter().next().expect("one coil").id.clone();
+        (coil_display_app_unsettled(designs, coils), id)
+    }
+
+    fn pending_builds(app: &App) -> usize {
+        app.world().resource::<CoilBuildQueue>().pending()
+    }
+
+    /// The `CoilDisplayInputs` every spawned coil entity was built from.
+    fn spawned_inputs(app: &mut App) -> Vec<CoilDisplayInputs> {
+        let mut query = app.world_mut().query::<&CoilDisplayInputs>();
+        query.iter(app.world()).cloned().collect()
+    }
+
+    /// The point of the whole pipeline: asking for a coil does not sweep it. The
+    /// frame that discovers a new coil enqueues a build and returns, so the ~100 ms
+    /// sweep never lands on the schedule and the window keeps drawing. The
+    /// synchronous predecessor fails this — it spawned the meshes in that frame.
+    #[test]
+    fn a_coil_is_not_swept_on_the_frame_that_asks_for_it() {
+        let (mut app, _) = measured_display_app();
+
+        app.update();
+
+        assert_eq!(
+            pending_builds(&app),
+            1,
+            "the frame that discovers a coil must hand its sweep to the pool"
+        );
+        assert!(
+            coil_meshes(&mut app).is_empty(),
+            "no mesh can exist yet — if one does, the sweep ran on the schedule"
+        );
+
+        settle_display(&mut app);
+        assert_eq!(
+            coil_meshes(&mut app).len(),
+            2,
+            "and the tube + pack land once the build completes"
+        );
+    }
+
+    /// Re-sweeping a coil must not blink a hole in the machine: the old meshes stay
+    /// on screen for the whole build and are replaced only when the new ones exist.
+    /// A pipeline that despawned up front — as the synchronous one did, because its
+    /// replacement landed in the same frame — leaves the coil missing for however
+    /// many frames the sweep takes.
+    #[test]
+    fn a_re_swept_coil_keeps_its_old_meshes_until_the_new_one_lands() {
+        let (mut app, id) = measured_display_app();
+        settle_display(&mut app);
+        let before = coil_meshes(&mut app);
+        assert_eq!(before.len(), 2, "the coil starts with its tube + pack");
+
+        app.world_mut().resource_mut::<LoadedJsonDesigns>().designs[0]
+            .params
+            .bracket_d_mm = 20.0;
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+
+        assert_eq!(pending_builds(&app), 1, "the re-sweep is in flight");
+        assert_eq!(
+            mesh_identity(&coil_meshes(&mut app)),
+            mesh_identity(&before),
+            "the coil must still be drawn by its previous meshes while it re-sweeps"
+        );
+
+        settle_display(&mut app);
+        let after = coil_meshes(&mut app);
+        assert_eq!(after.len(), 2, "and ends with exactly one tube + pack");
+        assert_ne!(
+            mesh_identity(&after),
+            mesh_identity(&before),
+            "which are the new sweep's, not the old ones"
+        );
+        assert!(
+            spawned_inputs(&mut app)
+                .iter()
+                .all(|inputs| inputs.params.bracket_d_mm == 20.0),
+            "and are built from the section the scene now declares"
+        );
+        assert_eq!(app.world().resource::<CoilBuildQueue>().pending(), 0);
+        assert_eq!(id, after[0].id, "the same coil throughout");
+    }
+
+    /// A build the scene has moved past is discarded and the coil re-enqueued at
+    /// what it now is. Dropping the result without following up would leave the coil
+    /// with no meshes at all and no further `CoilsChanged` to ever correct it, since
+    /// the change that superseded it has already been consumed.
+    #[test]
+    fn inputs_that_move_mid_build_land_the_current_ones_not_the_stale_ones() {
+        let (mut app, _) = measured_display_app();
+        app.update();
+        assert_eq!(pending_builds(&app), 1, "the first sweep is in flight");
+
+        // Move the section while that sweep is still running.
+        app.world_mut().resource_mut::<LoadedJsonDesigns>().designs[0]
+            .params
+            .bracket_d_mm = 20.0;
+        app.world_mut().write_message(CoilsChanged);
+        settle_display_expecting_build(&mut app);
+
+        let inputs = spawned_inputs(&mut app);
+        assert_eq!(inputs.len(), 2, "exactly one tube + pack survive");
+        assert!(
+            inputs
+                .iter()
+                .all(|inputs| inputs.params.bracket_d_mm == 20.0),
+            "both must be built from the inputs the scene ended on, got {:?}",
+            inputs
+                .iter()
+                .map(|inputs| inputs.params.bracket_d_mm)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Inputs that move and come back must cost nothing. The build the excursion
+    /// started is discarded when it lands, because the scene no longer wants it — so
+    /// the meshes already on screen, which describe exactly what it does want, are
+    /// left alone. Committing that stale build instead would draw a section nobody
+    /// asked for and then pay a second sweep to undo it.
+    #[test]
+    fn a_section_change_that_is_reverted_mid_build_re_meshes_nothing() {
+        let (mut app, _) = measured_display_app();
+        settle_display(&mut app);
+        let original = coil_meshes(&mut app);
+        let bracket_d_mm = app.world().resource::<LoadedJsonDesigns>().designs[0]
+            .params
+            .bracket_d_mm;
+
+        app.world_mut().resource_mut::<LoadedJsonDesigns>().designs[0]
+            .params
+            .bracket_d_mm = 20.0;
+        app.world_mut().write_message(CoilsChanged);
+        app.update();
+        assert_eq!(
+            pending_builds(&app),
+            1,
+            "the excursion's sweep is in flight"
+        );
+
+        app.world_mut().resource_mut::<LoadedJsonDesigns>().designs[0]
+            .params
+            .bracket_d_mm = bracket_d_mm;
+        app.world_mut().write_message(CoilsChanged);
+        settle_display(&mut app);
+
+        assert_eq!(
+            mesh_identity(&coil_meshes(&mut app)),
+            mesh_identity(&original),
+            "the coil must still be drawn by the meshes it already had — same entities, \
+             same mesh assets"
+        );
+    }
+
+    /// A design removed while its coil is still building leaves nothing behind. The
+    /// finished geometry has no wanted inputs to match, so it is dropped rather than
+    /// spawned — otherwise a removed design's coil would appear seconds after the
+    /// user removed it, with no list row left to control it.
+    #[test]
+    fn a_design_removed_mid_build_spawns_nothing_when_its_sweep_finishes() {
+        let (mut app, _) = measured_display_app();
+        app.update();
+        assert_eq!(pending_builds(&app), 1, "the sweep is in flight");
+
+        let doomed = app.world().resource::<LoadedJsonDesigns>().designs[0].id;
+        app.world_mut()
+            .resource_mut::<LoadedJsonDesigns>()
+            .remove(doomed);
+        let coils = app.world().resource::<LoadedJsonDesigns>().visible_coils();
+        app.world_mut().resource_mut::<Coils>().0 = coils;
+        app.world_mut().write_message(CoilsChanged);
+        settle_display(&mut app);
+
+        assert!(
+            coil_meshes(&mut app).is_empty(),
+            "the removed design's sweep must not spawn anything when it lands"
         );
     }
 

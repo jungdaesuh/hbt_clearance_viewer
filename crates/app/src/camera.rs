@@ -692,10 +692,12 @@ type FitBounds<'w, 's> = Query<
 /// changes (machine load, coil rebuild, flux-surface load), and the `framed` latch keeps
 /// the reframe a one-shot — toggling a design's visibility never yanks the view (a
 /// deliberate Reset re-fits to the new set).
+#[allow(clippy::too_many_arguments)] // Bevy system: each param is an ECS binding
 fn update_camera_fit(
     machine: Res<MachineMeshes>,
     coils_added: Query<(), Added<CoilTag>>,
     surfaces_added: Query<(), Added<FluxSurfaceTag>>,
+    coil_builds: Res<crate::coils::CoilBuildQueue>,
     bounds: FitBounds,
     mut fit: ResMut<CameraFit>,
     mut camera_cmd: MessageWriter<CameraCommand>,
@@ -715,7 +717,12 @@ fn update_camera_fit(
     };
     fit.center = center;
     fit.radius = radius;
-    if !*framed {
+    // The one-shot reframe waits for the coil display to settle. Coils are swept off
+    // the schedule and committed over several frames, so while builds are still in
+    // flight the spawned set is a PREFIX of the scene — framing it would latch the
+    // view onto a partial machine and never re-fit. The fit itself keeps updating
+    // meanwhile, so the reframe uses the complete bounds the moment they exist.
+    if !*framed && coil_builds.is_idle() {
         *framed = true;
         camera_cmd.write(CameraCommand::Reset);
     }
@@ -775,6 +782,76 @@ mod tests {
         );
         // Elevation is above the equator (target Y + positive offset), HTML el=24°.
         assert!(eye.y > target.y);
+    }
+
+    /// A machine ready to fit to: the vessel + shells targets `MachineShapes`
+    /// requires, both tiny and far from anything else.
+    fn ready_machine() -> MachineMeshes {
+        use crate::test_support::cube_mesh;
+        use hbt_clearance_core::{HardwareTarget, MachineShapes};
+
+        MachineMeshes {
+            shapes: Some(std::sync::Arc::new(
+                MachineShapes::build(&[
+                    HardwareTarget::new("vessel", "Vacuum vessel", cube_mesh([5.0, 5.0, 5.0], 1.0)),
+                    HardwareTarget::new(
+                        "shells",
+                        "Conducting shells",
+                        cube_mesh([-5.0, -5.0, -5.0], 1.0),
+                    ),
+                ])
+                .expect("test machine shapes build"),
+            )),
+            ..default()
+        }
+    }
+
+    /// `update_camera_fit` on a world holding one already-drawn coil-sized box, with
+    /// the display build queue in the given state. Returns the reframe commands the
+    /// pass emitted.
+    fn framing_commands(queue: crate::coils::CoilBuildQueue) -> Vec<CameraCommand> {
+        let mut app = App::new();
+        app.add_message::<CameraCommand>()
+            .init_resource::<CameraFit>()
+            .insert_resource(ready_machine())
+            .insert_resource(queue)
+            .add_systems(Update, update_camera_fit);
+        app.world_mut().spawn((
+            CoilTag {
+                id: "banana_001".to_string(),
+                kind: crate::state::CoilKind::Tube,
+            },
+            Aabb {
+                center: Vec3::ZERO.into(),
+                half_extents: Vec3::splat(0.5).into(),
+            },
+            GlobalTransform::IDENTITY,
+        ));
+
+        app.update();
+        app.world_mut()
+            .resource_mut::<Messages<CameraCommand>>()
+            .drain()
+            .collect()
+    }
+
+    /// The reframe is a ONE-SHOT: whatever it frames is what the user sees until
+    /// they reset by hand. Coils are now swept off the schedule and committed over
+    /// several frames, so firing it while builds are still in flight would latch the
+    /// view onto however much of the machine happened to exist that frame. Without
+    /// the idle gate the first case below emits a `Reset` against a partial scene.
+    #[test]
+    fn the_one_shot_reframe_waits_for_the_display_to_finish_building() {
+        assert!(
+            framing_commands(crate::coils::CoilBuildQueue::stuck_for_test()).is_empty(),
+            "no reframe may fire while coils are still being built"
+        );
+        let settled = framing_commands(crate::coils::CoilBuildQueue::default());
+        assert!(
+            matches!(settled.as_slice(), [CameraCommand::Reset]),
+            "it must fire once the display has settled — a gate that never opens would \
+             leave the machine permanently unframed — got {settled:?}"
+        );
     }
 
     #[test]

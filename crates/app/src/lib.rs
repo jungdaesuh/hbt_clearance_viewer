@@ -30,6 +30,8 @@ pub mod selection;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod session;
 pub mod state;
+#[cfg(test)]
+mod test_support;
 pub mod ui;
 // Experimental native-Wayland wl_data_device drop listener (winit has no Wayland DnD).
 #[cfg(all(
@@ -213,13 +215,14 @@ pub fn build_app() -> App {
     }
 
     if smoke {
-        app.add_systems(Update, smoke_exit);
+        app.init_resource::<SmokeSettledFrames>()
+            .add_systems(Update, (track_smoke_settle, smoke_exit).chain());
         // Optional: under `HBT_SMOKE_SHOT=<path>`, save one PNG of the headless window
         // so font/layout can be inspected without a visible window. `smoke_shot_path`
         // is the single reader of that env key (shared with `smoke_frame_budget`).
         if let Some(path) = smoke_shot_path() {
             app.insert_resource(SmokeShotPath(path))
-                .add_systems(Update, smoke_screenshot);
+                .add_systems(Update, smoke_screenshot.after(track_smoke_settle));
         }
     }
     app
@@ -338,10 +341,11 @@ fn setup_lighting(mut commands: Commands, mut ambient: ResMut<GlobalAmbientLight
 /// Default HBT_SMOKE frame budget before the headless boot check exits.
 const SMOKE_FRAMES_DEFAULT: u32 = 8;
 
-/// Frames to run under `HBT_SMOKE` before exiting: `HBT_SMOKE_FRAMES` if set to a
-/// valid count, else [`SMOKE_FRAMES_DEFAULT`]. A longer budget lets the GLB finish
-/// loading so the `ClipMaterial` render pipeline specializes (and any shader error
-/// surfaces) before exit, without changing the default fast boot check.
+/// Frames of a SETTLED display to run under `HBT_SMOKE` before exiting
+/// ([`SmokeSettledFrames`]): `HBT_SMOKE_FRAMES` if set to a valid count, else
+/// [`SMOKE_FRAMES_DEFAULT`]. A longer budget lets the GLB finish loading so the
+/// `ClipMaterial` render pipeline specializes (and any shader error surfaces) before
+/// exit, without changing the default fast boot check.
 fn smoke_frame_budget() -> u32 {
     let requested = std::env::var("HBT_SMOKE_FRAMES")
         .ok()
@@ -365,17 +369,70 @@ fn smoke_shot_path() -> Option<String> {
     std::env::var("HBT_SMOKE_SHOT").ok()
 }
 
-/// Exit after the smoke frame budget (HBT_SMOKE headless boot check). `AppExit` is
-/// a Bevy 0.18 `Message`, so it is written through a `MessageWriter`.
+/// Consecutive frames the coil display has been settled for, or `None` while a
+/// display build is still in flight.
+///
+/// The smoke run's clock. Coils are swept off the schedule and committed over
+/// several frames ([`crate::coils::CoilBuildQueue`]), so "the scene is complete" is
+/// not a fixed frame number: counting raw frames would let a boot check exit — and a
+/// screenshot capture a machine — before its coils exist. A run that loads no design
+/// never leaves the settled state, so the plain boot check counts exactly as it did.
+#[derive(Resource, Default)]
+struct SmokeSettledFrames(Option<u32>);
+
+/// Advance (or reset) the settled-frame count for [`smoke_exit`] and
+/// [`smoke_screenshot`], both of which are ordered after it.
+fn track_smoke_settle(
+    builds: Res<crate::coils::CoilBuildQueue>,
+    mut settled: ResMut<SmokeSettledFrames>,
+) {
+    settled.0 = next_settled(settled.0, builds.is_idle());
+}
+
+/// The settled-frame count after one more frame: one more if the display is idle,
+/// and back to nothing the moment it is not — a run that starts building again has
+/// no settled scene, whatever it had counted before.
+fn next_settled(previous: Option<u32>, idle: bool) -> Option<u32> {
+    idle.then(|| previous.map_or(1, |frames| frames.saturating_add(1)))
+}
+
+/// Frames a smoke run may spend waiting for the coil display to settle, ON TOP of
+/// its own budget, before giving up. See [`smoke_exit`]. Deliberately far above any
+/// real settle — the ten-coil shipping scene drains by the third frame, and even a
+/// hundred coils serialized on a single-thread async pool would drain inside a
+/// tenth of this — so tripping it means a genuine defect, not a slow machine.
+const SMOKE_UNSETTLED_GRACE_FRAMES: u32 = 1200;
+
+/// Exit once the display has been settled for the smoke frame budget (HBT_SMOKE
+/// headless boot check). `AppExit` is a Bevy 0.18 `Message`, so it is written
+/// through a `MessageWriter`.
+///
+/// Bounded twice, because the two clocks answer different questions. The settled
+/// count is the one that matters — it is what keeps a boot check from passing on a
+/// scene whose coils do not exist yet. But making termination *contingent* on the
+/// display settling would mean any bug that stops [`crate::coils::CoilBuildQueue`]
+/// draining hangs the harness instead of failing it, and a headless check that can
+/// hang is worse than one that reports a bad frame. So a run also gives up after
+/// its budget plus [`SMOKE_UNSETTLED_GRACE_FRAMES`] — loudly, and with a FAILING
+/// exit code, because a display that never settles is exactly the kind of defect a
+/// headless check exists to catch.
 fn smoke_exit(
-    mut frames: Local<u32>,
+    settled: Res<SmokeSettledFrames>,
     mut budget: Local<Option<u32>>,
+    mut frames: Local<u32>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let budget = budget.get_or_insert_with(smoke_frame_budget);
+    let budget = *budget.get_or_insert_with(smoke_frame_budget);
     *frames += 1;
-    if *frames >= *budget {
+    if settled.0.is_some_and(|settled| settled >= budget) {
         exit.write(AppExit::Success);
+    } else if *frames >= budget.saturating_add(SMOKE_UNSETTLED_GRACE_FRAMES) {
+        error!(
+            "smoke run giving up after {} frames with the coil display still building: \
+             the build queue never drained, so any capture is of a partial scene",
+            *frames
+        );
+        exit.write(AppExit::error());
     }
 }
 
@@ -383,11 +440,14 @@ fn smoke_exit(
 #[derive(Resource)]
 struct SmokeShotPath(String);
 
-/// Frame at which [`smoke_screenshot`] captures — late enough that the GLB scene and
-/// UI layout have settled, early enough to leave headroom before the exit budget for
-/// the GPU readback + PNG write. A screenshot run's frame budget is floored at
-/// `SMOKE_SHOT_FRAME + SMOKE_SHOT_HEADROOM` (40) by [`smoke_frame_budget`], so the
-/// capture always lands regardless of `HBT_SMOKE_FRAMES`.
+/// Settled frame ([`SmokeSettledFrames`]) at which [`smoke_screenshot`] captures —
+/// late enough that the GLB scene and UI layout have settled, early enough to leave
+/// headroom before the exit budget for the GPU readback + PNG write. A screenshot
+/// run's frame budget is floored at `SMOKE_SHOT_FRAME + SMOKE_SHOT_HEADROOM` (40) by
+/// [`smoke_frame_budget`], so the capture always lands regardless of
+/// `HBT_SMOKE_FRAMES`. Counting settled frames rather than raw ones is what keeps
+/// the PNG a picture of the whole machine and not of however much of it had been
+/// swept by frame 24.
 const SMOKE_SHOT_FRAME: u32 = 24;
 
 /// Frames kept after [`SMOKE_SHOT_FRAME`] before a screenshot run exits, for the GPU
@@ -401,11 +461,10 @@ const SMOKE_SHOT_HEADROOM: u32 = 16;
 fn smoke_screenshot(
     mut commands: Commands,
     path: Res<SmokeShotPath>,
-    mut frame: Local<u32>,
+    settled: Res<SmokeSettledFrames>,
     mut done: Local<bool>,
 ) {
-    *frame += 1;
-    if *done || *frame < SMOKE_SHOT_FRAME {
+    if *done || settled.0.is_none_or(|frames| frames < SMOKE_SHOT_FRAME) {
         return;
     }
     commands
@@ -490,5 +549,81 @@ mod tests {
 
         assert_eq!(settings.focused_mode, bevy::winit::UpdateMode::Continuous);
         assert_eq!(settings.unfocused_mode, bevy::winit::UpdateMode::Continuous);
+    }
+
+    /// The smoke run's clock counts frames of a SETTLED display, so a headless
+    /// screenshot is a picture of the whole machine and the boot check cannot exit
+    /// before the coils it is supposed to be checking exist. A run that never builds
+    /// anything counts every frame, exactly as the old raw frame counter did.
+    #[test]
+    fn the_smoke_clock_counts_only_settled_frames_and_restarts_when_building_resumes() {
+        assert_eq!(next_settled(None, true), Some(1), "idle from boot counts");
+        assert_eq!(next_settled(Some(23), true), Some(24), "and keeps counting");
+        assert_eq!(
+            next_settled(Some(23), false),
+            None,
+            "a display that starts building again has no settled scene to capture"
+        );
+        assert_eq!(
+            next_settled(None, false),
+            None,
+            "and stays uncounted until it drains"
+        );
+        assert_eq!(
+            next_settled(Some(u32::MAX), true),
+            Some(u32::MAX),
+            "a very long run saturates rather than wrapping back under the budget"
+        );
+    }
+
+    /// The clock wired up, not just its arithmetic: `track_smoke_settle` ordered
+    /// before `smoke_exit`, reading the real [`crate::coils::CoilBuildQueue`], with
+    /// the `is_some_and` polarity that decides whether "still building" means wait
+    /// or means exit. Every one of those is invisible to the pure-function test
+    /// above — flip the polarity, drop the `.chain()`, or read the wrong resource
+    /// and it still passes.
+    #[test]
+    fn a_smoke_run_does_not_exit_while_the_coil_display_is_still_building() {
+        fn smoke_app(queue: crate::coils::CoilBuildQueue) -> App {
+            let mut app = App::new();
+            app.add_message::<AppExit>()
+                .init_resource::<SmokeSettledFrames>()
+                .insert_resource(queue)
+                .add_systems(Update, (track_smoke_settle, smoke_exit).chain());
+            app
+        }
+        fn exited(app: &mut App) -> bool {
+            !app.world_mut()
+                .resource_mut::<Messages<AppExit>>()
+                .drain()
+                .count()
+                .eq(&0)
+        }
+
+        // Far more frames than the default budget (8), all of them building.
+        let mut building = smoke_app(crate::coils::CoilBuildQueue::stuck_for_test());
+        for frame in 1..=50 {
+            building.update();
+            assert!(
+                !exited(&mut building),
+                "frame {frame}: a run whose coils are still being swept must not exit \
+                 — that is how a boot check passes on a scene that does not exist yet"
+            );
+        }
+
+        // The same run once the queue drains: the budget starts counting and it goes.
+        let mut settled = smoke_app(crate::coils::CoilBuildQueue::default());
+        let mut exit_frame = None;
+        for frame in 1..=50 {
+            settled.update();
+            if exited(&mut settled) {
+                exit_frame = Some(frame);
+                break;
+            }
+        }
+        assert!(
+            exit_frame.is_some(),
+            "a settled run must still exit — a gate that never opens is a hang, not a check"
+        );
     }
 }

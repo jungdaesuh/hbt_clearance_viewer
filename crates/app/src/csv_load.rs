@@ -3132,6 +3132,7 @@ mod tests {
     /// exactly a missing message between the two. The `init_resource` list is what
     /// `CoilsPlugin`'s systems read; the real build gets them from its other plugins.
     fn removal_display_app() -> App {
+        crate::coils::init_display_build_pool();
         let mut app = drop_test_app();
         app.add_plugins((
             bevy::asset::AssetPlugin::default(),
@@ -3154,15 +3155,15 @@ mod tests {
         app
     }
 
-    /// Load `path` through the drop path and settle: a spawn only reaches the view
-    /// pass through the next frame's `Added<CoilTag>`.
+    /// Load `path` through the drop path and settle: the coil sweeps run off the
+    /// schedule, and a spawn only reaches the view pass through a later frame's
+    /// `Added<CoilTag>`.
     fn drop_and_settle(app: &mut App, window: Entity, path: &std::path::Path) {
         app.world_mut().write_message(FileDragAndDrop::DroppedFile {
             window,
             path_buf: path.to_path_buf(),
         });
-        app.update();
-        app.update();
+        crate::coils::settle_display_expecting_build(app);
     }
 
     /// Hide a design exactly the way `ui.rs`'s per-record toggle does: flip the flag,
@@ -3174,14 +3175,12 @@ mod tests {
         app.world_mut()
             .run_system_cached(apply_visible_dataset_system)
             .expect("apply_visible_dataset_system runs");
-        app.update();
-        app.update();
+        crate::coils::settle_display(app);
     }
 
     fn remove_design_and_settle(app: &mut App, id: LoadedDesignId) {
         app.world_mut().write_message(RemoveDesignRequest(id));
-        app.update();
-        app.update();
+        crate::coils::settle_display(app);
     }
 
     /// Every spawned coil mesh as `(scene coil id, visibility)`, sorted.

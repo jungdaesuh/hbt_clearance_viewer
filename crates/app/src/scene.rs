@@ -2378,6 +2378,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::test_support::cube_mesh;
     use bevy::tasks::TaskPoolBuilder;
     use hbt_clearance_core::{Coil, CoilSet, Params};
     use std::time::Duration;
@@ -3756,29 +3757,6 @@ mod tests {
             Vec3::new(0.010, 0.0, 0.010),
             "a preselected layout must apply after its shell geometry arrives"
         );
-    }
-
-    /// A single edge-connected solid spanning the midplane through a shared z=0
-    /// vertex ring — the topology of one source shell node's welded upper+lower
-    /// pair. An open square band (no caps), so no triangle straddles z=0 and the
-    /// midplane split is exact.
-    fn cube_mesh(center: [f32; 3], half: f32) -> geom::Mesh {
-        let [cx, cy, cz] = center;
-        let positions = vec![
-            [cx - half, cy - half, cz - half],
-            [cx + half, cy - half, cz - half],
-            [cx + half, cy + half, cz - half],
-            [cx - half, cy + half, cz - half],
-            [cx - half, cy - half, cz + half],
-            [cx + half, cy - half, cz + half],
-            [cx + half, cy + half, cz + half],
-            [cx - half, cy + half, cz + half],
-        ];
-        let indices = vec![
-            0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7,
-            6, 3, 0, 4, 3, 4, 7,
-        ];
-        geom::Mesh { positions, indices }
     }
 
     /// A closed 128-point circular centerline of radius 0.5 m in the z = 0 plane,
