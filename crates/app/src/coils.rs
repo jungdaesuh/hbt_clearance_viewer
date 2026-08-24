@@ -23,6 +23,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::ecs::system::SystemParam;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use bevy::tasks::ComputeTaskPool;
 
 use hbt_clearance_core::geom;
 use hbt_clearance_core::{
@@ -318,24 +319,52 @@ fn rebuild_coils(
         }
     }
 
-    for display in &wanted {
-        if reusable.contains(display.coil.id.as_str()) {
-            continue;
+    // Build every rebuilding coil's geometry on the compute pool, then commit it
+    // here. The split is what the borrows allow, not what any thread requires:
+    // the sweep, the clash probe and the two Bevy `Mesh` conversions are pure, but
+    // `ResMut<Assets<Mesh>>` and `Commands` are unique borrows that N tasks cannot
+    // share, so those stay in the sequential loop below. Measured ~42 ms per
+    // measured-section coil, dominated by the clash probe's trimesh + ~1500 point
+    // containment queries, NOT by the ~2.8 ms sweep: 493 ms -> 170 ms for ten.
+    //
+    // Note this scope is NESTED: `rebuild_coils` takes no `NonSend` param, so the
+    // multi-threaded executor already runs it as a task on this same pool. That is
+    // safe — `scope`'s `block_on` drives the global executor itself, so its tasks
+    // progress even with every pool thread busy — and it is what `par_iter` does.
+    //
+    // Order is preserved: `TaskPool::scope` returns results in spawn order as long
+    // as tasks are spawned directly from the closure and never from inside another
+    // task (bevy_tasks-0.18.1 task_pool.rs:256-261 states both cases). This loop
+    // only spawns from the closure, so entity spawn order — and every id derived
+    // from it — is identical to the sequential build.
+    // Distinct coils hash to distinct cache keys (ids are design-namespaced by
+    // `scene_coil_id`), so parallel probes normally miss on different keys and
+    // contend only on the cache's brief get/insert. Two probes colliding would
+    // merely recompute one verdict and insert the same value twice — a cost, not
+    // a wrong answer.
+    let rebuilding: Vec<&CoilDisplayInputs> = wanted
+        .iter()
+        .filter(|display| !reusable.contains(display.coil.id.as_str()))
+        .collect();
+    let cache = &*audit_cache;
+    let built: Vec<CoilGeometry> = ComputeTaskPool::get().scope(|scope| {
+        for display in rebuilding.iter().copied() {
+            scope.spawn(async move { build_coil_geometry(display, cache) });
         }
+    });
+
+    // The `zip` below pairs each coil with its own geometry positionally. If the
+    // scope ever returned fewer results than tasks, the tail would silently never
+    // spawn and `reusable_coil_ids` would ask for it again every frame — a quiet
+    // permanent rebuild loop rather than a visible failure.
+    debug_assert_eq!(rebuilding.len(), built.len());
+    for (display, geometry) in rebuilding.into_iter().zip(built) {
         let coil = &display.coil;
-        let coil_params = &display.params;
-        let tube = meshes.add(to_bevy_mesh(geom::tube(
-            &coil.points,
-            TUBE_RADIUS_M,
-            TUBE_RADIAL_SEGMENTS,
-        )));
-        // The clash verdict comes from the shared audit cache: unchanged coils
-        // skip the check's dominant trimesh build entirely (a rebuild used to
-        // pay ~24 ms per 128-pt coil for a verdict it only logged), and a miss
-        // here seeds the cache the report job then hits — which only works
-        // because the params probed here are the same per-coil params
-        // `scene::start_report_job` resolves, so the two sides share cache keys.
-        let clashing = crate::scene::cached_clash_verdict(&audit_cache, coil, coil_params);
+        let CoilGeometry {
+            tube,
+            pack,
+            clashing,
+        } = geometry;
         if !clashing.is_empty() {
             warn!(
                 "display {}: accessories replayed into the conductor {:?} (name, penetrating \
@@ -343,9 +372,8 @@ fn rebuild_coils(
                 coil.id, clashing
             );
         }
-        let pack = meshes.add(to_bevy_mesh_edge_split(
-            geom::coil_assembly_mesh_with_verdict(coil, coil_params, &clashing),
-        ));
+        let tube = meshes.add(tube);
+        let pack = meshes.add(pack);
 
         // A coil whose design is hidden is spawned hidden, so it never flashes for
         // the frame between this spawn and the `apply_view` that then owns it.
@@ -369,6 +397,52 @@ fn rebuild_coils(
                 ChildOf(root),
             ));
         }
+    }
+}
+
+/// One coil's display meshes, built on the compute pool so the committing loop
+/// only has to hand them to `Assets` and spawn. Holds Bevy `Mesh`es rather than
+/// handles because minting a handle needs the unique `ResMut<Assets<Mesh>>` borrow,
+/// which the concurrent tasks cannot share.
+struct CoilGeometry {
+    tube: Mesh,
+    pack: Mesh,
+    /// The accessories this coil's conductor swallows, from the shared audit
+    /// cache. Carried out of the worker so the warning is logged in scene order
+    /// rather than in whatever order the workers happen to finish.
+    clashing: Vec<(String, usize)>,
+}
+
+/// Sweep one coil's tube and as-built pack, and resolve the clash verdict the pack
+/// is built at. Pure: it touches only the coil, its params, and the audit cache
+/// (whose `Mutex` it holds just long enough to read or insert, never across the
+/// build), so it is safe to run for many coils at once.
+///
+/// The verdict is shared with the report job through that cache — the params here
+/// are the same per-coil params `scene::start_report_job` resolves, so a probe on
+/// either side seeds the other. It is also what decides whether the pack carries
+/// its accessory solids, which is why the mesh cannot be built before it.
+fn build_coil_geometry(
+    display: &CoilDisplayInputs,
+    audit_cache: &crate::scene::CoilAuditCache,
+) -> CoilGeometry {
+    let coil = &display.coil;
+    let coil_params = &display.params;
+    let tube = to_bevy_mesh(geom::tube(
+        &coil.points,
+        TUBE_RADIUS_M,
+        TUBE_RADIAL_SEGMENTS,
+    ));
+    let clashing = crate::scene::cached_clash_verdict(audit_cache, coil, coil_params);
+    let pack = to_bevy_mesh_edge_split(geom::coil_assembly_mesh_with_verdict(
+        coil,
+        coil_params,
+        &clashing,
+    ));
+    CoilGeometry {
+        tube,
+        pack,
+        clashing,
     }
 }
 
