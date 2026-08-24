@@ -120,6 +120,38 @@ fn apply_meta_ignores_non_numeric_for_numeric_field() {
 }
 
 #[test]
+fn apply_meta_ignores_non_finite_numbers() {
+    // `"nan"` and `"inf"` PARSE as f64, so the "leaves the field unchanged" contract
+    // above only holds for them because of an explicit finiteness test. A NaN length
+    // is worse than a wrong one: `Params` then compares unequal to itself, and the
+    // viewer's display pipeline decides what to re-sweep by comparing the params a
+    // mesh was built from against the ones now wanted — so a NaN header means no
+    // coil mesh ever matches, and the pipeline rebuilds forever without ever
+    // committing. An exporter writing `nan` for a missing value is the way in.
+    let prior = Params::default();
+    for spelling in ["nan", "NaN", "inf", "-inf", "infinity"] {
+        let mut params = Params::default();
+        params.apply_meta(vec![
+            ("vessel_a_m", spelling),
+            ("bracket_width_mm", spelling),
+        ]);
+        assert_eq!(
+            params.vessel_a, prior.vessel_a,
+            "'{spelling}' must leave vessel_a at its prior value"
+        );
+        assert_eq!(
+            params.bracket_w_mm, prior.bracket_w_mm,
+            "'{spelling}' must leave bracket_w_mm at its prior value"
+        );
+    }
+
+    // The guard must not cost the ordinary case: a finite override still lands.
+    let mut params = Params::default();
+    params.apply_meta(vec![("vessel_a_m", "0.42")]);
+    assert_eq!(params.vessel_a, 0.42, "a finite override still applies");
+}
+
+#[test]
 fn sample_clearances_are_physical() {
     // The bundled sample is the box_lever_matrix run emitted by
     // tools/export_sample_coils.py (run_id box_lever_matrix_2026-05-28/...): 10

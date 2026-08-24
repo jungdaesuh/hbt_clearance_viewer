@@ -194,16 +194,25 @@ impl Params {
     /// viewer's `applyMeta` key map (keys matched case-insensitively).
     ///
     /// Unknown keys are ignored. A numeric parameter whose value does not parse
-    /// as a number is left unchanged — unlike the viewer, which would overwrite
-    /// the field with the raw string; silently corrupting a length is never the
-    /// intended outcome of a malformed header.
+    /// as a FINITE number is left unchanged — unlike the viewer, which would
+    /// overwrite the field with the raw string; silently corrupting a length is
+    /// never the intended outcome of a malformed header.
+    ///
+    /// `"nan"` and `"inf"` parse successfully as `f64`, so the finiteness test is
+    /// what actually enforces that policy — the same rule
+    /// [`crate::parse_coil_csv`] already applies to centerline coordinates. A NaN
+    /// length is not merely a wrong number: it makes `Params` compare unequal to
+    /// itself, and the viewer's display pipeline decides what to re-sweep by
+    /// comparing the params a mesh was built from against the ones now asked for.
     pub fn apply_meta<'a, I>(&mut self, meta: I)
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
     {
         fn set_num(target: &mut f64, value: &str) {
-            if let Ok(n) = value.trim().parse() {
-                *target = n;
+            if let Ok(n) = value.trim().parse::<f64>() {
+                if n.is_finite() {
+                    *target = n;
+                }
             }
         }
         for (key, value) in meta {
